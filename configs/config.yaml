@@ -1,0 +1,86 @@
+version: "3.0"
+status: "locked"
+seed: 20261206
+
+source:
+  eval_url: "https://database.lichess.org/lichess_db_eval.jsonl.zst"
+  puzzle_url: "https://database.lichess.org/lichess_db_puzzle.csv.zst"
+  snapshot_date: "2026-12-02"
+
+engine:
+  name: "stockfish"
+  version: "19"
+  nnue: "nn-1a298aa575a0.nnue"
+  exe_path: "C:\\Users\\Admin\\Documents\\RubysAdventure_Scripts\\RubysAdventure_Scripts\\stockfish-windows-x86-64-universal\\stockfish\\stockfish-windows-x86-64-universal.exe"
+  threads: 1
+  hash_mb: 64
+  b2_depth: 16
+  forced_refutation_gap_cp: 100
+
+wdl_map:
+  type: "1d_logistic"
+  a0: 0.069641
+  b0: 6.908846
+  mate_smoothing: 0.005
+
+eval_filter:
+  depth_min: 20
+  cp_sign: "white"
+  cp_abs_max: 1000
+  mate_keep_ratio: 0.05
+  policy_prefer_min_pvs: 3
+
+phase_rules:
+  open_min_material: 22
+  open_min_pawns: 14
+  end_max_material: 10
+
+sampling:
+  pool_rate_per_10k: 200
+  target_eval_rows: 1750000
+  phase_quota: [0.30, 0.45, 0.25]
+  policy_tau_cp: 40
+  policy_window_cp: 60
+
+puzzle_filter:
+  rd_max: 100
+  nb_plays_min: 100
+  popularity_min: 60
+  target_rows: 400000
+
+split:
+  salt: "chessmind-v3"
+  buckets:
+    train: [0, 949]
+    val: [950, 974]
+    test: [975, 999]
+  pk_group_cap: 20
+
+motifs:
+  - fork
+  - pin
+  - skewer
+  - discoveredAttack
+  - doubleCheck
+  - deflection
+  - attraction
+  - clearance
+  - interference
+  - intermezzo
+  - quietMove
+  - xRayAttack
+  - trappedPiece
+  - hangingPiece
+  - sacrifice
+  - capturingDefender
+  - zugzwang
+  - backRankMate
+
+motif_aliases:
+  discoveredCheck: "discoveredAttack"
+
+benchmark:
+  eval: 500
+  puzzles_per_motif: 50
+  strategic: 500
+  counterfactual: 500
