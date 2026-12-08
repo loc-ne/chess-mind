@@ -1,24 +1,30 @@
 """
-Phase 1 Pretraining script for Chess World Model v3 Final.
+Phase 1 Pretraining script for Chess World Model v3.1 (Rollout Curriculum Ready).
 Supports:
-  - Kaggle GPU (T4 / 2xT4 / P100) with FP16/BF16 AMP & Gradient Accumulation
+  - Rollout Curriculum via `--rollout-k` (recommended: K=1 -> K=2 -> K=6)
+  - Clean checkpoint resume across curriculum stages (`--resume ... --rollout-k 6 --reset-optim`)
+  - Kaggle/Colab GPU (T4 / 2xT4 / L4 / A100) with FP16/BF16 AMP & Gradient Accumulation
   - Kaggle TPU (via --tpu flag using torch_xla)
   - Multi-worker Rust/Python streaming DataLoader over train_wm.parquet & val_wm.parquet
   - Sampled EMA Latent Consistency (1 random step t* in 1..K per step)
   - Off-PV Counterfactual Branch for Phase 2 RL OOD robustness
-  - Periodic validation & checkpoint saving/resuming
 
-Example (Kaggle T4, 60M Sweet-Spot):
+Example — Stage 1 Prototype (K=1, compact 21M on T4):
     python train_phase1.py \
         --train-parquet /kaggle/working/dataset_split/train_wm.parquet \
         --val-parquet   /kaggle/working/dataset_split/val_wm.parquet \
-        --preset 60m \
-        --batch-size 64 \
-        --grad-accum 4 \
-        --lr 3e-4 \
-        --precision fp16 \
-        --num-workers 2 \
-        --out-dir /kaggle/working/checkpoints_v3
+        --preset compact --rollout-k 1 \
+        --batch-size 128 --grad-accum 2 --lr 3e-4 --precision fp16 \
+        --max-steps 5000 --out-dir /kaggle/working/ckpt_k1
+
+Example — Stage 2/3 Curriculum Expansion (Resume K=1 -> K=6):
+    python train_phase1.py \
+        --train-parquet /kaggle/working/dataset_split/train_wm.parquet \
+        --val-parquet   /kaggle/working/dataset_split/val_wm.parquet \
+        --preset compact --rollout-k 6 \
+        --resume /kaggle/working/ckpt_k1/ckpt_phase1_final.pt --reset-optim \
+        --batch-size 64 --grad-accum 4 --lr 2e-4 --precision fp16 \
+        --out-dir /kaggle/working/ckpt_k6
 """
 from __future__ import annotations
 import argparse
@@ -43,12 +49,16 @@ from chess_wm.dataset import ChessWorldModelParquetDataset, HAS_RUST_LOADER
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Train Chess World Model v3 (Phase 1)")
+    p = argparse.ArgumentParser(description="Train Chess World Model v3.1 (Phase 1)")
     p.add_argument("--train-parquet", type=str, required=True)
     p.add_argument("--val-parquet", type=str, required=True)
     p.add_argument("--preset", type=str, default="60m", choices=["compact", "60m", "100m"])
-    p.add_argument("--out-dir", type=str, default="./checkpoints_v3")
+    p.add_argument("--rollout-k", type=int, default=6, choices=[1, 2, 3, 4, 5, 6],
+                   help="Number of unrolled dynamics half-moves (use 1 -> 2 -> 6 for curriculum)")
+    p.add_argument("--out-dir", type=str, default="./checkpoints_v3.1")
     p.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt to resume")
+    p.add_argument("--reset-optim", action="store_true",
+                   help="Load only model & EMA weights from --resume and reset optimizer/step (for K=1->K=6)")
 
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--max-steps", type=int, default=0, help="If >0, stop after this many optimizer steps")
@@ -119,15 +129,19 @@ def evaluate(
     device: torch.device,
     amp_dtype: torch.dtype,
     use_amp: bool,
+    rollout_k: int,
     max_batches: int = 50,
 ) -> Dict[str, float]:
     model.eval()
     totals: Dict[str, float] = {}
-    exact_t6_hits = 0
-    total_samples = 0
+    exact_t1_hits = 0
+    exact_tk_hits = 0
+    off_exact_hits = 0
     top1_t0_hits = 0
+    total_samples = 0
     n_batches = 0
 
+    t_star = min(3, rollout_k)
     for i, batch in enumerate(val_loader):
         if i >= max_batches:
             break
@@ -139,22 +153,25 @@ def evaluate(
                 batch["pv_actions"],
                 off_pv_action=batch["off_pv_action"],
             )
-            t_star = 3
             ema_z = ema_enc(batch["sq_feats_all"][:, t_star], batch["rule_feats_all"][:, t_star])
             losses = criterion(out, batch, ema_z_target=ema_z, ema_step_idx=t_star)
 
         for k, v in losses.items():
             totals[k] = totals.get(k, 0.0) + float(v.item())
 
-        # Quick acceptance KPIs: Root Policy Top-1 and Step-6 Exact Board State Accuracy
         p0_pred = out["preds"][0]["policy_logits"].argmax(dim=-1)
         top1_t0_hits += int((p0_pred == batch["pv_actions"][:, 0]).sum().item())
 
-        sq6_pred = out["preds"][-1]["square_logits"].argmax(dim=-1)
-        sq6_tgt = batch["square_targets"][:, -1]
-        exact_t6_hits += int((sq6_pred == sq6_tgt).all(dim=-1).sum().item())
+        sq1_pred = out["preds"][1]["square_logits"].argmax(dim=-1)
+        exact_t1_hits += int((sq1_pred == batch["square_targets"][:, 1]).all(dim=-1).sum().item())
 
-        total_samples += sq6_tgt.shape[0]
+        sqk_pred = out["preds"][-1]["square_logits"].argmax(dim=-1)
+        exact_tk_hits += int((sqk_pred == batch["square_targets"][:, -1]).all(dim=-1).sum().item())
+
+        off_pred = out["off_pv_pred"]["square_logits"].argmax(dim=-1)
+        off_exact_hits += int((off_pred == batch["off_square_target"]).all(dim=-1).sum().item())
+
+        total_samples += batch["pv_actions"].shape[0]
         n_batches += 1
 
     model.train()
@@ -162,7 +179,9 @@ def evaluate(
         return {}
     metrics = {f"val_{k}": v / n_batches for k, v in totals.items()}
     metrics["val_policy_top1_t0"] = top1_t0_hits / max(1, total_samples)
-    metrics["val_exact_board_t6"] = exact_t6_hits / max(1, total_samples)
+    metrics["val_exact_board_t1"] = exact_t1_hits / max(1, total_samples)
+    metrics[f"val_exact_board_t{rollout_k}"] = exact_tk_hits / max(1, total_samples)
+    metrics["val_off_pv_exact"] = off_exact_hits / max(1, total_samples)
     return metrics
 
 
@@ -202,7 +221,7 @@ def main():
         import torch_xla.core.xla_model as xm
         device = xm.xla_device()
         amp_dtype = torch.bfloat16
-        use_amp = False  # XLA handles bf16 via XLA_USE_BF16=1
+        use_amp = False
     elif torch.cuda.is_available():
         device = torch.device("cuda")
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -222,6 +241,8 @@ def main():
         use_amp = False
 
     cfg = get_config(args.preset)
+    cfg.rollout_k = args.rollout_k
+
     model = ChessWorldModelV3(cfg).to(device)
     ema_enc = EMAEncoder(model.encoder, decay=args.ema_decay).to(device)
     criterion = Phase1Loss(cfg).to(device)
@@ -229,7 +250,7 @@ def main():
     scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
     p_counts = model.count_parameters()
-    print(f"=== Chess World Model v3 Final ({args.preset}) ===")
+    print(f"=== Chess World Model v3.1 ({args.preset} | rollout_k={cfg.rollout_k}) ===")
     print(f"Device: {device} | AMP: {use_amp} ({amp_dtype}) | Rust Loader: {HAS_RUST_LOADER and not args.no_rust}")
     print(
         f"Params: Total={p_counts['total']/1e6:.2f}M "
@@ -241,13 +262,20 @@ def main():
     if args.resume and os.path.exists(args.resume):
         ckpt = torch.load(args.resume, map_location=device)
         model.load_state_dict(ckpt["model"])
-        ema_enc.load_state_dict(ckpt["ema_encoder"])
-        optimizer.load_state_dict(ckpt["optimizer"])
-        if ckpt.get("scaler") is not None and scaler.is_enabled():
-            scaler.load_state_dict(ckpt["scaler"])
-        global_step = int(ckpt["step"])
-        start_epoch = int(ckpt["epoch"])
-        print(f"Resumed from {args.resume} at epoch={start_epoch}, step={global_step}")
+        if "ema_encoder" in ckpt:
+            ema_enc.load_state_dict(ckpt["ema_encoder"])
+        if not args.reset_optim:
+            optimizer.load_state_dict(ckpt["optimizer"])
+            if ckpt.get("scaler") is not None and scaler.is_enabled():
+                scaler.load_state_dict(ckpt["scaler"])
+            global_step = int(ckpt["step"])
+            start_epoch = int(ckpt["epoch"])
+            print(f"Resumed full state from {args.resume} at epoch={start_epoch}, step={global_step}")
+        else:
+            print(
+                f"Loaded model & EMA weights from {args.resume} "
+                f"(curriculum transition -> rollout_k={cfg.rollout_k}, optimizer & step reset)"
+            )
 
     if args.compile and not args.tpu and hasattr(torch, "compile"):
         print("Compiling model with torch.compile()...")
@@ -298,8 +326,6 @@ def main():
         train_ds.set_epoch(epoch)
         for batch in train_loader:
             batch = move_batch(batch, device)
-
-            # Sample 1 random step t* in 1..K for EMA Latent Consistency (~5x faster than all 6)
             t_star = random.randint(1, cfg.rollout_k)
 
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
@@ -350,10 +376,14 @@ def main():
                 if global_step % args.log_every == 0:
                     dt = time.time() - t_start
                     samples_per_sec = (args.log_every * args.batch_size * args.grad_accum) / max(dt, 1e-6)
+                    vram_str = ""
+                    if device.type == "cuda":
+                        vram_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+                        vram_str = f" | vram={vram_mb:.0f}MB"
                     avg = {k: v / max(1, running_n) for k, v in running.items()}
                     msg = (
-                        f"[Ep {epoch} | Step {global_step:6d}] "
-                        f"lr={lr:.2e} | {samples_per_sec:6.1f} pos/s | "
+                        f"[Ep {epoch} | K={cfg.rollout_k} | Step {global_step:6d}] "
+                        f"lr={lr:.2e} | {samples_per_sec:6.1f} pos/s{vram_str} | "
                         f"tot={avg['total']:.3f} | pol={avg['policy']:.3f} val={avg['value']:.3f} "
                         f"sq={avg['square']:.4f} tac={avg['tactical']:.3f} "
                         f"rule={avg['rule']:.3f} leg={avg['legal']:.3f} "
@@ -361,27 +391,31 @@ def main():
                     )
                     print(msg, flush=True)
                     with open(log_path, "a", encoding="utf-8") as f:
-                        f.write(json.dumps({"step": global_step, "epoch": epoch, "lr": lr, **avg}) + "\n")
+                        f.write(json.dumps({"step": global_step, "epoch": epoch, "k": cfg.rollout_k, "lr": lr, **avg}) + "\n")
                     running.clear()
                     running_n = 0
                     t_start = time.time()
 
                 if global_step % args.val_every == 0:
                     val_metrics = evaluate(
-                        model, ema_enc, criterion, val_loader, device, amp_dtype, use_amp, args.val_batches
+                        model, ema_enc, criterion, val_loader, device, amp_dtype, use_amp,
+                        cfg.rollout_k, args.val_batches,
                     )
+                    k_key = f"val_exact_board_t{cfg.rollout_k}"
                     print(
                         f"  >>> VAL @ Step {global_step}: "
                         f"tot={val_metrics.get('val_total', 0):.3f} | "
                         f"pol_top1(t=0)={val_metrics.get('val_policy_top1_t0', 0)*100:.2f}% | "
-                        f"exact_board(t=6)={val_metrics.get('val_exact_board_t6', 0)*100:.2f}%",
+                        f"exact(t=1)={val_metrics.get('val_exact_board_t1', 0)*100:.2f}% | "
+                        f"exact(t={cfg.rollout_k})={val_metrics.get(k_key, 0)*100:.2f}% | "
+                        f"off_pv={val_metrics.get('val_off_pv_exact', 0)*100:.2f}%",
                         flush=True,
                     )
                     with open(log_path, "a", encoding="utf-8") as f:
-                        f.write(json.dumps({"step": global_step, **val_metrics}) + "\n")
+                        f.write(json.dumps({"step": global_step, "k": cfg.rollout_k, **val_metrics}) + "\n")
 
                 if global_step % args.save_every == 0:
-                    ckpt_path = os.path.join(args.out_dir, f"ckpt_step_{global_step}.pt")
+                    ckpt_path = os.path.join(args.out_dir, f"ckpt_k{cfg.rollout_k}_step_{global_step}.pt")
                     save_checkpoint(ckpt_path, model, ema_enc, optimizer, scaler, global_step, epoch, cfg)
                     save_checkpoint(
                         os.path.join(args.out_dir, "ckpt_latest.pt"),
@@ -395,9 +429,9 @@ def main():
         if args.max_steps > 0 and global_step >= args.max_steps:
             break
 
-    final_path = os.path.join(args.out_dir, "ckpt_phase1_final.pt")
+    final_path = os.path.join(args.out_dir, f"ckpt_k{cfg.rollout_k}_final.pt")
     save_checkpoint(final_path, model, ema_enc, optimizer, scaler, global_step, epoch, cfg)
-    print(f"Phase 1 training complete! Final checkpoint saved to: {final_path}")
+    print(f"Phase 1 (K={cfg.rollout_k}) complete! Final checkpoint saved to: {final_path}")
 
 
 if __name__ == "__main__":
