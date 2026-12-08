@@ -1,0 +1,16 @@
+[package]
+name = "chess_wm_scraper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+zstd = "0.13"
+pgn-reader = "0.26"
+shakmaty = "0.27"
+arrow = "53"
+parquet = { version = "53", features = ["arrow", "zstd"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
