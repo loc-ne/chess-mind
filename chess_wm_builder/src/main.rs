@@ -28,7 +28,8 @@ const MATE_CP: i16 = 10_000;         // Quy ước điểm chiếu hết
 // Lấy mẫu rải đều ~15% trên 418M dòng để quét rộng toàn file, tránh gom cụm
 const DEFAULT_SAMPLE_PERCENT: u64 = 50;
 const CHUNK_LINES: usize = 32_768;   // Xử lý song song mỗi 32k dòng bằng rayon
-const BATCH_SIZE: usize = 250_000;   // Ghi ra đĩa mỗi 250k mẫu sạch
+const BATCH_SIZE: usize = 250_000;   // Ghi mỗi 250k mẫu để tiết kiệm RAM
+const SHARD_SIZE: usize = 1_000_000; // Đóng file Parquet hoàn chỉnh mỗi 1M mẫu
 
 // Hạn mức phân phối (Tổng mỗi mảng = TARGET_SAMPLES)
 // Phase: [Opening 25..=32, Middlegame 15..=24, Endgame 6..=14]
@@ -324,11 +325,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reader = BufReader::with_capacity(1 << 20, decoder);
 
     let schema = build_schema();
-    let out_file = File::create(output_path)?;
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
         .build();
-    let mut writer = ArrowWriter::try_new(out_file, schema.clone(), Some(props))?;
+
+    let base_prefix = output_path.strip_suffix(".parquet").unwrap_or(output_path);
+    let mut shard_idx: usize = 0;
+    let mut shard_rows: usize = 0;
+    let make_shard_path = |idx: usize| format!("{}_part_{:04}.parquet", base_prefix, idx);
+    let mut current_shard_path = make_shard_path(shard_idx);
+    let mut writer = ArrowWriter::try_new(File::create(&current_shard_path)?, schema.clone(), Some(props.clone()))?;
 
     let mut buffer = SampleBuffer::new(BATCH_SIZE);
     let mut phase_counts = [0usize; 3];
@@ -378,9 +384,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             total_kept += 1;
 
             if buffer.len() >= BATCH_SIZE {
+                let n_batch = buffer.len();
                 let batch = buffer.to_record_batch(&schema);
                 writer.write(&batch)?;
                 buffer.clear();
+                shard_rows += n_batch;
 
                 let secs = start.elapsed().as_secs_f64().max(0.1);
                 println!(
@@ -392,6 +400,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     phase_counts[0], phase_counts[1], phase_counts[2],
                     eval_counts[0], eval_counts[1], eval_counts[2], eval_counts[3]
                 );
+
+                if shard_rows >= SHARD_SIZE && total_kept < TARGET_SAMPLES {
+                    writer.close()?;
+                    println!(">> Đã đóng shard hoàn chỉnh: {} ({} mẫu)", current_shard_path, shard_rows);
+                    shard_idx += 1;
+                    shard_rows = 0;
+                    current_shard_path = make_shard_path(shard_idx);
+                    writer = ArrowWriter::try_new(File::create(&current_shard_path)?, schema.clone(), Some(props.clone()))?;
+                }
             }
         }
 
