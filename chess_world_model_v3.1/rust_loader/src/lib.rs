@@ -3,7 +3,7 @@ mod features;
 
 use action_space::{move_to_action_id, LEGAL_MASK_BYTES};
 use features::{extract_snapshot, BoardSnapshot};
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyArray4, PyReadonlyArray1};
+use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -175,27 +175,27 @@ fn process_batch<'py>(
     }
 
     let dict = PyDict::new_bound(py);
-    dict.set_item("sq_feats_all", PyArray4::from_vec_bound(py, sq_feats_all).reshape([b_size, k1, 64, 18])?)?;
-    dict.set_item("rule_feats_all", PyArray3::from_vec_bound(py, rule_feats_all).reshape([b_size, k1, 16])?)?;
-    dict.set_item("pv_actions", PyArray2::from_vec_bound(py, pv_actions).reshape([b_size, rollout_k])?)?;
+    dict.set_item("sq_feats_all", PyArray1::from_vec_bound(py, sq_feats_all).reshape([b_size, k1, 64, 18])?)?;
+    dict.set_item("rule_feats_all", PyArray1::from_vec_bound(py, rule_feats_all).reshape([b_size, k1, 16])?)?;
+    dict.set_item("pv_actions", PyArray1::from_vec_bound(py, pv_actions).reshape([b_size, rollout_k])?)?;
     dict.set_item("eval_cp", PyArray1::from_vec_bound(py, canon_eval_cp))?;
     dict.set_item("is_mate", PyArray1::from_vec_bound(py, canon_is_mate))?;
-    dict.set_item("square_targets", PyArray3::from_vec_bound(py, sq_targets).reshape([b_size, k1, 64])?)?;
-    dict.set_item("tactical_maps", PyArray4::from_vec_bound(py, tac_maps).reshape([b_size, k1, 64, 4])?)?;
-    dict.set_item("castling_targets", PyArray3::from_vec_bound(py, castling_t).reshape([b_size, k1, 4])?)?;
-    dict.set_item("ep_targets", PyArray2::from_vec_bound(py, ep_t).reshape([b_size, k1])?)?;
-    dict.set_item("check_targets", PyArray2::from_vec_bound(py, check_t).reshape([b_size, k1])?)?;
-    dict.set_item("term_targets", PyArray2::from_vec_bound(py, term_t).reshape([b_size, k1])?)?;
-    dict.set_item("legal_masks_packed", PyArray3::from_vec_bound(py, legal_packed).reshape([b_size, k1, LEGAL_MASK_BYTES])?)?;
+    dict.set_item("square_targets", PyArray1::from_vec_bound(py, sq_targets).reshape([b_size, k1, 64])?)?;
+    dict.set_item("tactical_maps", PyArray1::from_vec_bound(py, tac_maps).reshape([b_size, k1, 64, 4])?)?;
+    dict.set_item("castling_targets", PyArray1::from_vec_bound(py, castling_t).reshape([b_size, k1, 4])?)?;
+    dict.set_item("ep_targets", PyArray1::from_vec_bound(py, ep_t).reshape([b_size, k1])?)?;
+    dict.set_item("check_targets", PyArray1::from_vec_bound(py, check_t).reshape([b_size, k1])?)?;
+    dict.set_item("term_targets", PyArray1::from_vec_bound(py, term_t).reshape([b_size, k1])?)?;
+    dict.set_item("legal_masks_packed", PyArray1::from_vec_bound(py, legal_packed).reshape([b_size, k1, LEGAL_MASK_BYTES])?)?;
 
     dict.set_item("off_pv_action", PyArray1::from_vec_bound(py, off_action))?;
-    dict.set_item("off_square_target", PyArray2::from_vec_bound(py, off_sq_target).reshape([b_size, 64])?)?;
-    dict.set_item("off_tactical_map", PyArray3::from_vec_bound(py, off_tac_map).reshape([b_size, 64, 4])?)?;
-    dict.set_item("off_castling_target", PyArray2::from_vec_bound(py, off_castling).reshape([b_size, 4])?)?;
+    dict.set_item("off_square_target", PyArray1::from_vec_bound(py, off_sq_target).reshape([b_size, 64])?)?;
+    dict.set_item("off_tactical_map", PyArray1::from_vec_bound(py, off_tac_map).reshape([b_size, 64, 4])?)?;
+    dict.set_item("off_castling_target", PyArray1::from_vec_bound(py, off_castling).reshape([b_size, 4])?)?;
     dict.set_item("off_ep_target", PyArray1::from_vec_bound(py, off_ep))?;
     dict.set_item("off_check_target", PyArray1::from_vec_bound(py, off_check))?;
     dict.set_item("off_term_target", PyArray1::from_vec_bound(py, off_term))?;
-    dict.set_item("off_legal_mask_packed", PyArray2::from_vec_bound(py, off_legal).reshape([b_size, LEGAL_MASK_BYTES])?)?;
+    dict.set_item("off_legal_mask_packed", PyArray1::from_vec_bound(py, off_legal).reshape([b_size, LEGAL_MASK_BYTES])?)?;
 
     Ok(dict)
 }

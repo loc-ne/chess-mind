@@ -55,7 +55,7 @@ fn compute_pinned_mask(pos: &Chess, color: Color) -> Bitboard {
         | (shakmaty::attacks::bishop_attacks(king_sq, Bitboard::EMPTY) & opp_bishops_queens);
 
     for sniper in snipers {
-        let between = shakmaty::bitboard::between(king_sq, sniper) & occ;
+        let between = shakmaty::attacks::between(king_sq, sniper) & occ;
         if between.count() == 1 {
             let blocker = between & own_occ;
             if !blocker.is_empty() {
