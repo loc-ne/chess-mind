@@ -17,7 +17,7 @@ use shakmaty::uci::UciMove;
 use shakmaty::{CastlingMode, Chess, EnPassantMode, Move, Position};
 
 // === CẤU HÌNH CHẤT LƯỢNG (CHỐNG GIGO) ===
-const TARGET_SAMPLES: usize = 250_000;
+const TARGET_SAMPLES: usize = 10_000_000;
 const K_STEPS: usize = 6;            // 6 nửa nước (3 nước trọn vẹn)
 const MIN_DEPTH: u32 = 22;           // Loại bỏ eval nông từ trình duyệt
 const MIN_KNODES: u64 = 1_000;       // Tối thiểu 1M nodes
@@ -26,7 +26,7 @@ const MAX_ABS_CP: i32 = 900;         // Bỏ thế cờ thắng áp đảo > 9.0
 const MATE_CP: i16 = 10_000;         // Quy ước điểm chiếu hết
 
 // Lấy mẫu rải đều ~15% trên 418M dòng để quét rộng toàn file, tránh gom cụm
-const DEFAULT_SAMPLE_PERCENT: u64 = 15;
+const DEFAULT_SAMPLE_PERCENT: u64 = 50;
 const CHUNK_LINES: usize = 32_768;   // Xử lý song song mỗi 32k dòng bằng rayon
 const BATCH_SIZE: usize = 250_000;   // Ghi ra đĩa mỗi 250k mẫu sạch
 
