@@ -29,7 +29,7 @@ const MATE_CP: i16 = 10_000;         // Quy ước điểm chiếu hết
 const DEFAULT_SAMPLE_PERCENT: u64 = 50;
 const CHUNK_LINES: usize = 32_768;   // Xử lý song song mỗi 32k dòng bằng rayon
 const BATCH_SIZE: usize = 250_000;   // Ghi mỗi 250k mẫu để tiết kiệm RAM
-const SHARD_SIZE: usize = 500_000;   // Đóng file Parquet hoàn chỉnh mỗi 500k mẫu
+const SHARD_SIZE: usize = 1_000_000; // Đóng file Parquet hoàn chỉnh mỗi 1M mẫu
 
 // Hạn mức phân phối (Tổng mỗi mảng = TARGET_SAMPLES)
 // Phase: [Opening 25..=32, Middlegame 15..=24, Endgame 6..=14]
