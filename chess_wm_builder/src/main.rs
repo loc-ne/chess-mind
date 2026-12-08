@@ -29,7 +29,7 @@ const MATE_CP: i16 = 10_000;         // Quy ước điểm chiếu hết
 const DEFAULT_SAMPLE_PERCENT: u64 = 50;
 const CHUNK_LINES: usize = 32_768;   // Xử lý song song mỗi 32k dòng bằng rayon
 const BATCH_SIZE: usize = 250_000;   // Ghi mỗi 250k mẫu để tiết kiệm RAM
-const SHARD_SIZE: usize = 1_000_000; // Đóng file Parquet hoàn chỉnh mỗi 1M mẫu
+const SHARD_SIZE: usize = 500_000;   // Đóng file Parquet hoàn chỉnh mỗi 500k mẫu
 
 // Hạn mức phân phối (Tổng mỗi mảng = TARGET_SAMPLES)
 // Phase: [Opening 25..=32, Middlegame 15..=24, Endgame 6..=14]
@@ -329,10 +329,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
         .build();
 
-    let base_prefix = output_path.strip_suffix(".parquet").unwrap_or(output_path);
+    let out_dir = output_path.trim_end_matches('/');
+    std::fs::create_dir_all(out_dir)?;
     let mut shard_idx: usize = 0;
     let mut shard_rows: usize = 0;
-    let make_shard_path = |idx: usize| format!("{}_part_{:04}.parquet", base_prefix, idx);
+    let make_shard_path = |idx: usize| format!("{}/shard_{:03}.parquet", out_dir, idx);
     let mut current_shard_path = make_shard_path(shard_idx);
     let mut writer = ArrowWriter::try_new(File::create(&current_shard_path)?, schema.clone(), Some(props.clone()))?;
 
