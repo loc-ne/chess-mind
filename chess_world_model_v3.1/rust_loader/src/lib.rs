@@ -41,7 +41,7 @@ fn process_single_row(
         .map_err(|e| format!("Illegal FEN: {e}"))?;
 
     let is_black_root = pos.turn() == Color::Black;
-    let canon_eval_cp = if is_black_root { -eval_cp } else { eval_cp };
+    let canon_eval_cp = eval_cp; // Parquet eval_cp is already Side-to-Move (STM) oriented
 
     let moves_uci: Vec<&str> = moves_str.split_whitespace().collect();
     if moves_uci.len() < rollout_k {

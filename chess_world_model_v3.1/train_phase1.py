@@ -36,6 +36,9 @@ import random
 import time
 from typing import Dict
 
+# Prevent Rayon thread oversubscription when PyTorch DataLoader uses multiple workers (e.g. 4 vCPU on Kaggle)
+os.environ.setdefault("RAYON_NUM_THREADS", "1")
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -70,7 +73,7 @@ def parse_args():
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--min-lr", type=float, default=3e-5)
     p.add_argument("--warmup-steps", type=int, default=2000)
-    p.add_argument("--total-steps", type=int, default=40000, help="Cosine schedule horizon")
+    p.add_argument("--total-steps", type=int, default=None, help="Cosine schedule horizon (defaults to --max-steps if >0, else 40000)")
     p.add_argument("--weight-decay", type=float, default=0.05)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--ema-decay", type=float, default=0.996)
@@ -222,6 +225,8 @@ def save_checkpoint(
 
 def main():
     args = parse_args()
+    if args.total_steps is None:
+        args.total_steps = args.max_steps if args.max_steps > 0 else 40000
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
@@ -363,120 +368,124 @@ def main():
 
     for epoch in range(start_epoch, args.epochs):
         train_ds.set_epoch(epoch)
-        for batch in train_loader:
-            batch = move_batch(batch, device)
-            t_star = random.randint(1, cfg.rollout_k)
+        join_ctx = model.join() if is_ddp else nullcontext()
+        with join_ctx:
+            for batch in train_loader:
+                batch = move_batch(batch, device)
+                t_star = random.randint(1, cfg.rollout_k)
 
-            is_accum_step = ((micro_step + 1) % args.grad_accum != 0)
-            sync_ctx = model.no_sync() if (is_ddp and is_accum_step) else nullcontext()
+                is_accum_step = ((micro_step + 1) % args.grad_accum != 0)
+                sync_ctx = model.no_sync() if (is_ddp and is_accum_step) else nullcontext()
 
-            with sync_ctx:
-                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    out = model(
-                        batch["sq_feats_all"][:, 0],
-                        batch["rule_feats_all"][:, 0],
-                        batch["pv_actions"],
-                        off_pv_action=batch["off_pv_action"],
-                    )
-                    with torch.no_grad():
-                        ema_z = ema_enc(batch["sq_feats_all"][:, t_star], batch["rule_feats_all"][:, t_star])
-                    losses = criterion(out, batch, ema_z_target=ema_z, ema_step_idx=t_star)
-                    loss_scaled = losses["total"] / args.grad_accum
+                with sync_ctx:
+                    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                        out = model(
+                            batch["sq_feats_all"][:, 0],
+                            batch["rule_feats_all"][:, 0],
+                            batch["pv_actions"],
+                            off_pv_action=batch["off_pv_action"],
+                        )
+                        with torch.no_grad():
+                            ema_z = ema_enc(batch["sq_feats_all"][:, t_star], batch["rule_feats_all"][:, t_star])
+                        losses = criterion(out, batch, ema_z_target=ema_z, ema_step_idx=t_star)
+                        loss_scaled = losses["total"] / args.grad_accum
 
-                if scaler.is_enabled():
-                    scaler.scale(loss_scaled).backward()
-                else:
-                    loss_scaled.backward()
-
-            for k, v in losses.items():
-                running[k] = running.get(k, 0.0) + float(v.item())
-            running_n += 1
-            micro_step += 1
-
-            if micro_step % args.grad_accum == 0:
-                lr = get_lr(global_step, args.warmup_steps, args.total_steps, args.lr, args.min_lr)
-                for pg in optimizer.param_groups:
-                    pg["lr"] = lr
-
-                if scaler.is_enabled():
-                    scaler.unscale_(optimizer)
-                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    if args.tpu:
-                        import torch_xla.core.xla_model as xm
-                        xm.optimizer_step(optimizer)
+                    if scaler.is_enabled():
+                        scaler.scale(loss_scaled).backward()
                     else:
-                        optimizer.step()
+                        loss_scaled.backward()
 
-                optimizer.zero_grad(set_to_none=True)
-                raw_model = unwrap_model(model)
-                ema_enc.update(raw_model.encoder)
-                global_step += 1
+                for k, v in losses.items():
+                    running[k] = running.get(k, 0.0) + float(v.item())
+                running_n += 1
+                micro_step += 1
 
-                if global_step % args.log_every == 0 and is_main:
-                    dt = time.time() - t_start
-                    eff_world = world_size if is_ddp else 1
-                    samples_per_sec = (args.log_every * args.batch_size * args.grad_accum * eff_world) / max(dt, 1e-6)
-                    vram_str = ""
-                    if device.type == "cuda":
-                        vram_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
-                        vram_str = f" | vram={vram_mb:.0f}MB"
-                    avg = {k: v / max(1, running_n) for k, v in running.items()}
-                    msg = (
-                        f"[Ep {epoch} | K={cfg.rollout_k} | Step {global_step:6d}] "
-                        f"lr={lr:.2e} | {samples_per_sec:6.1f} pos/s{vram_str} | "
-                        f"tot={avg['total']:.3f} | pol={avg['policy']:.3f} val={avg['value']:.3f} "
-                        f"sq={avg['square']:.4f} tac={avg['tactical']:.3f} "
-                        f"rule={avg['rule']:.3f} leg={avg['legal']:.3f} "
-                        f"ema={avg['ema']:.4f} off={avg['off_pv']:.3f}"
-                    )
-                    print(msg, flush=True)
-                    with open(log_path, "a", encoding="utf-8") as f:
-                        f.write(json.dumps({"step": global_step, "epoch": epoch, "k": cfg.rollout_k, "lr": lr, **avg}) + "\n")
-                    running.clear()
-                    running_n = 0
-                    t_start = time.time()
+                if micro_step % args.grad_accum == 0:
+                    lr = get_lr(global_step, args.warmup_steps, args.total_steps, args.lr, args.min_lr)
+                    for pg in optimizer.param_groups:
+                        pg["lr"] = lr
 
-                if global_step % args.val_every == 0:
-                    if is_ddp:
-                        dist.barrier()
-                    if is_main:
-                        val_metrics = evaluate(
-                            unwrap_model(model), ema_enc, criterion, val_loader, device, amp_dtype, use_amp,
-                            cfg.rollout_k, args.val_batches,
+                    if scaler.is_enabled():
+                        scaler.unscale_(optimizer)
+                        nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                        if args.tpu:
+                            import torch_xla.core.xla_model as xm
+                            xm.optimizer_step(optimizer)
+                        else:
+                            optimizer.step()
+
+                    optimizer.zero_grad(set_to_none=True)
+                    raw_model = unwrap_model(model)
+                    ema_enc.update(raw_model.encoder)
+                    global_step += 1
+
+                    if global_step % args.log_every == 0 and is_main:
+                        dt = time.time() - t_start
+                        eff_world = world_size if is_ddp else 1
+                        samples_per_sec = (args.log_every * args.batch_size * args.grad_accum * eff_world) / max(dt, 1e-6)
+                        vram_str = ""
+                        if device.type == "cuda":
+                            vram_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+                            vram_str = f" | vram={vram_mb:.0f}MB"
+                        avg = {k: v / max(1, running_n) for k, v in running.items()}
+                        msg = (
+                            f"[Ep {epoch} | K={cfg.rollout_k} | Step {global_step:6d}] "
+                            f"lr={lr:.2e} | {samples_per_sec:6.1f} pos/s{vram_str} | "
+                            f"tot={avg['total']:.3f} | pol={avg['policy']:.3f} val={avg['value']:.3f} "
+                            f"sq={avg['square']:.4f} tac={avg['tactical']:.3f} "
+                            f"rule={avg['rule']:.3f} leg={avg['legal']:.3f} "
+                            f"ema={avg['ema']:.4f} off={avg['off_pv']:.3f}"
                         )
-                        k_key = f"val_exact_board_t{cfg.rollout_k}"
-                        print(
-                            f"  >>> VAL @ Step {global_step}: "
-                            f"tot={val_metrics.get('val_total', 0):.3f} | "
-                            f"pol_top1(t=0)={val_metrics.get('val_policy_top1_t0', 0)*100:.2f}% | "
-                            f"exact(t=1)={val_metrics.get('val_exact_board_t1', 0)*100:.2f}% | "
-                            f"exact(t={cfg.rollout_k})={val_metrics.get(k_key, 0)*100:.2f}% | "
-                            f"off_pv={val_metrics.get('val_off_pv_exact', 0)*100:.2f}%",
-                            flush=True,
-                        )
+                        print(msg, flush=True)
                         with open(log_path, "a", encoding="utf-8") as f:
-                            f.write(json.dumps({"step": global_step, "k": cfg.rollout_k, **val_metrics}) + "\n")
-                    if is_ddp:
-                        dist.barrier()
+                            f.write(json.dumps({"step": global_step, "epoch": epoch, "k": cfg.rollout_k, "lr": lr, **avg}) + "\n")
+                        running.clear()
+                        running_n = 0
+                        t_start = time.time()
 
-                if global_step % args.save_every == 0:
-                    if is_main:
-                        ckpt_path = os.path.join(args.out_dir, f"ckpt_k{cfg.rollout_k}_step_{global_step}.pt")
-                        save_checkpoint(ckpt_path, model, ema_enc, optimizer, scaler, global_step, epoch, cfg)
-                        save_checkpoint(
-                            os.path.join(args.out_dir, "ckpt_latest.pt"),
-                            model, ema_enc, optimizer, scaler, global_step, epoch, cfg,
-                        )
-                        print(f"  >>> Saved checkpoint: {ckpt_path}", flush=True)
-                    if is_ddp:
-                        dist.barrier()
+                    if global_step % args.val_every == 0:
+                        if is_ddp:
+                            dist.barrier()
+                        if is_main:
+                            val_metrics = evaluate(
+                                unwrap_model(model), ema_enc, criterion, val_loader, device, amp_dtype, use_amp,
+                                cfg.rollout_k, args.val_batches,
+                            )
+                            k_key = f"val_exact_board_t{cfg.rollout_k}"
+                            print(
+                                f"  >>> VAL @ Step {global_step}: "
+                                f"tot={val_metrics.get('val_total', 0):.3f} | "
+                                f"pol_top1(t=0)={val_metrics.get('val_policy_top1_t0', 0)*100:.2f}% | "
+                                f"exact(t=1)={val_metrics.get('val_exact_board_t1', 0)*100:.2f}% | "
+                                f"exact(t={cfg.rollout_k})={val_metrics.get(k_key, 0)*100:.2f}% | "
+                                f"off_pv={val_metrics.get('val_off_pv_exact', 0)*100:.2f}%",
+                                flush=True,
+                            )
+                            with open(log_path, "a", encoding="utf-8") as f:
+                                f.write(json.dumps({"step": global_step, "k": cfg.rollout_k, **val_metrics}) + "\n")
+                        if is_ddp:
+                            dist.barrier()
+                        t_start = time.time()
 
-                if args.max_steps > 0 and global_step >= args.max_steps:
-                    break
+                    if global_step % args.save_every == 0:
+                        if is_main:
+                            ckpt_path = os.path.join(args.out_dir, f"ckpt_k{cfg.rollout_k}_step_{global_step}.pt")
+                            save_checkpoint(ckpt_path, model, ema_enc, optimizer, scaler, global_step, epoch, cfg)
+                            save_checkpoint(
+                                os.path.join(args.out_dir, "ckpt_latest.pt"),
+                                model, ema_enc, optimizer, scaler, global_step, epoch, cfg,
+                            )
+                            print(f"  >>> Saved checkpoint: {ckpt_path}", flush=True)
+                        if is_ddp:
+                            dist.barrier()
+                        t_start = time.time()
+
+                    if args.max_steps > 0 and global_step >= args.max_steps:
+                        break
 
         if args.max_steps > 0 and global_step >= args.max_steps:
             break

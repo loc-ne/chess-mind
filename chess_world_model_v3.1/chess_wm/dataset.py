@@ -202,9 +202,8 @@ def process_batch_py(
     for b in range(B):
         board = chess.Board(fens[b])
         is_black_root = (board.turn == chess.BLACK)
-        # Canonicalize eval_cp: Lichess eval is White-relative; negate if Black to move!
-        cp_val = float(eval_cps[b])
-        canon_eval_cp[b] = -cp_val if is_black_root else cp_val
+        # Parquet eval_cp is already Side-to-Move (STM) oriented in chess_wm_shards_gold
+        canon_eval_cp[b] = float(eval_cps[b])
         canon_is_mate[b] = int(bool(is_mates[b]))
 
         moves_uci = moves_list[b].strip().split()
