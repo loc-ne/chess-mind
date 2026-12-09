@@ -330,6 +330,21 @@ class ChessWorldModelV3(nn.Module):
             "off_pv_pred": off_pv_pred,
         }
 
+    def forward(
+        self,
+        sq_feats_0: torch.Tensor,
+        rule_feats_0: torch.Tensor,
+        pv_actions: torch.Tensor,
+        off_pv_action: Optional[torch.Tensor] = None,
+    ) -> Dict[str, object]:
+        """Standard nn.Module forward (delegates to forward_phase1 for DDP/compile compatibility)."""
+        return self.forward_phase1(
+            sq_feats_0,
+            rule_feats_0,
+            pv_actions,
+            off_pv_action=off_pv_action,
+        )
+
     def count_parameters(self) -> Dict[str, int]:
         enc = sum(p.numel() for p in self.encoder.parameters())
         dyn = sum(p.numel() for p in self.dynamics.parameters())

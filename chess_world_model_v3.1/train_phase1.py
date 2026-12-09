@@ -28,6 +28,7 @@ Example — Stage 2/3 Curriculum Expansion (Resume K=1 -> K=6):
 """
 from __future__ import annotations
 import argparse
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -36,7 +37,9 @@ import time
 from typing import Dict
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
 from chess_wm import (
@@ -185,9 +188,15 @@ def evaluate(
     return metrics
 
 
+def unwrap_model(model: nn.Module) -> nn.Module:
+    while hasattr(model, "module") or hasattr(model, "_orig_mod"):
+        model = model.module if hasattr(model, "module") else model._orig_mod
+    return model
+
+
 def save_checkpoint(
     path: str,
-    model: ChessWorldModelV3,
+    model: nn.Module,
     ema_enc: EMAEncoder,
     optimizer: torch.optim.Optimizer,
     scaler: torch.cuda.amp.GradScaler,
@@ -196,7 +205,7 @@ def save_checkpoint(
     cfg,
 ):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    raw_model = model._orig_mod if hasattr(model, "_orig_mod") else model
+    raw_model = unwrap_model(model)
     torch.save(
         {
             "step": step,
@@ -213,17 +222,34 @@ def save_checkpoint(
 
 def main():
     args = parse_args()
-    os.makedirs(args.out_dir, exist_ok=True)
-    torch.manual_seed(args.seed)
-    random.seed(args.seed)
 
-    if args.tpu:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_ddp = (world_size > 1) and (not args.tpu) and torch.cuda.is_available()
+    is_main = (rank == 0)
+
+    if is_ddp:
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+        dist.init_process_group(backend="nccl")
+    elif args.tpu:
         import torch_xla.core.xla_model as xm
         device = xm.xla_device()
-        amp_dtype = torch.bfloat16
-        use_amp = False
     elif torch.cuda.is_available():
         device = torch.device("cuda")
+    else:
+        device = torch.device("cpu")
+
+    if is_main:
+        os.makedirs(args.out_dir, exist_ok=True)
+    torch.manual_seed(args.seed + rank)
+    random.seed(args.seed + rank)
+
+    if args.tpu:
+        amp_dtype = torch.bfloat16
+        use_amp = False
+    elif device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         if args.precision == "bf16" and torch.cuda.is_bf16_supported():
@@ -236,7 +262,6 @@ def main():
             amp_dtype = torch.float32
             use_amp = False
     else:
-        device = torch.device("cpu")
         amp_dtype = torch.float32
         use_amp = False
 
@@ -249,13 +274,17 @@ def main():
     optimizer = build_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
-    p_counts = model.count_parameters()
-    print(f"=== Chess World Model v3.1 ({args.preset} | rollout_k={cfg.rollout_k}) ===")
-    print(f"Device: {device} | AMP: {use_amp} ({amp_dtype}) | Rust Loader: {HAS_RUST_LOADER and not args.no_rust}")
-    print(
-        f"Params: Total={p_counts['total']/1e6:.2f}M "
-        f"(Enc={p_counts['encoder']/1e6:.2f}M, Dyn={p_counts['dynamics']/1e6:.2f}M, Heads={p_counts['heads']/1e6:.2f}M)"
-    )
+    if is_main:
+        p_counts = model.count_parameters()
+        print(f"=== Chess World Model v3.1 ({args.preset} | rollout_k={cfg.rollout_k}) ===")
+        print(
+            f"Device: {device} | DDP: {is_ddp} (world_size={world_size}) | "
+            f"AMP: {use_amp} ({amp_dtype}) | Rust Loader: {HAS_RUST_LOADER and not args.no_rust}"
+        )
+        print(
+            f"Params: Total={p_counts['total']/1e6:.2f}M "
+            f"(Enc={p_counts['encoder']/1e6:.2f}M, Dyn={p_counts['dynamics']/1e6:.2f}M, Heads={p_counts['heads']/1e6:.2f}M)"
+        )
 
     global_step = 0
     start_epoch = 0
@@ -270,16 +299,22 @@ def main():
                 scaler.load_state_dict(ckpt["scaler"])
             global_step = int(ckpt["step"])
             start_epoch = int(ckpt["epoch"])
-            print(f"Resumed full state from {args.resume} at epoch={start_epoch}, step={global_step}")
+            if is_main:
+                print(f"Resumed full state from {args.resume} at epoch={start_epoch}, step={global_step}")
         else:
-            print(
-                f"Loaded model & EMA weights from {args.resume} "
-                f"(curriculum transition -> rollout_k={cfg.rollout_k}, optimizer & step reset)"
-            )
+            if is_main:
+                print(
+                    f"Loaded model & EMA weights from {args.resume} "
+                    f"(curriculum transition -> rollout_k={cfg.rollout_k}, optimizer & step reset)"
+                )
 
     if args.compile and not args.tpu and hasattr(torch, "compile"):
-        print("Compiling model with torch.compile()...")
+        if is_main:
+            print("Compiling model with torch.compile()...")
         model = torch.compile(model)
+
+    if is_ddp:
+        model = DDP(model, device_ids=[local_rank], output_device=local_rank)
 
     use_rust = not args.no_rust
     train_ds = ChessWorldModelParquetDataset(
@@ -289,29 +324,33 @@ def main():
         shuffle_row_groups=True,
         seed=args.seed,
         use_rust=use_rust,
+        rank=rank,
+        world_size=world_size if is_ddp else 1,
     )
-    val_ds = ChessWorldModelParquetDataset(
-        args.val_parquet,
-        batch_size=args.batch_size,
-        rollout_k=cfg.rollout_k,
-        shuffle_row_groups=False,
-        seed=args.seed + 999,
-        use_rust=use_rust,
-        max_batches=args.val_batches,
-    )
-
     train_loader = DataLoader(
         train_ds,
         batch_size=None,
         num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
     )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=None,
-        num_workers=min(2, args.num_workers),
-        pin_memory=(device.type == "cuda"),
-    )
+
+    val_loader = None
+    if is_main:
+        val_ds = ChessWorldModelParquetDataset(
+            args.val_parquet,
+            batch_size=args.batch_size,
+            rollout_k=cfg.rollout_k,
+            shuffle_row_groups=False,
+            seed=args.seed + 999,
+            use_rust=use_rust,
+            max_batches=args.val_batches,
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=None,
+            num_workers=min(2, args.num_workers),
+            pin_memory=(device.type == "cuda"),
+        )
 
     log_path = os.path.join(args.out_dir, "train_log.jsonl")
     model.train()
@@ -328,22 +367,26 @@ def main():
             batch = move_batch(batch, device)
             t_star = random.randint(1, cfg.rollout_k)
 
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                out = model.forward_phase1(
-                    batch["sq_feats_all"][:, 0],
-                    batch["rule_feats_all"][:, 0],
-                    batch["pv_actions"],
-                    off_pv_action=batch["off_pv_action"],
-                )
-                with torch.no_grad():
-                    ema_z = ema_enc(batch["sq_feats_all"][:, t_star], batch["rule_feats_all"][:, t_star])
-                losses = criterion(out, batch, ema_z_target=ema_z, ema_step_idx=t_star)
-                loss_scaled = losses["total"] / args.grad_accum
+            is_accum_step = ((micro_step + 1) % args.grad_accum != 0)
+            sync_ctx = model.no_sync() if (is_ddp and is_accum_step) else nullcontext()
 
-            if scaler.is_enabled():
-                scaler.scale(loss_scaled).backward()
-            else:
-                loss_scaled.backward()
+            with sync_ctx:
+                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                    out = model(
+                        batch["sq_feats_all"][:, 0],
+                        batch["rule_feats_all"][:, 0],
+                        batch["pv_actions"],
+                        off_pv_action=batch["off_pv_action"],
+                    )
+                    with torch.no_grad():
+                        ema_z = ema_enc(batch["sq_feats_all"][:, t_star], batch["rule_feats_all"][:, t_star])
+                    losses = criterion(out, batch, ema_z_target=ema_z, ema_step_idx=t_star)
+                    loss_scaled = losses["total"] / args.grad_accum
+
+                if scaler.is_enabled():
+                    scaler.scale(loss_scaled).backward()
+                else:
+                    loss_scaled.backward()
 
             for k, v in losses.items():
                 running[k] = running.get(k, 0.0) + float(v.item())
@@ -369,13 +412,14 @@ def main():
                         optimizer.step()
 
                 optimizer.zero_grad(set_to_none=True)
-                raw_model = model._orig_mod if hasattr(model, "_orig_mod") else model
+                raw_model = unwrap_model(model)
                 ema_enc.update(raw_model.encoder)
                 global_step += 1
 
-                if global_step % args.log_every == 0:
+                if global_step % args.log_every == 0 and is_main:
                     dt = time.time() - t_start
-                    samples_per_sec = (args.log_every * args.batch_size * args.grad_accum) / max(dt, 1e-6)
+                    eff_world = world_size if is_ddp else 1
+                    samples_per_sec = (args.log_every * args.batch_size * args.grad_accum * eff_world) / max(dt, 1e-6)
                     vram_str = ""
                     if device.type == "cuda":
                         vram_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
@@ -397,31 +441,39 @@ def main():
                     t_start = time.time()
 
                 if global_step % args.val_every == 0:
-                    val_metrics = evaluate(
-                        model, ema_enc, criterion, val_loader, device, amp_dtype, use_amp,
-                        cfg.rollout_k, args.val_batches,
-                    )
-                    k_key = f"val_exact_board_t{cfg.rollout_k}"
-                    print(
-                        f"  >>> VAL @ Step {global_step}: "
-                        f"tot={val_metrics.get('val_total', 0):.3f} | "
-                        f"pol_top1(t=0)={val_metrics.get('val_policy_top1_t0', 0)*100:.2f}% | "
-                        f"exact(t=1)={val_metrics.get('val_exact_board_t1', 0)*100:.2f}% | "
-                        f"exact(t={cfg.rollout_k})={val_metrics.get(k_key, 0)*100:.2f}% | "
-                        f"off_pv={val_metrics.get('val_off_pv_exact', 0)*100:.2f}%",
-                        flush=True,
-                    )
-                    with open(log_path, "a", encoding="utf-8") as f:
-                        f.write(json.dumps({"step": global_step, "k": cfg.rollout_k, **val_metrics}) + "\n")
+                    if is_ddp:
+                        dist.barrier()
+                    if is_main:
+                        val_metrics = evaluate(
+                            unwrap_model(model), ema_enc, criterion, val_loader, device, amp_dtype, use_amp,
+                            cfg.rollout_k, args.val_batches,
+                        )
+                        k_key = f"val_exact_board_t{cfg.rollout_k}"
+                        print(
+                            f"  >>> VAL @ Step {global_step}: "
+                            f"tot={val_metrics.get('val_total', 0):.3f} | "
+                            f"pol_top1(t=0)={val_metrics.get('val_policy_top1_t0', 0)*100:.2f}% | "
+                            f"exact(t=1)={val_metrics.get('val_exact_board_t1', 0)*100:.2f}% | "
+                            f"exact(t={cfg.rollout_k})={val_metrics.get(k_key, 0)*100:.2f}% | "
+                            f"off_pv={val_metrics.get('val_off_pv_exact', 0)*100:.2f}%",
+                            flush=True,
+                        )
+                        with open(log_path, "a", encoding="utf-8") as f:
+                            f.write(json.dumps({"step": global_step, "k": cfg.rollout_k, **val_metrics}) + "\n")
+                    if is_ddp:
+                        dist.barrier()
 
                 if global_step % args.save_every == 0:
-                    ckpt_path = os.path.join(args.out_dir, f"ckpt_k{cfg.rollout_k}_step_{global_step}.pt")
-                    save_checkpoint(ckpt_path, model, ema_enc, optimizer, scaler, global_step, epoch, cfg)
-                    save_checkpoint(
-                        os.path.join(args.out_dir, "ckpt_latest.pt"),
-                        model, ema_enc, optimizer, scaler, global_step, epoch, cfg,
-                    )
-                    print(f"  >>> Saved checkpoint: {ckpt_path}", flush=True)
+                    if is_main:
+                        ckpt_path = os.path.join(args.out_dir, f"ckpt_k{cfg.rollout_k}_step_{global_step}.pt")
+                        save_checkpoint(ckpt_path, model, ema_enc, optimizer, scaler, global_step, epoch, cfg)
+                        save_checkpoint(
+                            os.path.join(args.out_dir, "ckpt_latest.pt"),
+                            model, ema_enc, optimizer, scaler, global_step, epoch, cfg,
+                        )
+                        print(f"  >>> Saved checkpoint: {ckpt_path}", flush=True)
+                    if is_ddp:
+                        dist.barrier()
 
                 if args.max_steps > 0 and global_step >= args.max_steps:
                     break
@@ -429,9 +481,14 @@ def main():
         if args.max_steps > 0 and global_step >= args.max_steps:
             break
 
-    final_path = os.path.join(args.out_dir, f"ckpt_k{cfg.rollout_k}_final.pt")
-    save_checkpoint(final_path, model, ema_enc, optimizer, scaler, global_step, epoch, cfg)
-    print(f"Phase 1 (K={cfg.rollout_k}) complete! Final checkpoint saved to: {final_path}")
+    if is_ddp:
+        dist.barrier()
+    if is_main:
+        final_path = os.path.join(args.out_dir, f"ckpt_k{cfg.rollout_k}_final.pt")
+        save_checkpoint(final_path, model, ema_enc, optimizer, scaler, global_step, epoch, cfg)
+        print(f"Phase 1 (K={cfg.rollout_k}) complete! Final checkpoint saved to: {final_path}")
+    if is_ddp:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

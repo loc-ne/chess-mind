@@ -318,6 +318,8 @@ class ChessWorldModelParquetDataset(IterableDataset):
         seed: int = 42,
         use_rust: bool = True,
         max_batches: Optional[int] = None,
+        rank: int = 0,
+        world_size: int = 1,
     ):
         super().__init__()
         assert pq is not None, "pyarrow is required to read Parquet files."
@@ -328,6 +330,8 @@ class ChessWorldModelParquetDataset(IterableDataset):
         self.seed = seed
         self.use_rust = use_rust and HAS_RUST_LOADER
         self.max_batches = max_batches
+        self.rank = max(0, int(rank))
+        self.world_size = max(1, int(world_size))
         self.epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
@@ -343,11 +347,16 @@ class ChessWorldModelParquetDataset(IterableDataset):
         if self.shuffle_row_groups:
             rng.shuffle(rg_indices)
 
+        if self.world_size > 1 and len(rg_indices) >= self.world_size:
+            usable = (len(rg_indices) // self.world_size) * self.world_size
+            rg_indices = rg_indices[:usable][self.rank :: self.world_size]
+
         if worker_info is not None:
             rg_indices = rg_indices[worker_info.id :: worker_info.num_workers]
-            worker_seed = self.seed + self.epoch * 1009 + worker_info.id * 9973
+            global_worker_id = self.rank * worker_info.num_workers + worker_info.id
+            worker_seed = self.seed + self.epoch * 1009 + global_worker_id * 9973
         else:
-            worker_seed = self.seed + self.epoch * 1009
+            worker_seed = self.seed + self.epoch * 1009 + self.rank * 9973
 
         cols = ["fen", "moves_uci", "eval_cp", "is_mate"]
         batch_counter = 0
