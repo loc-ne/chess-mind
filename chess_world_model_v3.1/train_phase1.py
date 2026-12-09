@@ -65,6 +65,8 @@ def parse_args():
     p.add_argument("--resume", type=str, default=None, help="Path to checkpoint .pt to resume")
     p.add_argument("--reset-optim", action="store_true",
                    help="Load only model & EMA weights from --resume and reset optimizer/step (for K=1->K=6)")
+    p.add_argument("--skip-steps", type=int, default=0,
+                   help="Fast-forward this many optimizer steps in the starting epoch (for exact resume without repeating data)")
 
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--max-steps", type=int, default=0, help="If >0, stop after this many optimizer steps")
@@ -322,6 +324,10 @@ def main():
         model = DDP(model, device_ids=[local_rank], output_device=local_rank)
 
     use_rust = not args.no_rust
+    skip_batches_per_rank = (args.skip_steps * args.grad_accum) // (world_size if is_ddp else 1)
+    if args.skip_steps > 0 and is_main:
+        print(f"Fast-forwarding {args.skip_steps} steps (~{skip_batches_per_rank} batches/rank) in starting epoch...")
+
     train_ds = ChessWorldModelParquetDataset(
         args.train_parquet,
         batch_size=args.batch_size,
@@ -331,6 +337,7 @@ def main():
         use_rust=use_rust,
         rank=rank,
         world_size=world_size if is_ddp else 1,
+        skip_batches=skip_batches_per_rank,
     )
     train_loader = DataLoader(
         train_ds,
@@ -367,6 +374,8 @@ def main():
     running_n = 0
 
     for epoch in range(start_epoch, args.epochs):
+        if epoch > start_epoch:
+            train_ds.skip_batches = 0
         train_ds.set_epoch(epoch)
         join_ctx = model.join() if is_ddp else nullcontext()
         with join_ctx:

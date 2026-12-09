@@ -319,6 +319,7 @@ class ChessWorldModelParquetDataset(IterableDataset):
         max_batches: Optional[int] = None,
         rank: int = 0,
         world_size: int = 1,
+        skip_batches: int = 0,
     ):
         super().__init__()
         assert pq is not None, "pyarrow is required to read Parquet files."
@@ -331,6 +332,7 @@ class ChessWorldModelParquetDataset(IterableDataset):
         self.max_batches = max_batches
         self.rank = max(0, int(rank))
         self.world_size = max(1, int(world_size))
+        self.skip_batches = max(0, int(skip_batches))
         self.epoch = 0
 
     def set_epoch(self, epoch: int) -> None:
@@ -354,13 +356,22 @@ class ChessWorldModelParquetDataset(IterableDataset):
             rg_indices = rg_indices[worker_info.id :: worker_info.num_workers]
             global_worker_id = self.rank * worker_info.num_workers + worker_info.id
             worker_seed = self.seed + self.epoch * 1009 + global_worker_id * 9973
+            worker_skip = self.skip_batches // worker_info.num_workers
         else:
             worker_seed = self.seed + self.epoch * 1009 + self.rank * 9973
+            worker_skip = self.skip_batches
 
         cols = ["fen", "moves_uci", "eval_cp", "is_mate"]
         batch_counter = 0
+        yielded_batches = 0
 
         for rg_idx in rg_indices:
+            if batch_counter < worker_skip:
+                rg_batches = pf.metadata.row_group(rg_idx).num_rows // self.batch_size
+                if batch_counter + rg_batches <= worker_skip:
+                    batch_counter += rg_batches
+                    continue
+
             table = pf.read_row_group(rg_idx, columns=cols)
             fens_col = table.column("fen").to_pylist()
             moves_col = table.column("moves_uci").to_pylist()
@@ -369,6 +380,9 @@ class ChessWorldModelParquetDataset(IterableDataset):
 
             n = len(fens_col)
             for start in range(0, n - self.batch_size + 1, self.batch_size):
+                if batch_counter < worker_skip:
+                    batch_counter += 1
+                    continue
                 end = start + self.batch_size
                 np_batch = process_batch(
                     fens_col[start:end],
@@ -381,5 +395,6 @@ class ChessWorldModelParquetDataset(IterableDataset):
                 )
                 yield {k: torch.from_numpy(v) for k, v in np_batch.items()}
                 batch_counter += 1
-                if self.max_batches is not None and batch_counter >= self.max_batches:
+                yielded_batches += 1
+                if self.max_batches is not None and yielded_batches >= self.max_batches:
                     return
