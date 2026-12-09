@@ -64,17 +64,17 @@ class AsyncStockfishOracle:
         self.stockfish_path = stockfish_path
         self.num_workers = num_workers
         self.depth = depth
-        self.task_q: mp.Queue = mp.Queue(maxsize=max_queue)
-        self.result_q: mp.Queue = mp.Queue(maxsize=max_queue)
+        self.ctx = mp.get_context("spawn")
+        self.task_q = self.ctx.Queue(maxsize=max_queue)
+        self.result_q = self.ctx.Queue(maxsize=max_queue)
         self.workers: List[mp.Process] = []
         self._started = False
 
     def start(self) -> None:
         if self._started or self.num_workers <= 0 or chess is None:
             return
-        ctx = mp.get_context("spawn")
         for _ in range(self.num_workers):
-            p = ctx.Process(
+            p = self.ctx.Process(
                 target=_stockfish_worker,
                 args=(self.stockfish_path, self.depth, self.task_q, self.result_q),
                 daemon=True,
