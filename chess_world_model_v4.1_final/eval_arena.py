@@ -20,6 +20,7 @@ import sys
 from typing import Dict, Optional, Tuple
 
 import chess
+import chess.pgn
 import torch
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -202,12 +203,14 @@ def play_match(
     device: torch.device,
     name_a: str = "ModelA",
     name_b: str = "ModelB",
+    pgn_out: Optional[str] = None,
 ):
     mcts_a = LatentMCTS(model_a, num_simulations=sims_a) if mode_a == "mcts" else None
     mcts_b = LatentMCTS(model_b, num_simulations=sims_b) if mode_b == "mcts" else None
 
     w = d = l = 0
     voc_depths = []
+    pgn_games = []
 
     for g in range(games):
         board = chess.Board()
@@ -244,11 +247,28 @@ def play_match(
         else:
             l += 1
         result = outcome.result() if outcome is not None else "*(ply cap)"
+        if pgn_out:
+            game = chess.pgn.Game.from_board(board)
+            game.headers["Event"] = "ChessWM Arena"
+            game.headers["Round"] = str(g + 1)
+            game.headers["White"] = f"{name_a} ({mode_a})" if a_is_white else f"{name_b} ({mode_b})"
+            game.headers["Black"] = f"{name_b} ({mode_b})" if a_is_white else f"{name_a} ({mode_a})"
+            game.headers["Result"] = outcome.result() if outcome is not None else "1/2-1/2"
+            if outcome is None:
+                game.headers["Termination"] = "Adjudicated draw (ply cap)"
+            game.comment = "First 4 plies are random opening moves"
+            pgn_games.append(game)
         print(
             f"  game {g + 1}/{games}: A plays {'White' if a_is_white else 'Black'} | {result} "
             f"({board.ply()} plies) | running A: W={w} D={d} L={l}",
             flush=True,
         )
+
+    if pgn_out:
+        with open(pgn_out, "w", encoding="utf-8") as f:
+            for game in pgn_games:
+                print(game, file=f, end="\n\n")
+        print(f"Saved {len(pgn_games)} games to {pgn_out}", flush=True)
 
     elo, ci = elo_diff(w, d, l)
     extra = f" | avg_voc_depth={sum(voc_depths)/max(1,len(voc_depths)):.2f}" if voc_depths else ""
@@ -268,6 +288,7 @@ def main():
     p.add_argument("--games", type=int, default=50)
     p.add_argument("--sims-a", type=int, default=32)
     p.add_argument("--sims-b", type=int, default=32)
+    p.add_argument("--pgn-out", type=str, default="arena_games.pgn", help="Write all games as PGN ('' to disable)")
     args = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -283,7 +304,7 @@ def main():
     print(f"Arena: {name_a} ({args.mode_a}) vs {name_b} ({args.mode_b}), {args.games} games, swapped colors", flush=True)
     play_match(
         model_a, model_b, args.mode_a, args.mode_b, args.games, args.sims_a, args.sims_b, device,
-        name_a=name_a, name_b=name_b,
+        name_a=name_a, name_b=name_b, pgn_out=args.pgn_out or None,
     )
 
 
