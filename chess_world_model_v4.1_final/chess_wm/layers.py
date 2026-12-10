@@ -12,6 +12,9 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+_HAS_FUSED_RMS = hasattr(F, "rms_norm")
 
 
 class _GradScaleFn(torch.autograd.Function):
@@ -39,6 +42,11 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
+        if _HAS_FUSED_RMS:
+            # Cùng công thức (fp32, rồi nhân weight) nhưng 1 kernel: autograd chỉ giữ x_fp32 + rstd thay vì ~5 tensor fp32.
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                y = F.rms_norm(x.float(), (x.shape[-1],), eps=self.eps)
+            return y.to(orig_dtype) * self.weight
         x_fp32 = x.float()
         norm = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (x_fp32 * norm).to(orig_dtype) * self.weight
@@ -189,8 +197,15 @@ class GABTransformerBlock(nn.Module):
 
         self.norm2 = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
+        self.grad_checkpointing = False
 
     def forward(self, x: torch.Tensor, attn_bias: torch.Tensor) -> torch.Tensor:
+        if self.grad_checkpointing and self.training and torch.is_grad_enabled():
+            # Chỉ giữ đầu vào block, tính lại phần trong khi backward (~+30% FLOP, activation giảm ~10x).
+            return checkpoint(self._forward, x, attn_bias, use_reentrant=False)
+        return self._forward(x, attn_bias)
+
+    def _forward(self, x: torch.Tensor, attn_bias: torch.Tensor) -> torch.Tensor:
         B, T, D = x.shape
         h = self.norm1(x)
         qkv = self.qkv(h).view(B, T, 3, self.n_heads, self.d_head)

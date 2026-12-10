@@ -279,6 +279,14 @@ class ChessWorldModelV4(nn.Module):
         self.reasoning = ReasoningBrain(cfg)
         self.heads = PredictionHeads(cfg)
 
+    def set_grad_checkpointing(self, enabled: bool = True) -> int:
+        n = 0
+        for m in self.modules():
+            if isinstance(m, GABTransformerBlock):
+                m.grad_checkpointing = enabled
+                n += 1
+        return n
+
     def encode(self, square_feats: torch.Tensor, rule_feats: torch.Tensor) -> torch.Tensor:
         return self.encoder(square_feats, rule_feats)
 

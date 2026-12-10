@@ -10,10 +10,11 @@ LOCAL_DATA = "/content/data_gold_v4"                              # chép về S
 OUT_DIR = "/content/drive/MyDrive/ckpt_v4_1_pro"                  # checkpoint lưu thẳng lên Drive
 
 PRESET = "pro"          # ~38.5M tham số
-BATCH = 256             # A100 40/80GB + bf16
+BATCH = 256             # cần GRAD_CKPT trên A100 40GB (đo: ~49 MB/mẫu có ckpt, ~277 MB/mẫu không ckpt)
 ACCUM = 4               # batch hiệu dụng 1024
 EPOCHS = 1              # ~18.5K optimizer step trên 19M mẫu; resume thêm epoch sau khi xem val
 LR = 3e-4
+GRAD_CKPT = True        # bắt buộc với BATCH=256 trên 40GB; tắt thì hạ BATCH=96, ACCUM=11
 WORKERS = max(2, (os.cpu_count() or 4) - 2)
 
 def sh(cmd, **kw):
@@ -55,7 +56,7 @@ cmd = [
     "--precision", "bf16", "--num-workers", str(WORKERS),
     "--log-every", "50", "--val-every", "1000", "--val-batches", "40", "--save-every", "500",
     "--keep-last", "3", "--out-dir", OUT_DIR, "--resume", "auto",
-]
+] + (["--grad-ckpt"] if GRAD_CKPT else [])
 print("$", " ".join(cmd), flush=True)
 p = subprocess.Popen(cmd, cwd=CODE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 for line in p.stdout:

@@ -66,6 +66,8 @@ def parse_args():
     p.add_argument("--precision", type=str, default="bf16", choices=["fp32", "fp16", "bf16"])
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--compile", action="store_true")
+    p.add_argument("--grad-ckpt", action="store_true",
+                   help="Gradient checkpointing từng Transformer block: activation ~277 -> ~49 MB/mẫu (pro), +~25%% thời gian")
     p.add_argument("--tpu", action="store_true")
     p.add_argument("--no-rust", action="store_true")
 
@@ -330,6 +332,10 @@ def main():
 
     model = ChessWorldModelV4(cfg).to(device)
     ema_enc = EMAEncoder(model.encoder, decay=args.ema_decay).to(device)
+    if args.grad_ckpt:
+        n_ck = model.set_grad_checkpointing(True)
+        if is_main:
+            print(f"Gradient checkpointing: {n_ck} Transformer block")
     criterion = Phase1LossV4(cfg).to(device)
     optimizer = build_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)
     scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda" and amp_dtype == torch.float16))
@@ -375,6 +381,8 @@ def main():
 
     use_rust = not args.no_rust
     skip_batches_per_rank = args.skip_steps * args.grad_accum  # mỗi rank chạy grad_accum micro-batch / step
+    if is_main and skip_batches_per_rank > 0:
+        print(f"Resume: bỏ qua {args.skip_steps:,} step = {skip_batches_per_rank:,} micro-batch đã train trong epoch {start_epoch}", flush=True)
 
     train_ds = ChessWorldModelParquetDataset(
         args.train_parquet,
@@ -449,8 +457,8 @@ def main():
                     else:
                         loss_scaled.backward()
 
-                for k, v in losses.items():
-                    running[k] = running.get(k, 0.0) + float(v.item())
+                for k, v in losses.items():  # cộng dồn trên GPU, chỉ đồng bộ CPU khi log
+                    running[k] = running.get(k, 0.0) + v.detach().float()
                 running_n += 1
                 micro_step += 1
 
@@ -480,7 +488,7 @@ def main():
                         dt = time.time() - t_start
                         eff_world = world_size if is_ddp else 1
                         pos_s = (args.log_every * args.batch_size * args.grad_accum * eff_world) / max(dt, 1e-6)
-                        avg = {k: v / max(1, running_n) for k, v in running.items()}
+                        avg = {k: float(v) / max(1, running_n) for k, v in running.items()}
                         print(
                             f"[Ep {epoch} | K={cfg.rollout_k} | Step {global_step:6d}] "
                             f"lr={lr:.2e} | {pos_s:6.1f} pos/s | tot={avg['total']:.3f} | "
