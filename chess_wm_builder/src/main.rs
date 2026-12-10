@@ -1,11 +1,38 @@
+//! chess_wm_builder v4 — Golden Dataset builder cho Chess World Model v4.
+//!
+//! Đọc `lichess_db_eval.jsonl(.zst)` và ghi các shard Parquet theo đặc tả
+//! `dataset_master_v4_20m_m_u.md` (schema v4):
+//!   * PV1 lấy từ bản eval SÂU NHẤT (depth >= min_depth).
+//!   * Off-PV lấy từ bản eval Multi-PV sâu nhất, chọn biến phụ có ΔV lớn nhất.
+//!   * 100% mẫu có Multi-PV thật (golden: không có mẫu Single-PV).
+//!   * Bộ lọc: đồng thuận nước đi giữa 2 bản eval, thứ tự Multi-PV nhất quán,
+//!     xác thực luật bằng shakmaty, kiểm tra chiếu hết khớp số nước mate,
+//!     chống khai cuộc thuộc lòng, khử trùng Zobrist64.
+//!   * Hạn mức nhịp đều (lockstep pacing) trên 3 trục Phase × Eval × Regret:
+//!     mọi nhóm đầy cùng nhịp nên phân phối dữ liệu không trôi theo thời gian
+//!     (shard đầu và shard cuối giống nhau).
+//!   * Tách Val theo băm Zobrist (5%), ghi manifest.json kèm số liệu QA.
+//!
+//! Cách dùng:
+//!   chess_wm_builder <input.jsonl.zst | - | -raw> <out_dir> [key=value ...]
+//!     -    : đọc zstd từ STDIN
+//!     -raw : đọc JSONL đã giải nén từ STDIN (dùng với `zstd -dc -T0`)
+//!   Tham số (mặc định):
+//!     target=20000000 sample=100 min_depth=20 min_knodes=500 val_permille=50
+//!     shard_size=1000000 row_group=50000 slack=20000 pacing=1 (0 = tắt hạn mức, để đo phân phối)
+//!   Tương thích ngược: tham số thứ 3 là số trơn => sample (phần trăm).
+
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow::array::{BooleanArray, Int16Array, StringArray, UInt8Array};
+use arrow::array::{
+    ArrayRef, BooleanArray, Float32Array, Int32Array, StringArray, UInt32Array, UInt64Array,
+    UInt8Array,
+};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
@@ -13,38 +40,87 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
 use serde::Deserialize;
-use shakmaty::fen::Fen;
+use serde_json::json;
+use shakmaty::fen::{Epd, Fen};
 use shakmaty::uci::UciMove;
 use shakmaty::zobrist::Zobrist64;
-use shakmaty::{CastlingMode, Chess, Color, EnPassantMode, Move, Position};
+use shakmaty::{CastlingMode, Chess, Color, EnPassantMode, Move, Position, PositionError};
 
-// ================= CẤU HÌNH VÀNG RÒNG =================
-const TARGET_SAMPLES: usize = 10_000_000;
-const K_STEPS: usize = 6;              // Chuỗi chuẩn 6 nửa nước
-const MIN_DEPTH: u32 = 20;             // Depth >= 20 với Multi-PV = 2 (nhanh & rất nhiều mẫu)
-const MIN_KNODES: u64 = 500;           // Tối thiểu 500k nodes
-const MIN_PIECES: u8 = 4;              // Mở xuống 4 quân để hứng trọn tàn cuộc & phong cấp
-const MAX_ABS_CP: i32 = 900;           // Thế cờ thường: |cp| <= 900
-const MAX_PROMO_CP: i32 = 1500;        // Thế cờ có phong cấp: nới lên 1500 để không bị lọc mất
-const MATE_CP: i16 = 10_000;
+// ============================ HẰNG SỐ CỐ ĐỊNH ============================
+const K_STEPS: usize = 6; // PV1 và Off-PV: tối đa 6 nửa nước
+const MIN_PIECES: u32 = 4;
+const MAX_ABS_CP: i32 = 900; // PV1 thường: |cp| <= 900
+const MAX_PROMO_CP: i32 = 1500; // PV1 có phong cấp trong 6 nước: nới lên 1500
+const WIN_PROB_K: f64 = 0.003_682_08; // p = sigmoid(K * cp), chuẩn Lichess
+const ORDER_TOL: f64 = 0.02; // Multi-PV: pvs[i] không được tốt hơn pvs[0] quá 0.02
+const OPENING_HOME_MATCH: u32 = 28; // 32 quân và >= 28 quân còn nguyên ô xuất phát => bỏ
+const CHUNK_LINES: usize = 65_536;
 
-// QUAN TRỌNG: Lichess JSONL lưu cp/mate theo góc nhìn TRẮNG (White-centric).
-// - true  : Đổi sang Side-to-Move (+ = người tới lượt ưu thế) ngay khi tạo Parquet.
-// - false : Giữ nguyên White-centric (chỉ chọn false nếu chess_wm_loader tự đảo dấu).
-const CONVERT_TO_STM: bool = true;
+// Hạn mức tỷ lệ (mỗi trục cộng = 1.0)
+const PHASE_NAMES: [&str; 3] = ["opening_25_32", "middlegame_15_24", "endgame_4_14"];
+const PHASE_QUOTA: [f64; 3] = [0.36, 0.37, 0.27];
+const EVAL_NAMES: [&str; 4] = ["balanced_le100", "advantage_101_350", "decisive_351_plus", "forced_mate"];
+const EVAL_QUOTA: [f64; 4] = [0.46, 0.25, 0.17, 0.12];
+const REGRET_NAMES: [&str; 3] = ["flat_lt003", "subtle_003_010", "trap_ge010"];
+const REGRET_QUOTA: [f64; 3] = [0.42, 0.26, 0.32];
+const REGRET_EDGES: [f64; 2] = [0.03, 0.10];
 
-const DEFAULT_SAMPLE_PERCENT: u64 = 20; // Quét 20% để nhanh đủ 10M Multi-PV sạch
-const CHUNK_LINES: usize = 65_536;       // Tăng chunk để tối ưu Rayon
-const BATCH_SIZE: usize = 250_000;
-const SHARD_SIZE: usize = 1_000_000;
+// ============================ CẤU HÌNH CLI ============================
+#[derive(Clone)]
+struct Cfg {
+    target: usize,
+    sample: u64,
+    min_depth: u32,
+    min_knodes: u64,
+    val_permille: u64,
+    shard_size: usize,
+    row_group: usize,
+    slack: usize,
+    pacing: bool,
+}
 
-// Hạn mức phân phối (Tổng = TARGET_SAMPLES)
-// Phase: [Opening 25..=32, Middlegame 15..=24, Endgame 4..=14]
-const PHASE_QUOTAS: [usize; 3] = [2_800_000, 4_500_000, 2_700_000];
-// Eval: [Balanced <=100, Advantage 101..=350, Decisive 351..=1500, Forced Mate]
-const EVAL_QUOTAS: [usize; 4] = [3_500_000, 3_500_000, 2_000_000, 1_000_000];
-// ======================================================
+impl Default for Cfg {
+    fn default() -> Self {
+        Self {
+            target: 20_000_000,
+            sample: 100,
+            min_depth: 20,
+            min_knodes: 500,
+            val_permille: 50,
+            shard_size: 1_000_000,
+            row_group: 50_000,
+            slack: 20_000,
+            pacing: true,
+        }
+    }
+}
 
+fn parse_cfg(extra: &[String]) -> Result<Cfg, String> {
+    let mut c = Cfg::default();
+    for (i, a) in extra.iter().enumerate() {
+        let (k, v) = match a.split_once('=') {
+            Some(kv) => kv,
+            None if i == 0 => ("sample", a.as_str()),
+            None => return Err(format!("Tham số không hợp lệ: {a}")),
+        };
+        let n: u64 = v.parse().map_err(|_| format!("Giá trị không phải số: {a}"))?;
+        match k {
+            "target" => c.target = n as usize,
+            "sample" => c.sample = n.min(100),
+            "min_depth" => c.min_depth = n as u32,
+            "min_knodes" => c.min_knodes = n,
+            "val_permille" => c.val_permille = n.min(1000),
+            "shard_size" => c.shard_size = (n as usize).max(1),
+            "row_group" => c.row_group = (n as usize).max(1),
+            "slack" => c.slack = n as usize,
+            "pacing" => c.pacing = n != 0,
+            _ => return Err(format!("Không biết tham số: {k}")),
+        }
+    }
+    Ok(c)
+}
+
+// ============================ JSON LICHESS ============================
 #[derive(Deserialize)]
 struct LichessEvalLine {
     fen: String,
@@ -54,6 +130,7 @@ struct LichessEvalLine {
 #[derive(Deserialize)]
 struct EvalBlock {
     depth: u32,
+    #[serde(default)]
     knodes: u64,
     pvs: Vec<PvEntry>,
 }
@@ -62,94 +139,87 @@ struct EvalBlock {
 struct PvEntry {
     cp: Option<i32>,
     mate: Option<i32>,
+    #[serde(default)]
     line: String,
 }
 
-struct CleanSample {
+// ============================ LÝ DO LOẠI ============================
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Reject {
+    Parse = 0,
+    RootTerminal,
+    FewPieces,
+    OpeningBook,
+    NoDeepEval,
+    NoMultiPv,
+    Disagree,
+    OrderInconsistent,
+    PvIllegal,
+    PvShort,
+    MateMismatch,
+    EvalRange,
+    OffPvIllegal,
+    Duplicate,
+    Quota,
+}
+const N_REJECT: usize = 15;
+const REJECT_NAMES: [&str; N_REJECT] = [
+    "parse_or_invalid_position",
+    "root_terminal",
+    "few_pieces",
+    "opening_book",
+    "no_eval_depth_knodes",
+    "no_multipv_eval",
+    "deep_vs_multipv_disagree",
+    "multipv_order_inconsistent",
+    "pv_illegal",
+    "pv_short_not_terminal",
+    "mate_mismatch",
+    "eval_out_of_range",
+    "offpv_illegal",
+    "duplicate_zobrist",
+    "quota_pacing",
+];
+
+// ============================ MẪU SẠCH ============================
+struct Sample {
     zobrist: u64,
     fen: String,
-    moves_uci: String,
-    eval_cp: i16,
-    is_mate: bool,
     depth: u8,
+    knodes: u32,
+    multipv: u8,
     piece_count: u8,
-    alt_move: Option<String>,
-    alt_cp: Option<i16>,
-    phase_idx: usize,
+    phase: u8,
+    pv_eval_cp: i32,
+    pv_is_mate: bool,
+    pv_moves: String,
+    pv_len: u8,
+    pv_terminal: u8,
+    offpv_rank: u8,
+    offpv_depth: u8,
+    offpv_eval_cp: i32,
+    offpv_is_mate: bool,
+    offpv_moves: String,
+    offpv_len: u8,
+    delta_v: f32,
+    // phân loại (không ghi xuống đĩa)
     eval_idx: usize,
-    has_promo: bool,
-    has_ep: bool,
-}
-
-struct SampleBuffer {
-    cap: usize,
-    fens: Vec<String>,
-    moves: Vec<String>,
-    eval_cps: Vec<i16>,
-    is_mates: Vec<bool>,
-    depths: Vec<u8>,
-    piece_counts: Vec<u8>,
-    alt_moves: Vec<Option<String>>,
-    alt_cps: Vec<Option<i16>>,
-}
-
-impl SampleBuffer {
-    fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            fens: Vec::with_capacity(cap),
-            moves: Vec::with_capacity(cap),
-            eval_cps: Vec::with_capacity(cap),
-            is_mates: Vec::with_capacity(cap),
-            depths: Vec::with_capacity(cap),
-            piece_counts: Vec::with_capacity(cap),
-            alt_moves: Vec::with_capacity(cap),
-            alt_cps: Vec::with_capacity(cap),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.fens.len()
-    }
-
-    fn push(&mut self, s: CleanSample) {
-        self.fens.push(s.fen);
-        self.moves.push(s.moves_uci);
-        self.eval_cps.push(s.eval_cp);
-        self.is_mates.push(s.is_mate);
-        self.depths.push(s.depth);
-        self.piece_counts.push(s.piece_count);
-        self.alt_moves.push(s.alt_move);
-        self.alt_cps.push(s.alt_cp);
-    }
-
-    /// Zero-copy: dùng std::mem::take thay cho .clone()
-    fn take_record_batch(&mut self, schema: &Arc<Schema>) -> RecordBatch {
-        let cap = self.cap;
-        let cols: Vec<Arc<dyn arrow::array::Array>> = vec![
-            Arc::new(StringArray::from(std::mem::replace(&mut self.fens, Vec::with_capacity(cap)))),
-            Arc::new(StringArray::from(std::mem::replace(&mut self.moves, Vec::with_capacity(cap)))),
-            Arc::new(Int16Array::from(std::mem::replace(&mut self.eval_cps, Vec::with_capacity(cap)))),
-            Arc::new(BooleanArray::from(std::mem::replace(&mut self.is_mates, Vec::with_capacity(cap)))),
-            Arc::new(UInt8Array::from(std::mem::replace(&mut self.depths, Vec::with_capacity(cap)))),
-            Arc::new(UInt8Array::from(std::mem::replace(&mut self.piece_counts, Vec::with_capacity(cap)))),
-            Arc::new(StringArray::from(std::mem::replace(&mut self.alt_moves, Vec::with_capacity(cap)))),
-            Arc::new(Int16Array::from(std::mem::replace(&mut self.alt_cps, Vec::with_capacity(cap)))),
-        ];
-        RecordBatch::try_new(schema.clone(), cols).expect("Tạo RecordBatch thất bại")
-    }
+    regret_idx: usize,
+    rare: bool, // có phong cấp / bắt tốt qua đường trong PV1 => được vượt hạn mức
 }
 
 #[inline]
 fn should_sample(line_idx: u64, sample_percent: u64) -> bool {
-    if sample_percent >= 100 {
-        return true;
-    }
-    let mut z = line_idx.wrapping_add(0x9e3779b97f4a7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-    z = z ^ (z >> 31);
-    (z % 100) < sample_percent
+    sample_percent >= 100 || splitmix64(line_idx) % 100 < sample_percent
+}
+
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 #[inline]
@@ -160,344 +230,673 @@ fn parse_lichess_uci(mv_str: &str, pos: &Chess) -> Option<Move> {
         }
     }
     let std_castle = match mv_str {
-        "e1h1" => Some("e1g1"),
-        "e1a1" => Some("e1c1"),
-        "e8h8" => Some("e8g8"),
-        "e8a8" => Some("e8c8"),
-        _ => None,
-    }?;
+        "e1h1" => "e1g1",
+        "e1a1" => "e1c1",
+        "e8h8" => "e8g8",
+        "e8a8" => "e8c8",
+        _ => return None,
+    };
     std_castle.parse::<UciMove>().ok()?.to_move(pos).ok()
 }
 
+/// Điểm theo góc nhìn bên đi ở s0 (STM). Trả về (giá trị, is_mate) với giá trị = cp hoặc số nước mate có dấu.
 #[inline]
-fn to_perspective(val: i16, turn: Color) -> i16 {
-    if CONVERT_TO_STM && turn == Color::Black {
-        val.saturating_neg()
-    } else {
-        val
-    }
-}
-
-#[inline]
-fn classify_eval(pv: &PvEntry, max_cp: i32, turn: Color) -> Option<(i16, bool, usize)> {
+fn stm_score(pv: &PvEntry, turn: Color) -> Option<(i32, bool)> {
+    let flip = |v: i32| if turn == Color::Black { -v } else { v };
     if let Some(m) = pv.mate {
         if m == 0 {
             return None;
         }
-        let raw = if m > 0 { MATE_CP } else { -MATE_CP };
-        return Some((to_perspective(raw, turn), true, 3));
+        return Some((flip(m), true));
     }
-    let cp = pv.cp?;
-    let abs_cp = cp.abs();
-    if abs_cp > max_cp {
-        return None;
-    }
-    let bucket = if abs_cp <= 100 {
-        0
-    } else if abs_cp <= 350 {
-        1
-    } else {
-        2
-    };
-    Some((to_perspective(cp as i16, turn), false, bucket))
+    pv.cp.map(|c| (flip(c.clamp(-30_000, 30_000)), false))
 }
 
-fn process_line(line: &str) -> Option<CleanSample> {
-    // Lọc thô siêu tốc trước khi gọi serde_json
-    if !line.contains("\"pvs\"") {
-        return None;
-    }
-    let parsed: LichessEvalLine = serde_json::from_str(line).ok()?;
-    if parsed.evals.is_empty() {
-        return None;
-    }
-
-    let fen_obj: Fen = parsed.fen.parse().ok()?;
-    let root_pos: Chess = fen_obj.into_position(CastlingMode::Standard).ok()?;
-    if root_pos.is_game_over() {
-        return None;
-    }
-
-    let piece_count = root_pos.board().occupied().count() as u8;
-    if piece_count < MIN_PIECES {
-        return None;
-    }
-
-    let legal_count = root_pos.legal_moves().len();
-    if legal_count == 0 {
-        return None;
-    }
-
-    // CHỐT CHẤT LƯỢNG: Bắt buộc chọn EvalBlock có >= 2 PVs (trừ khi chỉ có 1 nước hợp lệ duy nhất)
-    let chosen_eval = if legal_count >= 2 {
-        parsed
-            .evals
-            .iter()
-            .filter(|e| e.depth >= MIN_DEPTH && e.knodes >= MIN_KNODES && e.pvs.len() >= 2)
-            .max_by_key(|e| (e.depth, e.knodes))?
+#[inline]
+fn win_prob(score: i32, is_mate: bool) -> f64 {
+    if is_mate {
+        if score > 0 { 1.0 } else { 0.0 }
     } else {
-        parsed
-            .evals
-            .iter()
-            .filter(|e| e.depth >= MIN_DEPTH && e.knodes >= MIN_KNODES && !e.pvs.is_empty())
-            .max_by_key(|e| (e.depth, e.knodes))?
-    };
-
-    let pv0 = &chosen_eval.pvs[0];
-    let raw_moves: Vec<&str> = pv0.line.split_whitespace().take(K_STEPS).collect();
-    if raw_moves.len() < K_STEPS {
-        return None;
+        1.0 / (1.0 + (-WIN_PROB_K * score as f64).exp())
     }
+}
 
-    let mut sim_pos = root_pos.clone();
-    let mut std_moves = Vec::with_capacity(K_STEPS);
-    let mut has_promo = false;
-    for mv_str in raw_moves {
-        let m = parse_lichess_uci(mv_str, &sim_pos)?;
-        if m.promotion().is_some() {
-            has_promo = true;
-        }
-        std_moves.push(UciMove::from_standard(m).to_string());
-        sim_pos.play_unchecked(m);
-    }
-
-    let turn = root_pos.turn();
-    let max_cp = if has_promo { MAX_PROMO_CP } else { MAX_ABS_CP };
-    let (eval_cp, is_mate, eval_idx) = classify_eval(pv0, max_cp, turn)?;
-
-    // Lấy alt_move & alt_cp từ CHÍNH chosen_eval để đảm bảo 100% cùng depth và cùng search tree
-    let mut alt_move = None;
-    let mut alt_cp = None;
-    if chosen_eval.pvs.len() >= 2 {
-        let pv1 = &chosen_eval.pvs[1];
-        if let Some(first_alt) = pv1.line.split_whitespace().next() {
-            if let Some(m_alt) = parse_lichess_uci(first_alt, &root_pos) {
-                let alt_uci = UciMove::from_standard(m_alt).to_string();
-                if alt_uci != std_moves[0] {
-                    if let Some(m) = pv1.mate {
-                        if m != 0 {
-                            let raw = if m > 0 { MATE_CP } else { -MATE_CP };
-                            alt_move = Some(alt_uci);
-                            alt_cp = Some(to_perspective(raw, turn));
-                        }
-                    } else if let Some(c) = pv1.cp {
-                        alt_move = Some(alt_uci);
-                        alt_cp = Some(to_perspective(c.clamp(-9999, 9999) as i16, turn));
-                    }
-                }
-            }
-        }
-        // Nếu thế cờ có >= 2 nước hợp lệ mà không lấy được alt_move hợp lệ -> loại bỏ
-        if alt_move.is_none() {
-            return None;
-        }
-    }
-
-    let phase_idx = if piece_count >= 25 {
-        0
-    } else if piece_count >= 15 {
+/// 0 = chưa kết thúc, 1 = chiếu hết, 2 = hòa (hết nước / không đủ quân).
+#[inline]
+fn terminal_kind(pos: &Chess) -> u8 {
+    if pos.is_checkmate() {
         1
-    } else {
+    } else if pos.is_stalemate() || pos.is_insufficient_material() {
         2
+    } else {
+        0
+    }
+}
+
+struct Line {
+    uci: Vec<String>,
+    terminal: u8,
+    has_promo: bool,
+    has_ep: bool,
+    illegal: bool, // gặp nước không hợp lệ trước khi đủ K_STEPS
+}
+
+/// Xác thực tối đa K_STEPS nước của một line bằng shakmaty. Dừng sớm nếu gặp thế kết thúc.
+fn walk_line(root: &Chess, line: &str) -> Line {
+    let mut pos = root.clone();
+    let mut out = Line { uci: Vec::with_capacity(K_STEPS), terminal: 0, has_promo: false, has_ep: false, illegal: false };
+    for mv_str in line.split_whitespace().take(K_STEPS) {
+        let m = match parse_lichess_uci(mv_str, &pos) {
+            Some(m) => m,
+            None => {
+                out.illegal = true;
+                break;
+            }
+        };
+        out.has_promo |= m.promotion().is_some();
+        out.has_ep |= m.is_en_passant();
+        out.uci.push(UciMove::from_standard(m.clone()).to_string());
+        pos.play_unchecked(m);
+        out.terminal = terminal_kind(&pos);
+        if out.terminal != 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn home_square_matches(pos: &Chess) -> u32 {
+    let start = Chess::default();
+    let sb = start.board();
+    let b = pos.board();
+    let mut n = 0;
+    for sq in sb.occupied() {
+        if b.piece_at(sq) == sb.piece_at(sq) {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
+    if !line.contains("\"pvs\"") {
+        return Err(Reject::Parse);
+    }
+    let parsed: LichessEvalLine = serde_json::from_str(line).map_err(|_| Reject::Parse)?;
+    let fen: Fen = parsed.fen.parse().map_err(|_| Reject::Parse)?;
+    // Lichess đôi khi ghi quyền nhập thành không khớp vị trí vua/xe: bỏ quyền sai, giữ thế cờ.
+    let root: Chess = fen
+        .into_position(CastlingMode::Standard)
+        .or_else(PositionError::ignore_invalid_castling_rights)
+        .map_err(|_| Reject::Parse)?;
+    if root.is_game_over() {
+        return Err(Reject::RootTerminal);
+    }
+    let piece_count = root.board().occupied().count() as u32;
+    if piece_count < MIN_PIECES {
+        return Err(Reject::FewPieces);
+    }
+    if piece_count == 32 && home_square_matches(&root) >= OPENING_HOME_MATCH {
+        return Err(Reject::OpeningBook);
+    }
+    if root.legal_moves().len() < 2 {
+        // Nước duy nhất: không có nhánh phản thực thật, không có giá trị học Policy.
+        return Err(Reject::NoMultiPv);
+    }
+
+    let ok = |e: &&EvalBlock| e.depth >= cfg.min_depth && e.knodes >= cfg.min_knodes && !e.pvs.is_empty();
+    let deep = parsed
+        .evals
+        .iter()
+        .filter(ok)
+        .max_by_key(|e| (e.depth, e.pvs.len(), e.knodes))
+        .ok_or(Reject::NoDeepEval)?;
+    let multi = parsed
+        .evals
+        .iter()
+        .filter(ok)
+        .filter(|e| e.pvs.len() >= 2)
+        .max_by_key(|e| (e.depth, e.pvs.len(), e.knodes))
+        .ok_or(Reject::NoMultiPv)?;
+
+    let turn = root.turn();
+
+    // ---------- PV1 từ bản eval sâu nhất ----------
+    let pv0 = &deep.pvs[0];
+    let pv = walk_line(&root, &pv0.line);
+    if pv.uci.is_empty() || (pv.illegal && pv.uci.len() < K_STEPS) {
+        return Err(Reject::PvIllegal);
+    }
+    if pv.uci.len() < K_STEPS && pv.terminal == 0 {
+        return Err(Reject::PvShort);
+    }
+    let (pv_score, pv_is_mate) = stm_score(pv0, turn).ok_or(Reject::Parse)?;
+
+    // Chiếu hết phải khớp: mate N (bên đi chiếu) = 2N-1 nửa nước; bị chiếu hết trong N = 2N nửa nước.
+    if pv_is_mate {
+        let plies = if pv_score > 0 { 2 * pv_score - 1 } else { -2 * pv_score } as usize;
+        if plies <= K_STEPS && !(pv.terminal == 1 && pv.uci.len() == plies) {
+            return Err(Reject::MateMismatch);
+        }
+    } else if pv.terminal == 1 {
+        return Err(Reject::MateMismatch);
+    }
+
+    let eval_idx = if pv_is_mate {
+        3
+    } else {
+        let a = pv_score.abs();
+        let cap = if pv.has_promo { MAX_PROMO_CP } else { MAX_ABS_CP };
+        if a > cap {
+            return Err(Reject::EvalRange);
+        }
+        if a <= 100 { 0 } else if a <= 350 { 1 } else { 2 }
     };
 
-    let has_ep = root_pos.ep_square(EnPassantMode::Legal).is_some();
-    let zobrist = root_pos.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0;
-    let canonical_fen = Fen::from_position(&root_pos, EnPassantMode::Legal).to_string();
+    // ---------- Off-PV từ bản eval Multi-PV ----------
+    let m0_first = multi.pvs[0].line.split_whitespace().next().and_then(|s| parse_lichess_uci(s, &root));
+    let pv_first = parse_lichess_uci(pv0.line.split_whitespace().next().unwrap_or(""), &root);
+    if m0_first.is_none() || m0_first != pv_first {
+        return Err(Reject::Disagree);
+    }
+    let (m0_score, m0_mate) = stm_score(&multi.pvs[0], turn).ok_or(Reject::Parse)?;
+    let p_ref = win_prob(m0_score, m0_mate);
 
-    Some(CleanSample {
-        zobrist,
-        fen: canonical_fen,
-        moves_uci: std_moves.join(" "),
-        eval_cp,
-        is_mate,
-        depth: chosen_eval.depth.min(255) as u8,
-        piece_count,
-        alt_move,
-        alt_cp,
-        phase_idx,
+    let mut best: Option<(usize, f64, i32, bool)> = None; // (rank, ΔV, score, mate)
+    let mut seen_first = vec![m0_first.clone().unwrap()];
+    for (i, alt) in multi.pvs.iter().enumerate().skip(1) {
+        let first = match alt.line.split_whitespace().next().and_then(|s| parse_lichess_uci(s, &root)) {
+            Some(m) => m,
+            None => continue,
+        };
+        if seen_first.contains(&first) {
+            return Err(Reject::OrderInconsistent);
+        }
+        seen_first.push(first);
+        let (sc, mt) = match stm_score(alt, turn) {
+            Some(x) => x,
+            None => continue,
+        };
+        let p_i = win_prob(sc, mt);
+        if p_i > p_ref + ORDER_TOL {
+            return Err(Reject::OrderInconsistent);
+        }
+        let dv = p_ref - p_i;
+        if best.map_or(true, |b| dv > b.1) {
+            best = Some((i, dv, sc, mt));
+        }
+    }
+    let (rank, dv, off_score, off_mate) = best.ok_or(Reject::OffPvIllegal)?;
+    let off = walk_line(&root, &multi.pvs[rank].line);
+    if off.uci.is_empty() || Some(&off.uci[0]) == pv.uci.first() {
+        return Err(Reject::OffPvIllegal);
+    }
+    let dv = dv.max(0.0);
+    let regret_idx = if dv < REGRET_EDGES[0] { 0 } else if dv < REGRET_EDGES[1] { 1 } else { 2 };
+
+    let phase = if piece_count >= 25 { 0 } else if piece_count >= 15 { 1 } else { 2 };
+    let root_has_ep = root.ep_square(EnPassantMode::Legal).is_some();
+
+    Ok(Sample {
+        zobrist: root.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0,
+        fen: Epd::from_position(&root, EnPassantMode::Legal).to_string(),
+        depth: deep.depth.min(255) as u8,
+        knodes: deep.knodes.min(u32::MAX as u64) as u32,
+        multipv: multi.pvs.len().min(255) as u8,
+        piece_count: piece_count as u8,
+        phase,
+        pv_eval_cp: pv_score,
+        pv_is_mate,
+        pv_len: pv.uci.len() as u8,
+        pv_moves: pv.uci.join(" "),
+        pv_terminal: pv.terminal,
+        offpv_rank: rank as u8,
+        offpv_depth: multi.depth.min(255) as u8,
+        offpv_eval_cp: off_score,
+        offpv_is_mate: off_mate,
+        offpv_len: off.uci.len() as u8,
+        offpv_moves: off.uci.join(" "),
+        delta_v: dv as f32,
         eval_idx,
-        has_promo,
-        has_ep,
+        regret_idx,
+        rare: pv.has_promo || pv.has_ep || root_has_ep,
     })
 }
 
+// ============================ PARQUET ============================
 fn build_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("fen", DataType::Utf8, false),
-        Field::new("moves_uci", DataType::Utf8, false),
-        Field::new("eval_cp", DataType::Int16, false),
-        Field::new("is_mate", DataType::Boolean, false),
+        Field::new("zobrist", DataType::UInt64, false),
         Field::new("depth", DataType::UInt8, false),
+        Field::new("knodes", DataType::UInt32, false),
+        Field::new("multipv", DataType::UInt8, false),
         Field::new("piece_count", DataType::UInt8, false),
-        Field::new("alt_move", DataType::Utf8, true),
-        Field::new("alt_cp", DataType::Int16, true),
+        Field::new("phase", DataType::UInt8, false),
+        Field::new("pv_eval_cp", DataType::Int32, false),
+        Field::new("pv_is_mate", DataType::Boolean, false),
+        Field::new("pv_moves", DataType::Utf8, false),
+        Field::new("pv_len", DataType::UInt8, false),
+        Field::new("pv_terminal", DataType::UInt8, false),
+        Field::new("has_offpv_eval", DataType::Boolean, false),
+        Field::new("offpv_rank", DataType::UInt8, false),
+        Field::new("offpv_depth", DataType::UInt8, false),
+        Field::new("offpv_eval_cp", DataType::Int32, false),
+        Field::new("offpv_is_mate", DataType::Boolean, false),
+        Field::new("offpv_moves", DataType::Utf8, false),
+        Field::new("offpv_len", DataType::UInt8, false),
+        Field::new("delta_v", DataType::Float32, false),
     ]))
 }
 
+fn to_batch(rows: &mut Vec<Sample>, schema: &Arc<Schema>) -> RecordBatch {
+    let rows = std::mem::take(rows);
+    macro_rules! col {
+        ($arr:ident, $f:ident) => {
+            Arc::new($arr::from(rows.iter().map(|r| r.$f).collect::<Vec<_>>())) as ArrayRef
+        };
+    }
+    macro_rules! scol {
+        ($f:ident) => {
+            Arc::new(StringArray::from(rows.iter().map(|r| r.$f.as_str()).collect::<Vec<_>>())) as ArrayRef
+        };
+    }
+    let cols: Vec<ArrayRef> = vec![
+        scol!(fen),
+        col!(UInt64Array, zobrist),
+        col!(UInt8Array, depth),
+        col!(UInt32Array, knodes),
+        col!(UInt8Array, multipv),
+        col!(UInt8Array, piece_count),
+        col!(UInt8Array, phase),
+        col!(Int32Array, pv_eval_cp),
+        col!(BooleanArray, pv_is_mate),
+        scol!(pv_moves),
+        col!(UInt8Array, pv_len),
+        col!(UInt8Array, pv_terminal),
+        Arc::new(BooleanArray::from(vec![true; rows.len()])) as ArrayRef,
+        col!(UInt8Array, offpv_rank),
+        col!(UInt8Array, offpv_depth),
+        col!(Int32Array, offpv_eval_cp),
+        col!(BooleanArray, offpv_is_mate),
+        scol!(offpv_moves),
+        col!(UInt8Array, offpv_len),
+        col!(Float32Array, delta_v),
+    ];
+    RecordBatch::try_new(schema.clone(), cols).expect("Tạo RecordBatch thất bại")
+}
+
+/// Ghi shard nguyên tử: `<prefix>_XXX.parquet.tmp` -> rename khi đóng.
+struct ShardWriter {
+    out_dir: String,
+    prefix: &'static str,
+    schema: Arc<Schema>,
+    props: WriterProperties,
+    shard_size: usize,
+    row_group: usize,
+    idx: usize,
+    rows_in_shard: usize,
+    total: usize,
+    buf: Vec<Sample>,
+    writer: Option<(ArrowWriter<File>, String, String)>,
+    closed: Vec<String>,
+}
+
+impl ShardWriter {
+    fn new(out_dir: &str, prefix: &'static str, schema: Arc<Schema>, props: WriterProperties, cfg: &Cfg) -> Self {
+        Self {
+            out_dir: out_dir.to_string(),
+            prefix,
+            schema,
+            props,
+            shard_size: cfg.shard_size,
+            row_group: cfg.row_group,
+            idx: 0,
+            rows_in_shard: 0,
+            total: 0,
+            buf: Vec::with_capacity(cfg.row_group),
+            writer: None,
+            closed: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, s: Sample) -> io::Result<bool> {
+        self.buf.push(s);
+        self.total += 1;
+        if self.buf.len() >= self.row_group || self.rows_in_shard + self.buf.len() >= self.shard_size {
+            return self.flush();
+        }
+        Ok(false)
+    }
+
+    /// Trả về true nếu vừa đóng xong một shard.
+    fn flush(&mut self) -> io::Result<bool> {
+        if self.buf.is_empty() {
+            return Ok(false);
+        }
+        if self.writer.is_none() {
+            let tmp = format!("{}/{}_{:03}.parquet.tmp", self.out_dir, self.prefix, self.idx);
+            let fin = format!("{}/{}_{:03}.parquet", self.out_dir, self.prefix, self.idx);
+            let w = ArrowWriter::try_new(File::create(&tmp)?, self.schema.clone(), Some(self.props.clone()))
+                .map_err(io::Error::other)?;
+            self.writer = Some((w, tmp, fin));
+        }
+        let n = self.buf.len();
+        let batch = to_batch(&mut self.buf, &self.schema);
+        self.writer.as_mut().unwrap().0.write(&batch).map_err(io::Error::other)?;
+        self.rows_in_shard += n;
+        if self.rows_in_shard >= self.shard_size {
+            self.close_shard()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn close_shard(&mut self) -> io::Result<()> {
+        if let Some((w, tmp, fin)) = self.writer.take() {
+            w.close().map_err(io::Error::other)?;
+            fs::rename(&tmp, &fin)?;
+            println!(">> [OK] Đóng shard nguyên tử: {} ({} mẫu)", fin, self.rows_in_shard);
+            self.closed.push(fin);
+            self.idx += 1;
+            self.rows_in_shard = 0;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.flush()?;
+        self.close_shard()
+    }
+}
+
+// ============================ THỐNG KÊ & HẠN MỨC ============================
+#[derive(Default)]
+struct Stats {
+    total: usize,
+    phase: [usize; 3],
+    eval: [usize; 4],
+    regret: [usize; 3],
+    rare: usize,
+    rejects: [u64; N_REJECT],
+    dv_sum: f64,
+    dv_hist: [usize; 6], // <0.02, <0.05, <0.10, <0.20, <0.40, >=0.40
+    offpv_len_sum: usize,
+    offpv_len_hist: [usize; 7],
+    pv_len_hist: [usize; 7],
+    depth_hist: [usize; 6], // 20-24, 25-29, 30-39, 40-49, 50-59, 60+
+    multipv_hist: [usize; 6], // 2,3,4,5,6+ (idx 0..4), idx5 unused
+    pv_mate: usize,
+    offpv_mate: usize,
+}
+
+impl Stats {
+    /// Lockstep pacing: nhóm b chỉ được nhận khi count_b < quota_b * (total + slack).
+    fn admits(&self, s: &Sample, slack: usize) -> bool {
+        if s.rare {
+            return true;
+        }
+        let t = (self.total + slack) as f64;
+        (self.phase[s.phase as usize] as f64) < PHASE_QUOTA[s.phase as usize] * t
+            && (self.eval[s.eval_idx] as f64) < EVAL_QUOTA[s.eval_idx] * t
+            && (self.regret[s.regret_idx] as f64) < REGRET_QUOTA[s.regret_idx] * t
+    }
+
+    fn record(&mut self, s: &Sample) {
+        self.total += 1;
+        self.phase[s.phase as usize] += 1;
+        self.eval[s.eval_idx] += 1;
+        self.regret[s.regret_idx] += 1;
+        self.rare += s.rare as usize;
+        let dv = s.delta_v as f64;
+        self.dv_sum += dv;
+        let hb = [0.02, 0.05, 0.10, 0.20, 0.40].iter().position(|&e| dv < e).unwrap_or(5);
+        self.dv_hist[hb] += 1;
+        self.offpv_len_sum += s.offpv_len as usize;
+        self.offpv_len_hist[s.offpv_len as usize] += 1;
+        self.pv_len_hist[s.pv_len as usize] += 1;
+        let d = s.depth as usize;
+        let db = if d < 25 { 0 } else if d < 30 { 1 } else if d < 40 { 2 } else if d < 50 { 3 } else if d < 60 { 4 } else { 5 };
+        self.depth_hist[db] += 1;
+        self.multipv_hist[(s.multipv as usize).clamp(2, 6) - 2] += 1;
+        self.pv_mate += s.pv_is_mate as usize;
+        self.offpv_mate += s.offpv_is_mate as usize;
+    }
+}
+
+fn pct(n: usize, d: usize) -> f64 {
+    (n as f64 * 10000.0 / d.max(1) as f64).round() / 100.0
+}
+
+fn named(names: &[&str], counts: &[usize], total: usize) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    for (n, c) in names.iter().zip(counts) {
+        m.insert(n.to_string(), json!({"count": c, "pct": pct(*c, total)}));
+    }
+    serde_json::Value::Object(m)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_manifest(
+    out_dir: &str,
+    cfg: &Cfg,
+    st: &Stats,
+    train: &ShardWriter,
+    val: &ShardWriter,
+    lines_scanned: u64,
+    lines_sampled: u64,
+    elapsed: f64,
+    complete: bool,
+) -> io::Result<()> {
+    let t = st.total;
+    let mut rej = serde_json::Map::new();
+    for (n, c) in REJECT_NAMES.iter().zip(st.rejects.iter()) {
+        rej.insert(n.to_string(), json!(c));
+    }
+    let trap = st.regret[2];
+    let m = json!({
+        "schema_version": "v4-golden-1",
+        "complete": complete,
+        "source": "lichess_db_eval.jsonl.zst",
+        "config": {
+            "target": cfg.target, "sample_percent": cfg.sample, "min_depth": cfg.min_depth,
+            "min_knodes": cfg.min_knodes, "val_permille": cfg.val_permille,
+            "shard_size": cfg.shard_size, "row_group": cfg.row_group, "pacing_slack": cfg.slack, "pacing": cfg.pacing,
+            "k_steps": K_STEPS, "max_abs_cp": MAX_ABS_CP, "max_promo_cp": MAX_PROMO_CP,
+            "win_prob_k": WIN_PROB_K, "regret_edges": REGRET_EDGES,
+        },
+        "progress": {
+            "lines_scanned": lines_scanned, "lines_sampled": lines_sampled,
+            "elapsed_sec": (elapsed * 10.0).round() / 10.0,
+            "accepted_per_sampled_pct": pct(t, lines_sampled as usize),
+        },
+        "counts": {"total": t, "train": train.total, "val": val.total},
+        "files": {"train": train.closed, "val": val.closed},
+        "distribution": {
+            "phase": named(&PHASE_NAMES, &st.phase, t),
+            "eval": named(&EVAL_NAMES, &st.eval, t),
+            "regret": named(&REGRET_NAMES, &st.regret, t),
+            "rare_promo_or_ep_pct": pct(st.rare, t),
+        },
+        "qa": {
+            "multipv_coverage_pct": if t > 0 { 100.0 } else { 0.0 },
+            "trap_dv_ge_010_pct": pct(trap, t),
+            "mean_delta_v": if t > 0 { st.dv_sum / t as f64 } else { 0.0 },
+            "delta_v_hist": {"lt_0.02": st.dv_hist[0], "0.02_0.05": st.dv_hist[1], "0.05_0.10": st.dv_hist[2],
+                              "0.10_0.20": st.dv_hist[3], "0.20_0.40": st.dv_hist[4], "ge_0.40": st.dv_hist[5]},
+            "mean_offpv_len": if t > 0 { st.offpv_len_sum as f64 / t as f64 } else { 0.0 },
+            "offpv_len_hist": st.offpv_len_hist,
+            "pv_len_hist": st.pv_len_hist,
+            "depth_hist": {"20_24": st.depth_hist[0], "25_29": st.depth_hist[1], "30_39": st.depth_hist[2],
+                           "40_49": st.depth_hist[3], "50_59": st.depth_hist[4], "60_plus": st.depth_hist[5]},
+            "multipv_hist": {"2": st.multipv_hist[0], "3": st.multipv_hist[1], "4": st.multipv_hist[2],
+                             "5": st.multipv_hist[3], "6_plus": st.multipv_hist[4]},
+            "pv_mate_pct": pct(st.pv_mate, t),
+            "offpv_mate_pct": pct(st.offpv_mate, t),
+            "duplicate_rate_pct": 0.0,
+        },
+        "rejects": rej,
+        "notes": [
+            "FEN nguồn Lichess chỉ có 4 trường: halfmove_clock/fullmove KHÔNG có; cột fen lưu dạng EPD 4 trường.",
+            "Điểm số ở góc nhìn bên đi tại s0 (STM). Mate lưu số nước mate có dấu (+ = bên đi chiếu hết).",
+            "PV1 từ eval sâu nhất; Off-PV và delta_v từ eval Multi-PV sâu nhất (offpv_depth), cùng nước đầu PV1.",
+        ],
+    });
+    let tmp = format!("{out_dir}/manifest.json.tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(serde_json::to_string_pretty(&m)?.as_bytes())?;
+    drop(f);
+    fs::rename(&tmp, format!("{out_dir}/manifest.json"))
+}
+
+// ============================ MAIN ============================
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
         eprintln!(
-            "Cách dùng:\n  {} <input.jsonl.zst | - | -raw> <out_dir> [sample_percent=100]\n  (-    = đọc zstd từ STDIN)\n  (-raw = đọc JSONL đã giải nén từ STDIN, dùng với pzstd -dc để max tốc độ)",
+            "Cách dùng:\n  {} <input.jsonl.zst | - | -raw> <out_dir> [key=value ...]\n\
+             (-    = đọc zstd từ STDIN; -raw = đọc JSONL đã giải nén từ STDIN)\n\
+             Tham số: target=20000000 sample=100 min_depth=20 min_knodes=500 val_permille=50\n\
+                      shard_size=1000000 row_group=50000 slack=20000",
             args[0]
         );
         std::process::exit(1);
     }
-
     let input_arg = &args[1];
-    let out_dir = args[2].trim_end_matches('/');
-    let sample_percent: u64 = args
-        .get(3)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_SAMPLE_PERCENT);
+    let out_dir = args[2].trim_end_matches('/').to_string();
+    let cfg = parse_cfg(&args[3..]).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
 
     let mut reader: BufReader<Box<dyn Read>> = if input_arg == "-raw" {
-        println!(">> Đọc JSONL thô từ STDIN (chế độ Max Speed với pzstd -dc)...");
+        println!(">> Đọc JSONL thô từ STDIN...");
         BufReader::with_capacity(8 << 20, Box::new(io::stdin()))
     } else if input_arg == "-" {
         println!(">> Đọc zstd từ STDIN...");
         let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(4 << 20, io::stdin()))?;
         BufReader::with_capacity(8 << 20, Box::new(dec))
-    } else {
-        println!(">> Đọc zstd từ file cục bộ: {}", input_arg);
+    } else if input_arg.ends_with(".zst") {
+        println!(">> Đọc zstd từ file: {input_arg}");
         let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(4 << 20, File::open(input_arg)?))?;
         BufReader::with_capacity(8 << 20, Box::new(dec))
+    } else {
+        println!(">> Đọc JSONL từ file: {input_arg}");
+        BufReader::with_capacity(8 << 20, Box::new(File::open(input_arg)?))
     };
 
-    fs::create_dir_all(out_dir)?;
+    fs::create_dir_all(&out_dir)?;
+    for e in fs::read_dir(&out_dir)? {
+        let p = e?.path();
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if ((name.starts_with("train_") || name.starts_with("val_")) && name.contains(".parquet")) || name.starts_with("manifest.json") {
+            fs::remove_file(&p)?; // làm lại từ đầu: tránh lẫn shard cũ
+        }
+    }
+
     let schema = build_schema();
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
+        .set_max_row_group_size(cfg.row_group)
         .build();
+    let mut train = ShardWriter::new(&out_dir, "train", schema.clone(), props.clone(), &cfg);
+    let mut val = ShardWriter::new(&out_dir, "val", schema.clone(), props.clone(), &cfg);
 
-    let mut shard_idx: usize = 0;
-    let mut shard_rows: usize = 0;
-    let make_paths = |idx: usize| {
-        (
-            format!("{}/shard_{:03}.parquet.tmp", out_dir, idx),
-            format!("{}/shard_{:03}.parquet", out_dir, idx),
-        )
-    };
-    let (mut tmp_path, mut final_path) = make_paths(shard_idx);
-    let mut writer = ArrowWriter::try_new(File::create(&tmp_path)?, schema.clone(), Some(props.clone()))?;
+    println!(
+        ">> Mục tiêu {} mẫu | sample={}% | depth>={} | knodes>={} | val={}‰",
+        cfg.target, cfg.sample, cfg.min_depth, cfg.min_knodes, cfg.val_permille
+    );
 
-    let mut buffer = SampleBuffer::new(BATCH_SIZE);
-    let mut seen_zobrist: HashSet<u64> = HashSet::with_capacity(TARGET_SAMPLES);
-    let mut phase_counts = [0usize; 3];
-    let mut eval_counts = [0usize; 4];
-    let mut total_kept: usize = 0;
-    let mut alt_kept: usize = 0;
-    let mut promo_kept: usize = 0;
-    let mut ep_kept: usize = 0;
+    let mut st = Stats::default();
+    let mut seen: HashSet<u64> = HashSet::with_capacity(cfg.target + cfg.target / 8);
     let mut lines_scanned: u64 = 0;
-
+    let mut lines_sampled: u64 = 0;
     let mut chunk: Vec<String> = Vec::with_capacity(CHUNK_LINES);
-    let mut line_buf = String::with_capacity(2048);
+    let mut line_buf = String::with_capacity(4096);
     let start = Instant::now();
+    let mut next_log = 100_000usize;
 
-    loop {
+    'outer: loop {
         chunk.clear();
         while chunk.len() < CHUNK_LINES {
             line_buf.clear();
-            let n = reader.read_line(&mut line_buf)?;
-            if n == 0 {
+            if reader.read_line(&mut line_buf)? == 0 {
                 break;
             }
             lines_scanned += 1;
-            if should_sample(lines_scanned, sample_percent) {
-                chunk.push(line_buf.clone());
+            if should_sample(lines_scanned, cfg.sample) {
+                chunk.push(std::mem::replace(&mut line_buf, String::with_capacity(4096)));
             }
         }
         if chunk.is_empty() {
             break;
         }
+        lines_sampled += chunk.len() as u64;
 
-        let valid_samples: Vec<CleanSample> = chunk
-            .par_iter()
-            .filter_map(|line| process_line(line))
-            .collect();
+        let results: Vec<Result<Sample, Reject>> = chunk.par_iter().map(|l| process_line(l, &cfg)).collect();
 
-        for s in valid_samples {
-            if total_kept >= TARGET_SAMPLES {
-                break;
-            }
-            // Khử trùng 100% bằng Zobrist64
-            if !seen_zobrist.insert(s.zobrist) {
-                continue;
-            }
-            // Ưu tiên giữ thế cờ phong cấp/EP ngay cả khi phase/eval gần đầy (chỉ chặn khi full tổng)
-            if !s.has_promo && !s.has_ep {
-                if phase_counts[s.phase_idx] >= PHASE_QUOTAS[s.phase_idx]
-                    || eval_counts[s.eval_idx] >= EVAL_QUOTAS[s.eval_idx]
-                {
+        for r in results {
+            let s = match r {
+                Ok(s) => s,
+                Err(e) => {
+                    st.rejects[e as usize] += 1;
                     continue;
                 }
+            };
+            if seen.contains(&s.zobrist) {
+                st.rejects[Reject::Duplicate as usize] += 1;
+                continue;
+            }
+            if cfg.pacing && !st.admits(&s, cfg.slack) {
+                st.rejects[Reject::Quota as usize] += 1;
+                continue;
+            }
+            seen.insert(s.zobrist);
+            st.record(&s);
+            let to_val = splitmix64(s.zobrist ^ 0x5eed_0f_ca1) % 1000 < cfg.val_permille;
+            let closed = if to_val { val.push(s)? } else { train.push(s)? };
+            if closed {
+                write_manifest(&out_dir, &cfg, &st, &train, &val, lines_scanned, lines_sampled,
+                               start.elapsed().as_secs_f64(), false)?;
             }
 
-            phase_counts[s.phase_idx] += 1;
-            eval_counts[s.eval_idx] += 1;
-            if s.alt_move.is_some() { alt_kept += 1; }
-            if s.has_promo { promo_kept += 1; }
-            if s.has_ep { ep_kept += 1; }
-
-            buffer.push(s);
-            total_kept += 1;
-
-            if buffer.len() >= BATCH_SIZE {
-                let n_batch = buffer.len();
-                let batch = buffer.take_record_batch(&schema);
-                writer.write(&batch)?;
-                shard_rows += n_batch;
-
+            if st.total >= next_log {
+                next_log += 250_000;
                 let secs = start.elapsed().as_secs_f64().max(0.1);
-                let tk = total_kept as f64;
+                let t = st.total;
                 println!(
-                    "Thu: {:>9}/{} | Quét: {:>10} | {:.0} pos/s | alt={:.1}% promo={:.2}% ep={:.2}% | Ph[O:{} M:{} E:{}]",
-                    total_kept,
-                    TARGET_SAMPLES,
-                    lines_scanned,
-                    tk / secs,
-                    alt_kept as f64 * 100.0 / tk,
-                    promo_kept as f64 * 100.0 / tk,
-                    ep_kept as f64 * 100.0 / tk,
-                    phase_counts[0], phase_counts[1], phase_counts[2],
+                    "Thu {:>9}/{} | quét {:>11} | {:>6.0} mẫu/s | Ph[O {:.0}% M {:.0}% E {:.0}%] Ev[{:.0}/{:.0}/{:.0}/{:.0}] Rg[flat {:.0}% subtle {:.0}% trap {:.0}%] offlen {:.2}",
+                    t, cfg.target, lines_scanned, t as f64 / secs,
+                    pct(st.phase[0], t), pct(st.phase[1], t), pct(st.phase[2], t),
+                    pct(st.eval[0], t), pct(st.eval[1], t), pct(st.eval[2], t), pct(st.eval[3], t),
+                    pct(st.regret[0], t), pct(st.regret[1], t), pct(st.regret[2], t),
+                    st.offpv_len_sum as f64 / t as f64,
                 );
-
-                if shard_rows >= SHARD_SIZE && total_kept < TARGET_SAMPLES {
-                    writer.close()?;
-                    fs::rename(&tmp_path, &final_path)?;
-                    println!(">> [OK] Đóng shard nguyên tử: {} ({} mẫu)", final_path, shard_rows);
-                    shard_idx += 1;
-                    shard_rows = 0;
-                    let paths = make_paths(shard_idx);
-                    tmp_path = paths.0;
-                    final_path = paths.1;
-                    writer = ArrowWriter::try_new(File::create(&tmp_path)?, schema.clone(), Some(props.clone()))?;
-                }
+            }
+            if st.total >= cfg.target {
+                break 'outer;
             }
         }
-
-        if total_kept >= TARGET_SAMPLES {
-            break;
-        }
     }
 
-    if buffer.len() > 0 {
-        let batch = buffer.take_record_batch(&schema);
-        writer.write(&batch)?;
-    }
+    train.finish()?;
+    val.finish()?;
+    let complete = st.total >= cfg.target;
+    write_manifest(&out_dir, &cfg, &st, &train, &val, lines_scanned, lines_sampled,
+                   start.elapsed().as_secs_f64(), complete)?;
 
-    writer.close()?;
-    fs::rename(&tmp_path, &final_path)?;
     println!(
-        "\nHOÀN TẤT! {} mẫu vàng ròng vào '{}' trong {:.1}s | Unique=100% | alt={:.2}% | promo={:.2}% | ep={:.2}%",
-        total_kept,
-        out_dir,
-        start.elapsed().as_secs_f64(),
-        alt_kept as f64 * 100.0 / total_kept.max(1) as f64,
-        promo_kept as f64 * 100.0 / total_kept.max(1) as f64,
-        ep_kept as f64 * 100.0 / total_kept.max(1) as f64,
+        "\n{} {} mẫu (train {} / val {}) trong {:.1}s | quét {} dòng | trap(ΔV>=0.10)={:.1}% | offlen TB={:.2}",
+        if complete { "HOÀN TẤT!" } else { "HẾT DỮ LIỆU ĐẦU VÀO — CHƯA ĐỦ MỤC TIÊU:" },
+        st.total, train.total, val.total, start.elapsed().as_secs_f64(), lines_scanned,
+        pct(st.regret[2], st.total), st.offpv_len_sum as f64 / st.total.max(1) as f64,
     );
+    println!("Lý do loại:");
+    for (n, c) in REJECT_NAMES.iter().zip(st.rejects.iter()) {
+        println!("  {n:<28} {c}");
+    }
+    if !complete {
+        std::process::exit(2);
+    }
     Ok(())
 }
