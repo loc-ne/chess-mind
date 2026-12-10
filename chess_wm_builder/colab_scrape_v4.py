@@ -12,8 +12,14 @@ TARGET = 20_000_000
 CHUNK = 64 << 20
 KEEP_RAW = True  # False nếu ổ đĩa chật (khi đó rớt mạng phải tải lại từ đầu)
 
+# 0. Dừng hẳn lần chạy trước (ngắt cell KHÔNG dừng builder/zstd/luồng tải cũ)
+if "stop" in globals():
+    stop.set()
+subprocess.run("pkill -f chess_wm_builder; pkill -f 'zstd -dc'", shell=True)
+time.sleep(3)
+
 subprocess.run("apt-get update -qq && apt-get install -qq -y zstd", shell=True, check=True)
-subprocess.run("pip install -q chess pyarrow", shell=True, check=True)
+subprocess.run("pip install -q chess pyarrow duckdb", shell=True, check=True)
 
 # 1. Lấy code mới nhất + build builder
 subprocess.run(f"git -C {REPO} pull --ff-only", shell=True, check=True)
@@ -65,9 +71,9 @@ def feed():
                 print(f"[tải] {type(e).__name__}, thử lại sau 5s"); time.sleep(5); continue
             if not data:
                 break
+            zstd.stdin.write(data)  # ghi vào ống TRƯỚC: nếu ống đã đóng thì không ghi thêm vào file .zst
             if raw is not None:
                 raw.write(data); raw.flush()
-            zstd.stdin.write(data)
             state["sent"] += len(data)
             if state["sent"] - last_report >= 1 << 30:
                 last_report = state["sent"]
@@ -101,11 +107,12 @@ man = json.load(open(f"{SHARD_DIR}/manifest.json"))
 if not man["complete"]:
     raise SystemExit(f"CHƯA ĐỦ: {man['counts']} — chạy lại cell để tải tiếp.")
 qa = subprocess.run(f"python {REPO}/chess_wm_builder/check_quality_v4.py {SHARD_DIR} --replay 20000", shell=True)
+div = subprocess.run(f"python {REPO}/chess_wm_builder/check_diversity_v4.py {SHARD_DIR} --neighbor-sample 100000", shell=True)
 
 # 4. Chép lên Drive
 if os.path.exists("/content/drive/MyDrive"):
     os.makedirs(DRIVE_DIR, exist_ok=True)
     subprocess.run(f"cp -v {SHARD_DIR}/*.parquet {SHARD_DIR}/manifest.json {DRIVE_DIR}/", shell=True, check=True)
-    print(f"\n>>> XONG: {man['counts']} -> {DRIVE_DIR} | QA {'PASS' if qa.returncode == 0 else 'FAIL (xem log trên)'}")
+    print(f"\n>>> XONG: {man['counts']} -> {DRIVE_DIR} | QA {'PASS' if qa.returncode == 0 else 'FAIL (xem log trên)'} | Đa dạng {'ĐẠT' if div.returncode == 0 else 'CHƯA ĐẠT'}")
 else:
-    print(f"\n>>> XONG: {man['counts']} tại {SHARD_DIR} (chưa mount Drive) | QA {'PASS' if qa.returncode == 0 else 'FAIL'}")
+    print(f"\n>>> XONG: {man['counts']} tại {SHARD_DIR} (chưa mount Drive) | QA {'PASS' if qa.returncode == 0 else 'FAIL'} | Đa dạng {'ĐẠT' if div.returncode == 0 else 'CHƯA ĐẠT'}")

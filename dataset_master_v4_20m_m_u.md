@@ -1,6 +1,6 @@
 # Kiến trúc Dataset Master — Chess World Model v4 (Golden Dataset, 20M Mẫu)
 
-> **Trạng thái:** Bản chốt `v4-golden-1` (2026-12-10). Code: `chess_wm_builder/src/main.rs` (builder) + `chess_wm_builder/check_quality_v4.py` (QA gate).
+> **Trạng thái:** Bản chốt `v4-golden-2` (2026-12-10): thêm bộ lọc đa dạng (§2.5). Code: `chess_wm_builder/src/main.rs` (builder), `check_quality_v4.py` (QA chất lượng), `check_diversity_v4.py` (QA đa dạng), `colab_scrape_v4.py` (cell cào).
 > Mọi con số trong tài liệu được **đo trên dữ liệu thật**: 1.73M thế cờ lấy ở đầu, giữa và cuối nguồn `lichess_db_eval` (qua bản mirror `Lichess/chess-position-evaluations`, cùng nội dung, xem §8).
 
 Hệ thống trích xuất **20,000,000 quỹ đạo vàng** từ `lichess_db_eval.jsonl.zst`, phục vụ kiến trúc 3 tầng v4 (`Perception — Dynamics — Reasoning Brain`). Mỗi mẫu cung cấp đồng thời **biến chính `PV1`** và **biến phụ Multi-PV thật `Off-PV`** kèm chuỗi trừng phạt, không tốn thêm chi phí chạy Stockfish.
@@ -13,9 +13,9 @@ Mỗi mẫu: $1$ trạng thái gốc $s_0$ + tối đa $6$ nửa nước `PV1` +
 
 | Hạng mục | Thông số | Ghi chú |
 | :--- | :--- | :--- |
-| **Nguồn** | `lichess_db_eval.jsonl.zst` | ~274M thế cờ. **Stream trực tiếp** (không cần đoán trước số GiB) |
+| **Nguồn** | `lichess_db_eval.jsonl.zst` | **21 GiB**, ~290M thế cờ (~14M dòng/GiB). **Stream trực tiếp** (không cần đoán trước số GiB) |
 | **Tổng số mẫu** | **20,000,000** | Builder tự dừng khi đủ |
-| **Lượng nguồn cần quét** | ~135M – 185M dòng (~50–65% nguồn) | Tỷ lệ giữ lại 11–21% tùy đoạn file (§8) |
+| **Lượng nguồn cần quét** | ~170M dòng (~12 GiB, ~60% nguồn) | Tỷ lệ giữ lại 8.7–14.9% tùy đoạn file khi bật bộ lọc đa dạng (§8) |
 | **Tách Train/Val** | Băm Zobrist, **5%** Val (`val_permille=50`) | Train ~19M, Val ~1M; **không trùng thế cờ** giữa hai tập |
 | **Shard** | `train_000.parquet … train_018.parquet` (+1 shard lẻ), `val_000.parquet` (+lẻ) | 1,000,000 dòng/shard, row group 50,000 dòng |
 | **Nén** | Parquet `ZSTD` level 3 | ~5–7 GB tổng |
@@ -54,6 +54,21 @@ FEN không có `fullmove_number` nên thay bằng tiêu chí vị trí: **đủ 
 
 ### 2.4. Khử trùng
 `Zobrist64` (quân + lượt + nhập thành + EP hợp lệ) qua `HashSet<u64>` chỉ chứa mẫu **đã nhận** (~370 MB RAM cho 20M). Tỷ lệ trùng đầu ra = **0%**.
+
+### 2.5. Bộ lọc Đa dạng (golden-2)
+Đo trên 1.72M thế cờ liền mạch: **không có bộ lọc này thì 32.5% mẫu có "hàng xóm"** (thế cờ cách 1 nửa nước qua một nước hợp lệ bất kỳ, hoặc 2 nửa nước theo PV1, cũng nằm trong dataset). Lý do: người dùng phân tích cả ván, nên các thế liên tiếp của cùng ván nằm cạnh nhau trong file. Ngoài ra, nhóm "không còn tốt" chiếm 3.7%, KRP-KR 1.2%, KBN-K 0.9%. Ba luật dưới đây (bật mặc định, `diversity=1`) xử lý việc này:
+1. **Chống chuỗi ván:** mỗi mẫu đã nhận đăng ký Zobrist của các thế con: sau **mọi nước đầu Multi-PV** (các ứng viên cho nước đi thật của ván) và sau 2 nửa nước PV1. Mẫu mới bị loại nếu nó là con của một mẫu đã nhận, hoặc một thế con của nó đã là mẫu gốc.
+2. **Hạn mức cấu trúc tốt:** mỗi cấu trúc tốt (vị trí tốt Trắng + Đen) ≤ **1.0%** tổng (nhịp đều như §3.4).
+3. **Hạn mức loại tàn cuộc:** với ≤ 7 quân, mỗi tổ hợp quân (không phân biệt màu, ví dụ KRP-KR) ≤ **0.4%** tổng.
+
+| Chỉ số (cùng 1.72M thế liền mạch) | Không có bộ lọc | Có bộ lọc |
+| :--- | :--- | :--- |
+| Mẫu có hàng xóm (phép đo độc lập, qua mọi nước hợp lệ) | 32.5% | **4.2%** |
+| Cấu trúc tốt lớn nhất / top-1000 | 3.72% / 17.4% | **1.01% / 14.2%** |
+| Loại tàn cuộc lớn nhất / entropy tàn cuộc | 9.05% / 6.57 bit | **4.12% / 7.21 bit** |
+| Tỷ lệ giữ lại | 14.5% | 8.7% |
+
+RAM thêm: tập thế con khoảng 4–5 × 20M khóa `u64` (~2 GB), vừa với Colab.
 
 ---
 
@@ -140,6 +155,19 @@ Chạy ngay sau builder: `python chess_wm_builder/check_quality_v4.py <shard_dir
 | 7 | Phát lại bằng **python-chess** (bộ luật độc lập với shakmaty) | 0 lỗi: nước hợp lệ, `*_len` khớp, `pv_terminal` khớp, mate khớp, Off-PV ≠ PV1 | 0 lỗi / 5,000 mẫu |
 | 8 | Độ ổn định theo thời gian (trap shard đầu vs cuối) | Lệch ≤ 3 điểm % (cảnh báo) | ✔ |
 
+### 6.1. QA Đa dạng (`check_diversity_v4.py`)
+Chạy: `python chess_wm_builder/check_diversity_v4.py <shard_dir> --neighbor-sample 100000` (DuckDB trên toàn bộ dữ liệu). Mã thoát `0` = ĐẠT, `2` = NÊN CẢI TIẾN, kèm khuyến nghị.
+
+| Chỉ số | Ngưỡng ĐẠT | Đo thử: không bộ lọc → có bộ lọc |
+| :--- | :--- | :--- |
+| A. Mẫu có hàng xóm (1 nửa nước qua mọi nước hợp lệ / 2 nửa nước theo PV1) | ≤ 10% | 32.5% → 4.2% |
+| B. Thị phần cấu trúc tốt lớn nhất | ≤ 2% | 3.72% → 1.01% |
+| B. Thị phần top-1000 cấu trúc tốt | ≤ 30% | 17.4% → 14.2% |
+| D. Phủ cặp vị trí 2 vua (chỉ áp khi ≥ 1M mẫu) | ≥ 85% | 91.5% → 88.5% (ở 150–250K mẫu) |
+| F. Cân bằng lượt Trắng/Đen | lệch ≤ 5 điểm % | 51.8% |
+
+Các chỉ số còn lại (entropy, số loại tàn cuộc, độ bão hòa nửa sau/nửa đầu) được in để theo dõi, không chặn.
+
 ---
 
 ## 7. Vận hành (Colab/Kaggle)
@@ -151,7 +179,7 @@ curl -sL https://database.lichess.org/lichess_db_eval.jsonl.zst | zstd -dc | \
 ```
 Cell Colab chính thức dùng trình tải **theo khúc Range có thử lại** (rớt mạng không phải làm lại từ đầu), lưu kèm file `.zst` để chạy lại mà không cần tải lại.
 
-**Tham số builder:** `target=20000000 sample=100 min_depth=20 min_knodes=500 val_permille=50 shard_size=1000000 row_group=50000 slack=20000 pacing=1`. (`pacing=0` để đo phân phối tự nhiên.) Exit code: `0` = đủ mục tiêu, `2` = hết đầu vào khi chưa đủ.
+**Tham số builder:** `target=20000000 sample=100 min_depth=20 min_knodes=500 val_permille=50 shard_size=1000000 row_group=50000 slack=20000 pacing=1 diversity=1`. (`pacing=0` để đo phân phối tự nhiên; `diversity=0` để tắt bộ lọc đa dạng.) Exit code: `0` = đủ mục tiêu, `2` = hết đầu vào khi chưa đủ.
 
 ---
 
@@ -162,10 +190,11 @@ Mẫu: 3 đoạn của nguồn (mirror HF `data_0000` row group 0/20/40, `data_0
 | Chỉ số | Đầu | Giữa | Cuối |
 | :--- | :--- | :--- | :--- |
 | Ứng viên hợp lệ / dòng (trước hạn mức) | 43.3% | 43.7% | 35.8% |
-| **Tỷ lệ giữ lại sau Lockstep Pacing** | **14.5%** | **20.7%** | **10.9%** |
+| Tỷ lệ giữ lại sau Lockstep Pacing (golden-1) | 14.5% | 20.7% | 10.9–13.5% |
+| **Tỷ lệ giữ lại + bộ lọc đa dạng (golden-2)** | **8.7%** | **14.9%** | **11.2%** |
 | Bẫy ΔV ≥ 0.10 (tự nhiên → đầu ra) | 22.0% → 31.4% | 24.7% → 31.3% | 15.7% → 30.8% |
 | `offpv_len` trung bình | 5.94 | 5.96 | 5.94 |
 
 Lý do loại trên đoạn đầu (750,956 dòng): không có bản Multi-PV đạt ngưỡng 33.8% · không đạt depth/knodes 16.1% · hạn mức nhịp 28.9% · bản eval bất đồng 3.7% · < 4 quân 1.3% · ngoài miền điểm 0.8% · Multi-PV mâu thuẫn 0.6% · khai cuộc thuộc lòng 0.3% · còn lại < 0.1%.
 
-Hệ quả: toàn nguồn (~274M thế cờ) chứa khoảng **~40M mẫu golden**. Mục tiêu 20M chỉ cần khoảng một nửa nguồn, còn dư gấp ~2 lần.
+Hệ quả: toàn nguồn (~290M thế cờ) chứa khoảng **~32M mẫu golden-2**. Mục tiêu 20M cần khoảng 60% nguồn (~12 GiB), còn dư ~1.6 lần.

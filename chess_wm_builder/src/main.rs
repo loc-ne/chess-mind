@@ -19,10 +19,11 @@
 //!     -raw : đọc JSONL đã giải nén từ STDIN (dùng với `zstd -dc -T0`)
 //!   Tham số (mặc định):
 //!     target=20000000 sample=100 min_depth=20 min_knodes=500 val_permille=50
-//!     shard_size=1000000 row_group=50000 slack=20000 pacing=1 (0 = tắt hạn mức, để đo phân phối)
+//!     shard_size=1000000 row_group=50000 slack=20000 pacing=1 diversity=1
+//!     (pacing=0: tắt hạn mức phân phối; diversity=0: tắt chống chuỗi ván + cap cấu trúc tốt/tàn cuộc)
 //!   Tương thích ngược: tham số thứ 3 là số trơn => sample (phần trăm).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -55,6 +56,11 @@ const WIN_PROB_K: f64 = 0.003_682_08; // p = sigmoid(K * cp), chuẩn Lichess
 const ORDER_TOL: f64 = 0.02; // Multi-PV: pvs[i] không được tốt hơn pvs[0] quá 0.02
 const OPENING_HOME_MATCH: u32 = 28; // 32 quân và >= 28 quân còn nguyên ô xuất phát => bỏ
 const CHUNK_LINES: usize = 65_536;
+// Đa dạng (đo trên dữ liệu thật: không có các luật này thì 23% mẫu là thế liền kề của mẫu khác cùng ván,
+// và riêng nhóm "không còn tốt" chiếm 3.7%, KRP-KR 1.2%, KBN-K 0.9%)
+const PAWN_KEY_CAP: f64 = 0.010; // mỗi cấu trúc tốt (vị trí tốt 2 bên) <= 1.0% tổng
+const ENDGAME_MAT_CAP: f64 = 0.004; // mỗi tổ hợp quân tàn cuộc (<= 7 quân) <= 0.4% tổng
+const ENDGAME_MAX_PIECES: u32 = 7;
 
 // Hạn mức tỷ lệ (mỗi trục cộng = 1.0)
 const PHASE_NAMES: [&str; 3] = ["opening_25_32", "middlegame_15_24", "endgame_4_14"];
@@ -77,6 +83,7 @@ struct Cfg {
     row_group: usize,
     slack: usize,
     pacing: bool,
+    diversity: bool,
 }
 
 impl Default for Cfg {
@@ -91,6 +98,7 @@ impl Default for Cfg {
             row_group: 50_000,
             slack: 20_000,
             pacing: true,
+            diversity: true,
         }
     }
 }
@@ -114,6 +122,7 @@ fn parse_cfg(extra: &[String]) -> Result<Cfg, String> {
             "row_group" => c.row_group = (n as usize).max(1),
             "slack" => c.slack = n as usize,
             "pacing" => c.pacing = n != 0,
+            "diversity" => c.diversity = n != 0,
             _ => return Err(format!("Không biết tham số: {k}")),
         }
     }
@@ -162,8 +171,11 @@ enum Reject {
     OffPvIllegal,
     Duplicate,
     Quota,
+    NeighborChain,
+    PawnCap,
+    EndgameCap,
 }
-const N_REJECT: usize = 15;
+const N_REJECT: usize = 18;
 const REJECT_NAMES: [&str; N_REJECT] = [
     "parse_or_invalid_position",
     "root_terminal",
@@ -180,6 +192,9 @@ const REJECT_NAMES: [&str; N_REJECT] = [
     "offpv_illegal",
     "duplicate_zobrist",
     "quota_pacing",
+    "neighbor_chain",
+    "pawn_structure_cap",
+    "endgame_material_cap",
 ];
 
 // ============================ MẪU SẠCH ============================
@@ -206,6 +221,9 @@ struct Sample {
     // phân loại (không ghi xuống đĩa)
     eval_idx: usize,
     regret_idx: usize,
+    near: Vec<u64>,  // Zobrist các thế con 1 nửa nước (mọi nước đầu Multi-PV) + 2 nửa nước theo PV1
+    pawn_key: u64,
+    endgame_key: Option<u64>,
     rare: bool, // có phong cấp / bắt tốt qua đường trong PV1 => được vượt hạn mức
 }
 
@@ -435,6 +453,36 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
     let regret_idx = if dv < REGRET_EDGES[0] { 0 } else if dv < REGRET_EDGES[1] { 1 } else { 2 };
 
     let phase = if piece_count >= 25 { 0 } else if piece_count >= 15 { 1 } else { 2 };
+
+    // Hàng xóm cùng ván: thế sau mỗi nước đầu Multi-PV (ứng viên nước đi thật của ván) và sau 2 nửa nước PV1.
+    let zob = |p: &Chess| p.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0;
+    let mut near = Vec::with_capacity(seen_first.len() + 1);
+    for m in &seen_first {
+        let mut p = root.clone();
+        p.play_unchecked(m.clone());
+        if m == seen_first.first().unwrap() && pv.uci.len() >= 2 {
+            if let Some(m2) = parse_lichess_uci(&pv.uci[1], &p) {
+                let mut p2 = p.clone();
+                p2.play_unchecked(m2);
+                near.push(zob(&p2));
+            }
+        }
+        near.push(zob(&p));
+    }
+    let board = root.board();
+    let pawns = board.pawns();
+    let pawn_key = splitmix64((pawns & board.white()).0) ^ splitmix64((pawns & board.black()).0).rotate_left(17);
+    let endgame_key = if piece_count <= ENDGAME_MAX_PIECES {
+        let mat = board.material();
+        let pack = |c: &shakmaty::ByRole<u8>| {
+            (c.pawn as u64) | (c.knight as u64) << 4 | (c.bishop as u64) << 8 | (c.rook as u64) << 12 | (c.queen as u64) << 16
+        };
+        // Không phân biệt màu: KRP-KR của Trắng và của Đen là cùng một loại tàn cuộc.
+        let (a, b) = (pack(&mat.white), pack(&mat.black));
+        Some(a.max(b) << 20 | a.min(b))
+    } else {
+        None
+    };
     let root_has_ep = root.ep_square(EnPassantMode::Legal).is_some();
 
     Ok(Sample {
@@ -459,6 +507,9 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
         delta_v: dv as f32,
         eval_idx,
         regret_idx,
+        near,
+        pawn_key,
+        endgame_key,
         rare: pv.has_promo || pv.has_ep || root_has_ep,
     })
 }
@@ -695,13 +746,14 @@ fn write_manifest(
     }
     let trap = st.regret[2];
     let m = json!({
-        "schema_version": "v4-golden-1",
+        "schema_version": "v4-golden-2",
         "complete": complete,
         "source": "lichess_db_eval.jsonl.zst",
         "config": {
             "target": cfg.target, "sample_percent": cfg.sample, "min_depth": cfg.min_depth,
             "min_knodes": cfg.min_knodes, "val_permille": cfg.val_permille,
-            "shard_size": cfg.shard_size, "row_group": cfg.row_group, "pacing_slack": cfg.slack, "pacing": cfg.pacing,
+            "shard_size": cfg.shard_size, "row_group": cfg.row_group, "pacing_slack": cfg.slack, "pacing": cfg.pacing, "diversity": cfg.diversity,
+            "pawn_key_cap": PAWN_KEY_CAP, "endgame_mat_cap": ENDGAME_MAT_CAP,
             "k_steps": K_STEPS, "max_abs_cp": MAX_ABS_CP, "max_promo_cp": MAX_PROMO_CP,
             "win_prob_k": WIN_PROB_K, "regret_edges": REGRET_EDGES,
         },
@@ -757,7 +809,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "Cách dùng:\n  {} <input.jsonl.zst | - | -raw> <out_dir> [key=value ...]\n\
              (-    = đọc zstd từ STDIN; -raw = đọc JSONL đã giải nén từ STDIN)\n\
              Tham số: target=20000000 sample=100 min_depth=20 min_knodes=500 val_permille=50\n\
-                      shard_size=1000000 row_group=50000 slack=20000",
+                      shard_size=1000000 row_group=50000 slack=20000 pacing=1 diversity=1",
             args[0]
         );
         std::process::exit(1);
@@ -809,6 +861,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut st = Stats::default();
     let mut seen: HashSet<u64> = HashSet::with_capacity(cfg.target + cfg.target / 8);
+    let mut near_set: HashSet<u64> = HashSet::with_capacity(if cfg.diversity { cfg.target * 4 } else { 0 });
+    let mut pawn_count: HashMap<u64, u32> = HashMap::new();
+    let mut eg_count: HashMap<u64, u32> = HashMap::new();
     let mut lines_scanned: u64 = 0;
     let mut lines_sampled: u64 = 0;
     let mut chunk: Vec<String> = Vec::with_capacity(CHUNK_LINES);
@@ -847,11 +902,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.rejects[Reject::Duplicate as usize] += 1;
                 continue;
             }
+            if cfg.diversity && (near_set.contains(&s.zobrist) || s.near.iter().any(|z| seen.contains(z))) {
+                st.rejects[Reject::NeighborChain as usize] += 1;
+                continue;
+            }
+            let cap_base = (st.total + cfg.slack) as f64;
+            if cfg.diversity && (*pawn_count.get(&s.pawn_key).unwrap_or(&0) as f64) >= PAWN_KEY_CAP * cap_base {
+                st.rejects[Reject::PawnCap as usize] += 1;
+                continue;
+            }
+            if cfg.diversity {
+                if let Some(k) = s.endgame_key {
+                    if (*eg_count.get(&k).unwrap_or(&0) as f64) >= ENDGAME_MAT_CAP * cap_base {
+                        st.rejects[Reject::EndgameCap as usize] += 1;
+                        continue;
+                    }
+                }
+            }
             if cfg.pacing && !st.admits(&s, cfg.slack) {
                 st.rejects[Reject::Quota as usize] += 1;
                 continue;
             }
             seen.insert(s.zobrist);
+            if cfg.diversity {
+                near_set.extend(s.near.iter().copied());
+                *pawn_count.entry(s.pawn_key).or_insert(0) += 1;
+                if let Some(k) = s.endgame_key {
+                    *eg_count.entry(k).or_insert(0) += 1;
+                }
+            }
             st.record(&s);
             let to_val = splitmix64(s.zobrist ^ 0x5eed_0f_ca1) % 1000 < cfg.val_permille;
             let closed = if to_val { val.push(s)? } else { train.push(s)? };
