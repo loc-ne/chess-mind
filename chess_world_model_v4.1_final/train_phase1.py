@@ -378,6 +378,11 @@ def main():
 
     if args.compile and not args.tpu and hasattr(torch, "compile"):
         model = torch.compile(model)
+        criterion = torch.compile(criterion)  # loss không còn nhánh phụ thuộc dữ liệu -> hợp nhất được ~hàng trăm op nhỏ
+        import torch._dynamo as _dynamo
+        for _k in ("recompile_limit", "cache_size_limit"):  # ema_step_idx có 6 giá trị -> 6 bản biên dịch loss
+            if hasattr(_dynamo.config, _k):
+                setattr(_dynamo.config, _k, 64)
     if is_ddp:
         model = DDP(model, device_ids=[local_rank], output_device=local_rank)
 
@@ -450,7 +455,8 @@ def main():
                         with torch.no_grad():
                             ema_z = ema_enc(batch["sq_feats_all"][:, t_star], batch["rule_feats_all"][:, t_star])
                         losses = criterion(
-                            out, batch, ema_z_target=ema_z, ema_step_idx=t_star, tactical_scale=tac_scale
+                            out, batch, ema_z_target=ema_z, ema_step_idx=t_star,
+                            tactical_scale=torch.tensor(tac_scale, device=device),  # tensor: không biên dịch lại mỗi bước
                         )
                         loss_scaled = losses["total"] / args.grad_accum
 

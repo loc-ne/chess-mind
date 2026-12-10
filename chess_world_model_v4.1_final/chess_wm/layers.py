@@ -214,11 +214,20 @@ class GABTransformerBlock(nn.Module):
         k = self.k_norm(k).transpose(1, 2)
         v = v.transpose(1, 2)
 
+        # Kernel attention nhanh (memory-efficient) cần d_head chia hết cho 8; d_head=60 (pro) rơi về đường
+        # "math" fp32 rất chậm. Đệm 0 lên bội số của 8 và giữ scale 1/sqrt(d_head): kết quả y hệt (phần đệm
+        # không đóng góp vào q·k, cột đệm của đầu ra bị cắt bỏ).
+        pad = (-self.d_head) % 8
+        if pad:
+            q, k, v = (F.pad(t, (0, pad)) for t in (q, k, v))
         attn_out = F.scaled_dot_product_attention(
             q, k, v,
             attn_mask=attn_bias,
             dropout_p=self.dropout_p if self.training else 0.0,
+            scale=self.d_head ** -0.5,
         )
+        if pad:
+            attn_out = attn_out[..., : self.d_head]
         attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, D)
         x = x + self.proj(attn_out)
         x = x + self.ffn(self.norm2(x))

@@ -47,6 +47,7 @@ def bench(data_dir: str, spec: str, preset: str = "pro"):
     crit = Phase1LossV4(cfg).cuda()
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True)
     fwd = torch.compile(model) if use_compile else model
+    loss_fn = torch.compile(crit) if use_compile else crit
     batches = load_batches(data_dir, bs, 4)
     torch.cuda.reset_peak_memory_stats()
 
@@ -55,7 +56,7 @@ def bench(data_dir: str, spec: str, preset: str = "pro"):
             out = fwd(b["sq_feats_all"][:, 0], b["rule_feats_all"][:, 0], b["pv_actions"], off_pv_actions=b["off_pv_actions"])
             with torch.no_grad():
                 ez = ema(b["sq_feats_all"][:, 3], b["rule_feats_all"][:, 3])
-            loss = crit(out, b, ema_z_target=ez, ema_step_idx=3)["total"]
+            loss = loss_fn(out, b, ema_z_target=ez, ema_step_idx=3)["total"]
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -80,7 +81,7 @@ def bench(data_dir: str, spec: str, preset: str = "pro"):
 
 def main():
     data_dir = sys.argv[1]
-    specs = sys.argv[2:] or ["all:256", "dyn_brain:256", "brain:128", "none:96", "all:256:compile", "dyn_brain:256:compile"]
+    specs = sys.argv[2:] or ["dyn_brain:256", "dyn_brain:256:compile", "brain:192:compile", "none:128:compile"]
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     print(f"GPU: {torch.cuda.get_device_name()} | torch {torch.__version__}")
