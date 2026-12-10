@@ -16,9 +16,9 @@ class EMAEncoder(nn.Module):
 
     @torch.no_grad()
     def update(self, online_encoder: nn.Module):
-        d = self.decay
-        for p_ema, p_on in zip(self.encoder.parameters(), online_encoder.parameters()):
-            p_ema.data.mul_(d).add_(p_on.data, alpha=1.0 - d)
+        ema_p = [p.data for p in self.encoder.parameters()]
+        on_p = [p.data for p in online_encoder.parameters()]
+        torch._foreach_lerp_(ema_p, on_p, 1.0 - self.decay)  # = p_ema*d + p_on*(1-d), 1 kernel thay vì ~200
 
     @torch.no_grad()
     def forward(self, square_feats: torch.Tensor, rule_feats: torch.Tensor) -> torch.Tensor:

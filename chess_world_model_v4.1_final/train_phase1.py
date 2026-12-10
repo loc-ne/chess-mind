@@ -66,8 +66,9 @@ def parse_args():
     p.add_argument("--precision", type=str, default="bf16", choices=["fp32", "fp16", "bf16"])
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--compile", action="store_true")
-    p.add_argument("--grad-ckpt", action="store_true",
-                   help="Gradient checkpointing từng Transformer block: activation ~277 -> ~49 MB/mẫu (pro), +~25%% thời gian")
+    p.add_argument("--grad-ckpt", nargs="?", const="all", default="none", choices=["none", "brain", "dyn_brain", "all"],
+                   help="Gradient checkpointing: all = mọi block (~49 MB/mẫu pro), none = tắt (~277 MB/mẫu); "
+                        "brain/dyn_brain = ở giữa. Checkpoint càng nhiều càng tốn thêm thời gian tính lại")
     p.add_argument("--tpu", action="store_true")
     p.add_argument("--no-rust", action="store_true")
 
@@ -79,7 +80,7 @@ def parse_args():
     return p.parse_args()
 
 
-def build_optimizer(model: nn.Module, lr: float, weight_decay: float) -> torch.optim.Optimizer:
+def build_optimizer(model: nn.Module, lr: float, weight_decay: float, fused: bool = False) -> torch.optim.Optimizer:
     decay_params, no_decay_params = [], []
     for name, param in model.named_parameters():
         if not param.requires_grad:
@@ -103,6 +104,7 @@ def build_optimizer(model: nn.Module, lr: float, weight_decay: float) -> torch.o
         lr=lr,
         betas=(0.9, 0.95),
         eps=1e-8,
+        **({"fused": True} if fused else {}),
     )
 
 
@@ -332,12 +334,12 @@ def main():
 
     model = ChessWorldModelV4(cfg).to(device)
     ema_enc = EMAEncoder(model.encoder, decay=args.ema_decay).to(device)
-    if args.grad_ckpt:
-        n_ck = model.set_grad_checkpointing(True)
+    if args.grad_ckpt != "none":
+        n_ck = model.set_grad_checkpointing(args.grad_ckpt)
         if is_main:
-            print(f"Gradient checkpointing: {n_ck} Transformer block")
+            print(f"Gradient checkpointing ({args.grad_ckpt}): {n_ck} Transformer block")
     criterion = Phase1LossV4(cfg).to(device)
-    optimizer = build_optimizer(model, lr=args.lr, weight_decay=args.weight_decay)
+    optimizer = build_optimizer(model, lr=args.lr, weight_decay=args.weight_decay, fused=(device.type == "cuda"))
     scaler = torch.cuda.amp.GradScaler(enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
     if is_main:

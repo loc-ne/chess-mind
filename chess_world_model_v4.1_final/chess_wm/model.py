@@ -279,12 +279,20 @@ class ChessWorldModelV4(nn.Module):
         self.reasoning = ReasoningBrain(cfg)
         self.heads = PredictionHeads(cfg)
 
-    def set_grad_checkpointing(self, enabled: bool = True) -> int:
-        n = 0
+    def set_grad_checkpointing(self, enabled=True) -> int:
+        """enabled: True/'all' = mọi block; 'brain' = chỉ ReasoningBrain; 'dyn_brain' = Dynamics + Brain; False/'none' = tắt."""
+        scope = {True: "all", False: "none"}.get(enabled, enabled)
+        parts = {"all": (self.encoder, self.dynamics, self.reasoning), "dyn_brain": (self.dynamics, self.reasoning),
+                 "brain": (self.reasoning,), "none": ()}[scope]
         for m in self.modules():
             if isinstance(m, GABTransformerBlock):
-                m.grad_checkpointing = enabled
-                n += 1
+                m.grad_checkpointing = False
+        n = 0
+        for part in parts:
+            for m in part.modules():
+                if isinstance(m, GABTransformerBlock):
+                    m.grad_checkpointing = True
+                    n += 1
         return n
 
     def encode(self, square_feats: torch.Tensor, rule_feats: torch.Tensor) -> torch.Tensor:
@@ -328,8 +336,67 @@ class ChessWorldModelV4(nn.Module):
         rule_feats_0: torch.Tensor,
         pv_actions: torch.Tensor,
         off_pv_actions: Optional[torch.Tensor] = None,
+        batched: bool = True,
     ) -> Dict[str, object]:
-        """Full Phase 1 v4.1 forward pass over PV1 (K steps) and Off-PV refutation (K_off steps)."""
+        """Full Phase 1 v4.1 forward pass over PV1 (K steps) and Off-PV refutation (K_off steps).
+
+        batched=True (mặc định) cho kết quả toán học y hệt batched=False nhưng gọi GPU ít hơn nhiều:
+          - nhánh PV và nhánh Off-PV đi chung một lệnh Dynamics mỗi bước (batch 2B);
+          - ReasoningBrain + mọi head chạy MỘT lần trên cả 13 trạng thái (batch 13B) thay vì 13 lần.
+        Mọi lớp đều xử lý từng mẫu độc lập (RMSNorm theo token, GAB/attention theo mẫu) nên gộp batch không đổi kết quả.
+        """
+        if not batched:
+            return self._forward_phase1_loop(sq_feats_0, rule_feats_0, pv_actions, off_pv_actions)
+        B = sq_feats_0.shape[0]
+        K = pv_actions.shape[1]
+        grad_scale = self.cfg.dynamics_grad_scale if self.training else 1.0
+        if off_pv_actions is not None and off_pv_actions.ndim == 1:
+            off_pv_actions = off_pv_actions.unsqueeze(1)
+        K_off = 0 if off_pv_actions is None else off_pv_actions.shape[1]
+
+        z_0 = self.encode(sq_feats_0, rule_feats_0)
+        latents = [z_0]
+        off_pv_latents: List[torch.Tensor] = []
+        z_pv, z_off = z_0, z_0
+        for i in range(max(K, K_off)):
+            run_pv, run_off = i < K, i < K_off
+            if run_pv and run_off:
+                z_out = self.step(torch.cat([z_pv, z_off], 0), torch.cat([pv_actions[:, i], off_pv_actions[:, i]], 0))
+                z_pv_next, z_off_next = z_out[:B], z_out[B:]
+            else:
+                z_pv_next = self.step(z_pv, pv_actions[:, i]) if run_pv else None
+                z_off_next = self.step(z_off, off_pv_actions[:, i]) if run_off else None
+            if run_pv:
+                latents.append(z_pv_next)
+                z_pv = scale_gradient(z_pv_next, grad_scale)
+            if run_off:
+                off_pv_latents.append(z_off_next)
+                z_off = scale_gradient(z_off_next, grad_scale)
+
+        states = latents + off_pv_latents
+        z_all = torch.cat(states, 0)
+        z_reason = self.reason(z_all)
+        out_all = self.heads(z_all, z_reason=z_reason, include_policy_value=True, include_voc=False, include_aux=True)
+        voc_root = self.heads.voc_head(z_reason[:B])
+
+        chunks = {k: v.split(B, 0) for k, v in out_all.items()}
+        preds_all = [{k: chunks[k][s] for k in chunks} for s in range(len(states))]
+        preds_all[0]["voc_vol_logit"] = voc_root
+        return {
+            "latents": latents,
+            "preds": preds_all[: K + 1],
+            "off_pv_latents": off_pv_latents,
+            "off_pv_preds": preds_all[K + 1:],
+        }
+
+    def _forward_phase1_loop(
+        self,
+        sq_feats_0: torch.Tensor,
+        rule_feats_0: torch.Tensor,
+        pv_actions: torch.Tensor,
+        off_pv_actions: Optional[torch.Tensor] = None,
+    ) -> Dict[str, object]:
+        """Bản tham chiếu từng trạng thái một (chậm) — dùng để kiểm chứng bản batched."""
         K = pv_actions.shape[1]
         grad_scale = self.cfg.dynamics_grad_scale if self.training else 1.0
 

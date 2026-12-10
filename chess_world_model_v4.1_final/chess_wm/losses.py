@@ -63,6 +63,11 @@ def regret_target(batch: Dict[str, torch.Tensor], p0: torch.Tensor, p_off: torch
     return torch.where(dv >= 0.0, dv.clamp(0.0, 1.0), fallback)
 
 
+def _any(mask: torch.Tensor) -> torch.Tensor:
+    """mask.any() dạng tensor 0/1 trên GPU — không ép CPU chờ GPU như `if mask.any():`."""
+    return mask.any().float()
+
+
 def masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     denom = mask.float().sum().clamp(min=1.0)
     return (values * mask.float()).sum() / denom
@@ -170,16 +175,16 @@ class Phase1LossV4(nn.Module):
         l_rule_sum = torch.zeros((), device=device)
         l_legal_sum = torch.zeros((), device=device)
 
-        pol_steps = 0.0
-        val_steps = 0.0
-        sq_weight_sum = 0.0
-        aux_steps = 0.0
+        # Bộ đếm là tensor: bước có mặt nạ rỗng đóng góp 0 và không được đếm (giống hệt bản `if mask.any()` cũ)
+        pol_steps = torch.zeros((), device=device)
+        val_steps = torch.zeros((), device=device)
+        sq_weight_sum = torch.zeros((), device=device)
+        aux_steps = torch.zeros((), device=device)
 
         # ---- 1. PV1 Trajectory (t = 0..K) with dynamic pv_len masking (keeps Mate-in-1..5!) ----
         for t in range(K + 1):
             state_mask = (pv_len >= t)  # state s_t is valid iff pv_len >= t (t=0 always valid)
-            if not state_mask.any():
-                continue
+            has_state = _any(state_mask)
             pred_t = preds[t]
 
             # Policy at t=0 uses Multi-PV Soft-Q Distillation; t=1..K-1 uses masked PV1 CE
@@ -188,21 +193,20 @@ class Phase1LossV4(nn.Module):
                 pol_steps += 1.0
             elif t < K:
                 act_mask = (pv_len > t)  # action a_t exists iff pv_len > t
-                if act_mask.any():
-                    ce_t = F.cross_entropy(
-                        pred_t["policy_logits"],
-                        batch["pv_actions"][:, t].long(),
-                        reduction="none",
-                    )
-                    l_policy_sum = l_policy_sum + masked_mean(ce_t, act_mask)
-                    pol_steps += 1.0
+                ce_t = F.cross_entropy(
+                    pred_t["policy_logits"],
+                    batch["pv_actions"][:, t].long(),
+                    reduction="none",
+                )
+                l_policy_sum = l_policy_sum + masked_mean(ce_t, act_mask)
+                pol_steps = pol_steps + _any(act_mask)
 
             # Alternating HL-Gauss Value along PV1
             p_t = p0 if (t % 2 == 0) else (1.0 - p0)
             v_tgt = hl_gauss_target(p_t, self.cfg.num_value_bins, self.cfg.hl_gauss_sigma)
             v_ce = -(v_tgt * F.log_softmax(pred_t["value_logits"].float(), dim=-1)).sum(dim=-1)
             l_value_sum = l_value_sum + masked_mean(v_ce, state_mask)
-            val_steps += 1.0
+            val_steps = val_steps + has_state
 
             # Auxiliary physical grounding losses (masked by state_mask)
             aux = self._aux_losses_per_sample(
@@ -220,26 +224,23 @@ class Phase1LossV4(nn.Module):
             l_tac_sum = l_tac_sum + masked_mean(aux["tactical"], state_mask)
             l_rule_sum = l_rule_sum + masked_mean(aux["rule"], state_mask)
             l_legal_sum = l_legal_sum + masked_mean(aux["legal"], state_mask)
-            sq_weight_sum += sq_w
-            aux_steps += 1.0
+            sq_weight_sum = sq_weight_sum + sq_w * has_state
+            aux_steps = aux_steps + has_state
 
-        l_policy = l_policy_sum / max(pol_steps, 1.0)
-        l_value = l_value_sum / max(val_steps, 1.0)
-        l_square = l_sq_sum / max(sq_weight_sum, 1.0)
-        l_tactical = l_tac_sum / max(aux_steps, 1.0)
-        l_rule = l_rule_sum / max(aux_steps, 1.0)
-        l_legal = l_legal_sum / max(aux_steps, 1.0)
+        l_policy = l_policy_sum / pol_steps.clamp(min=1.0)
+        l_value = l_value_sum / val_steps.clamp(min=1.0)
+        l_square = l_sq_sum / sq_weight_sum.clamp(min=1.0)
+        l_tactical = l_tac_sum / aux_steps.clamp(min=1.0)
+        l_rule = l_rule_sum / aux_steps.clamp(min=1.0)
+        l_legal = l_legal_sum / aux_steps.clamp(min=1.0)
 
         # ---- 2. Sampled EMA Latent Consistency (masked by pv_len >= ema_step_idx) ----
         if ema_z_target is not None and ema_step_idx is not None:
             ema_mask = (pv_len >= ema_step_idx)
-            if ema_mask.any():
-                z_hat = F.normalize(latents[ema_step_idx].float(), dim=-1)
-                z_tgt = F.normalize(ema_z_target.detach().float(), dim=-1)
-                cos_err = (1.0 - (z_hat * z_tgt).sum(dim=-1)).mean(dim=-1)  # (B,)
-                l_ema = masked_mean(cos_err, ema_mask)
-            else:
-                l_ema = torch.zeros((), device=device)
+            z_hat = F.normalize(latents[ema_step_idx].float(), dim=-1)
+            z_tgt = F.normalize(ema_z_target.detach().float(), dim=-1)
+            cos_err = (1.0 - (z_hat * z_tgt).sum(dim=-1)).mean(dim=-1)  # (B,)
+            l_ema = masked_mean(cos_err, ema_mask)
         else:
             l_ema = torch.zeros((), device=device)
 
@@ -254,11 +255,10 @@ class Phase1LossV4(nn.Module):
             has_eval = batch["has_offpv_eval"].bool()
             p_off = cp_to_win_prob(batch["off_eval_cp"], batch["off_is_mate"])
 
-            off_total_steps = 0.0
+            off_total_steps = torch.zeros((), device=device)
             for m in range(K_off):
                 step_mask = (off_len >= (m + 1))
-                if not step_mask.any():
-                    continue
+                has_step = _any(step_mask)
 
                 pred_m = off_preds[m]
                 aux_m = self._aux_losses_per_sample(
@@ -279,16 +279,13 @@ class Phase1LossV4(nn.Module):
                 )
 
                 eval_mask = step_mask & has_eval
-                if eval_mask.any():
-                    p_m = (1.0 - p_off) if (m % 2 == 0) else p_off
-                    v_tgt_m = hl_gauss_target(p_m, self.cfg.num_value_bins, self.cfg.hl_gauss_sigma)
-                    v_ce_m = -(v_tgt_m * F.log_softmax(pred_m["value_logits"].float(), dim=-1)).sum(dim=-1)
-                    l_val_m = masked_mean(v_ce_m, eval_mask)
-                else:
-                    l_val_m = torch.zeros((), device=device)
+                p_m = (1.0 - p_off) if (m % 2 == 0) else p_off
+                v_tgt_m = hl_gauss_target(p_m, self.cfg.num_value_bins, self.cfg.hl_gauss_sigma)
+                v_ce_m = -(v_tgt_m * F.log_softmax(pred_m["value_logits"].float(), dim=-1)).sum(dim=-1)
+                l_val_m = masked_mean(v_ce_m, eval_mask)
 
                 pol_mask = (off_len >= (m + 2)) & has_eval
-                if (m + 1) < K_off and pol_mask.any():
+                if (m + 1) < K_off:
                     p_ce_m = F.cross_entropy(
                         pred_m["policy_logits"],
                         batch["off_pv_actions"][:, m + 1].long(),
@@ -298,14 +295,13 @@ class Phase1LossV4(nn.Module):
                 else:
                     l_pol_m = torch.zeros((), device=device)
 
-                l_off_pv = l_off_pv + (l_aux_m + 0.8 * l_val_m + 0.8 * l_pol_m)
-                off_total_steps += 1.0
+                l_off_pv = l_off_pv + (l_aux_m + 0.8 * l_val_m + 0.8 * l_pol_m) * has_step
+                off_total_steps = off_total_steps + has_step
 
-            if off_total_steps > 0:
-                l_off_pv = l_off_pv / off_total_steps
+            l_off_pv = l_off_pv / off_total_steps.clamp(min=1.0)
 
-            # Counterfactual Regret Loss Delta V = V(z_0) - (1 - V(z_off_1))
-            if has_eval.any():
+            # Counterfactual Regret Loss Delta V = V(z_0) - (1 - V(z_off_1))  (has_eval rỗng -> masked_mean = 0)
+            if True:
                 v_hat_0 = self._expected_win_prob(preds[0]["value_logits"])
                 v_hat_off_opp = self._expected_win_prob(off_preds[0]["value_logits"])
                 regret_pred = v_hat_0 - (1.0 - v_hat_off_opp)
@@ -326,7 +322,7 @@ class Phase1LossV4(nn.Module):
             vol_mask = batch["has_offpv_eval"].bool()
             if "cliff_mask" in batch:
                 vol_mask = vol_mask & batch["cliff_mask"].bool()
-            if vol_mask.any():
+            if True:  # vol_mask rỗng -> masked_mean = 0, không cần đồng bộ GPU
                 u_target = batch["cliff_delta_v"].float().clamp(0.0, 1.0)
                 u_pred = torch.sigmoid(preds[0]["voc_vol_logit"].float())
                 l_voc = masked_mean(F.smooth_l1_loss(u_pred, u_target, reduction="none", beta=0.05), vol_mask)
