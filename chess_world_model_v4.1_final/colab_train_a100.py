@@ -10,12 +10,12 @@ LOCAL_DATA = "/content/data_gold_v4"                              # chép về S
 OUT_DIR = "/content/drive/MyDrive/ckpt_v4_1_pro"                  # checkpoint lưu thẳng lên Drive
 
 PRESET = "pro"          # ~38.5M tham số
-BATCH = 256             # chọn theo scripts/bench_speed.py (cấu hình nhanh nhất mà không OOM)
+BATCH = 128             # bench A100 40GB: none:128:compile = 638 pos/s, VRAM 23.8 GB (nhanh nhất)
 ACCUM = max(1, 1024 // BATCH)  # giữ batch hiệu dụng ~1024 (LR 3e-4 chỉnh cho mức này)
 EPOCHS = 1              # ~18.5K optimizer step trên 19M mẫu; resume thêm epoch sau khi xem val
 LR = 3e-4
-GRAD_CKPT = "all"       # none | brain | dyn_brain | all  (theo bench_speed)
-COMPILE = False         # True nếu bench cho thấy compile nhanh hơn rõ
+GRAD_CKPT = "none"      # none | brain | dyn_brain | all  (theo bench_speed)
+COMPILE = True          # gấp ~2.4x; mất ~4-6 phút biên dịch lúc khởi động
 WORKERS = max(2, (os.cpu_count() or 4) - 2)
 
 def sh(cmd):
