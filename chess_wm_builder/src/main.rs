@@ -282,6 +282,18 @@ fn win_prob(score: i32, is_mate: bool) -> f64 {
     }
 }
 
+/// Xác suất thắng cho nhãn Soft-Q: giống win_prob nhưng mate được xếp theo khoảng cách
+/// (mate nhanh > mate chậm; bị mate muộn > bị mate sớm), luôn trên/dưới mọi |cp| <= 900 (p = 0.965).
+#[inline]
+fn soft_q_prob(score: i32, is_mate: bool) -> f64 {
+    if is_mate {
+        let n = score.unsigned_abs().min(20) as f64;
+        if score > 0 { 1.0 - 0.0015 * n } else { 0.0015 * n }
+    } else {
+        win_prob(score, false)
+    }
+}
+
 /// 0 = chưa kết thúc, 1 = chiếu hết, 2 = hòa (hết nước / không đủ quân).
 #[inline]
 fn terminal_kind(pos: &Chess) -> u8 {
@@ -427,7 +439,7 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
     let mut seen_first = vec![m0_first.clone().unwrap()];
     // Soft-Q: mọi nước đầu Multi-PV (cùng cây tìm kiếm) + xác suất thắng STM; cliff = p(pvs[0]) - p(pvs[1])
     let mut sq_moves = vec![UciMove::from_standard(m0_first.clone().unwrap()).to_string()];
-    let mut sq_winp = vec![format!("{p_ref:.4}")];
+    let mut sq_winp = vec![format!("{:.4}", soft_q_prob(m0_score, m0_mate))];
     let mut cliff: Option<f64> = None;
     for (i, alt) in multi.pvs.iter().enumerate().skip(1) {
         let first = match alt.line.split_whitespace().next().and_then(|s| parse_lichess_uci(s, &root)) {
@@ -447,7 +459,7 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
             return Err(Reject::OrderInconsistent);
         }
         sq_moves.push(UciMove::from_standard(seen_first.last().unwrap().clone()).to_string());
-        sq_winp.push(format!("{p_i:.4}"));
+        sq_winp.push(format!("{:.4}", soft_q_prob(sc, mt)));
         if i == 1 {
             cliff = Some((p_ref - p_i).max(0.0));
         }
