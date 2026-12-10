@@ -1,0 +1,19 @@
+[package]
+name = "chess_wm_builder"
+version = "4.1.1"
+edition = "2021"
+description = "2-Pass High-Speed Multi-PV + 1-Ply Human Blunder Mining Builder for Chess World Model v4.1 Final"
+
+[dependencies]
+ahash = "0.8"
+arrow = { version = "53", default-features = false }
+parquet = { version = "53", default-features = false, features = ["arrow", "zstd"] }
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+shakmaty = "0.27"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

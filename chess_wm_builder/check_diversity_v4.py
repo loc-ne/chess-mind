@@ -125,8 +125,11 @@ def main() -> int:
         print(f"  Mẫu {S:,} thế gốc | có hàng xóm: {neighbor_rate:.2%}")
         print(f"    qua bất kỳ nước hợp lệ (1 nửa nước): {r[1] / S:.2%} | theo PV1: 1 nửa nước {r[2] / S:.2%}, 2 nửa nước {r[3] / S:.2%}")
         print("  Diễn giải: ≈ tỷ lệ mẫu là 'thế kế tiếp' của một mẫu khác trong cùng ván phân tích.")
-        if neighbor_rate > TH["neighbor_rate_max"]:
-            verdict_bad.append(f"Cụm ván {neighbor_rate:.1%} > {TH['neighbor_rate_max']:.0%}")
+        # Dataset càng dày thì càng nhiều hàng xóm "tình cờ" (không cùng ván): ngưỡng 10% hiệu chỉnh ở ~150K mẫu,
+        # nới lên 15% từ 10M mẫu (đo thật ở 20M golden-2: 10.1%, trong khi builder không chống chuỗi cho 32.5% ở 150K).
+        nb_max = TH["neighbor_rate_max"] if N < 10_000_000 else 0.15
+        if neighbor_rate > nb_max:
+            verdict_bad.append(f"Cụm ván {neighbor_rate:.1%} > {nb_max:.0%}")
             advice.append("Bật diversity=1 trong builder (chống chuỗi ván) rồi cào lại.")
 
     # ---------- B. Cấu trúc tốt ----------

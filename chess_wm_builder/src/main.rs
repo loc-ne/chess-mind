@@ -218,6 +218,9 @@ struct Sample {
     offpv_moves: String,
     offpv_len: u8,
     delta_v: f32,
+    soft_q_moves: String,
+    soft_q_winp: String,
+    cliff_delta_v: f32,
     // phân loại (không ghi xuống đĩa)
     eval_idx: usize,
     regret_idx: usize,
@@ -422,6 +425,10 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
 
     let mut best: Option<(usize, f64, i32, bool)> = None; // (rank, ΔV, score, mate)
     let mut seen_first = vec![m0_first.clone().unwrap()];
+    // Soft-Q: mọi nước đầu Multi-PV (cùng cây tìm kiếm) + xác suất thắng STM; cliff = p(pvs[0]) - p(pvs[1])
+    let mut sq_moves = vec![UciMove::from_standard(m0_first.clone().unwrap()).to_string()];
+    let mut sq_winp = vec![format!("{p_ref:.4}")];
+    let mut cliff: Option<f64> = None;
     for (i, alt) in multi.pvs.iter().enumerate().skip(1) {
         let first = match alt.line.split_whitespace().next().and_then(|s| parse_lichess_uci(s, &root)) {
             Some(m) => m,
@@ -438,6 +445,11 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
         let p_i = win_prob(sc, mt);
         if p_i > p_ref + ORDER_TOL {
             return Err(Reject::OrderInconsistent);
+        }
+        sq_moves.push(UciMove::from_standard(seen_first.last().unwrap().clone()).to_string());
+        sq_winp.push(format!("{p_i:.4}"));
+        if i == 1 {
+            cliff = Some((p_ref - p_i).max(0.0));
         }
         let dv = p_ref - p_i;
         if best.map_or(true, |b| dv > b.1) {
@@ -505,6 +517,9 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
         offpv_len: off.uci.len() as u8,
         offpv_moves: off.uci.join(" "),
         delta_v: dv as f32,
+        soft_q_moves: sq_moves.join(" "),
+        soft_q_winp: sq_winp.join(" "),
+        cliff_delta_v: cliff.unwrap_or(dv) as f32,
         eval_idx,
         regret_idx,
         near,
@@ -537,6 +552,9 @@ fn build_schema() -> Arc<Schema> {
         Field::new("offpv_moves", DataType::Utf8, false),
         Field::new("offpv_len", DataType::UInt8, false),
         Field::new("delta_v", DataType::Float32, false),
+        Field::new("soft_q_moves", DataType::Utf8, false),
+        Field::new("soft_q_winp", DataType::Utf8, false),
+        Field::new("cliff_delta_v", DataType::Float32, false),
     ]))
 }
 
@@ -573,6 +591,9 @@ fn to_batch(rows: &mut Vec<Sample>, schema: &Arc<Schema>) -> RecordBatch {
         scol!(offpv_moves),
         col!(UInt8Array, offpv_len),
         col!(Float32Array, delta_v),
+        scol!(soft_q_moves),
+        scol!(soft_q_winp),
+        col!(Float32Array, cliff_delta_v),
     ];
     RecordBatch::try_new(schema.clone(), cols).expect("Tạo RecordBatch thất bại")
 }
@@ -746,7 +767,7 @@ fn write_manifest(
     }
     let trap = st.regret[2];
     let m = json!({
-        "schema_version": "v4-golden-2",
+        "schema_version": "v4-golden-3",
         "complete": complete,
         "source": "lichess_db_eval.jsonl.zst",
         "config": {

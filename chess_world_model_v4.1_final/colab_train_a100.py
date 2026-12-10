@@ -1,0 +1,63 @@
+# Colab cell: train Phase 1 Chess World Model v4.1 trên A100 với Golden Dataset 20M (chess_wm_builder).
+#   %run /content/chess-mind/chess_world_model_v4.1_final/colab_train_a100.py
+# Chạy lại cell sau khi Colab ngắt => tự resume từ <OUT_DIR>/ckpt_latest.pt, bỏ qua phần dữ liệu đã train.
+import os, shutil, subprocess, sys, time
+
+REPO = "/content/chess-mind"
+CODE = f"{REPO}/chess_world_model_v4.1_final"
+DRIVE_DATA = "/content/drive/MyDrive/chess_wm_shards_gold_v4"   # thư mục cell cào đã chép lên
+LOCAL_DATA = "/content/data_gold_v4"                              # chép về SSD local: đọc nhanh hơn Drive nhiều
+OUT_DIR = "/content/drive/MyDrive/ckpt_v4_1_pro"                  # checkpoint lưu thẳng lên Drive
+
+PRESET = "pro"          # ~38.5M tham số
+BATCH = 256             # A100 40/80GB + bf16
+ACCUM = 4               # batch hiệu dụng 1024
+EPOCHS = 1              # ~18.5K optimizer step trên 19M mẫu; resume thêm epoch sau khi xem val
+LR = 3e-4
+WORKERS = max(2, (os.cpu_count() or 4) - 2)
+
+def sh(cmd, **kw):
+    print("$", cmd, flush=True)
+    subprocess.run(cmd, shell=True, check=True, **kw)
+
+# 1. Code mới nhất + Rust loader
+sh(f"git -C {REPO} pull --ff-only")
+os.environ["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + os.environ["PATH"]
+if shutil.which("cargo") is None:
+    sh("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal")
+sh("pip install -q maturin pyarrow python-chess tqdm")
+sh(f"cd {CODE}/rust/chess_wm_loader && maturin build --release -q -o /content/wheels && "
+   "pip install -q --force-reinstall --no-deps /content/wheels/chess_wm_loader-*.whl")
+
+# 2. Dữ liệu: Drive -> SSD local (một lần mỗi runtime)
+def _manifest(d):
+    p = f"{d}/manifest.json"
+    return open(p).read() if os.path.exists(p) else None
+
+if _manifest(LOCAL_DATA) != _manifest(DRIVE_DATA):  # chưa có, hoặc Drive đã có bản cào mới hơn (vd golden-3)
+    shutil.rmtree(LOCAL_DATA, ignore_errors=True)
+    os.makedirs(LOCAL_DATA, exist_ok=True)
+    t = time.time()
+    sh(f"cp {DRIVE_DATA}/*.parquet {DRIVE_DATA}/manifest.json {LOCAL_DATA}/")
+    print(f"Đã chép dataset về SSD trong {time.time() - t:.0f}s")
+
+# 3. Kiểm tra nhanh loader trên dữ liệu thật trước khi đốt GPU
+sh(f"cd {CODE} && python tests/test_golden_loader.py {LOCAL_DATA} --batches 2")
+
+# 4. Train (stream log ra cell)
+cmd = [
+    sys.executable, "train_phase1.py",
+    "--train-parquet", f"{LOCAL_DATA}/train_*.parquet",
+    "--val-parquet", f"{LOCAL_DATA}/val_*.parquet",
+    "--preset", PRESET, "--rollout-k", "6", "--offpv-k", "6",
+    "--batch-size", str(BATCH), "--grad-accum", str(ACCUM), "--epochs", str(EPOCHS),
+    "--lr", str(LR), "--min-lr", str(LR / 10), "--warmup-steps", "1500",
+    "--precision", "bf16", "--num-workers", str(WORKERS),
+    "--log-every", "50", "--val-every", "1000", "--val-batches", "40", "--save-every", "500",
+    "--keep-last", "3", "--out-dir", OUT_DIR, "--resume", "auto",
+]
+print("$", " ".join(cmd), flush=True)
+p = subprocess.Popen(cmd, cwd=CODE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+for line in p.stdout:
+    print(line, end="", flush=True)
+print("exit", p.wait())
