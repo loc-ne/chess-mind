@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chess_wm.config import get_config  # noqa: E402
 from chess_wm.dataset import ChessWorldModelParquetDataset  # noqa: E402
 from chess_wm.ema import EMAEncoder  # noqa: E402
-from chess_wm.losses import Phase1LossV4  # noqa: E402
+from chess_wm.losses import Phase1LossV4, sample_brain_picks  # noqa: E402
 from chess_wm.model import ChessWorldModelV4  # noqa: E402
 
 WARMUP, TIMED = 3, 8
@@ -38,7 +38,8 @@ def load_batches(data_dir: str, bs: int, n: int):
 
 def bench(data_dir: str, spec: str, preset: str = "pro"):
     parts = spec.split(":")
-    scope, bs, use_compile = parts[0], int(parts[1]), (len(parts) > 2 and parts[2] == "compile")
+    scope, bs = parts[0], int(parts[1])
+    use_compile, sampled = "compile" in parts[2:], "sampled" in parts[2:]
     torch.manual_seed(0)
     cfg = get_config(preset)
     model = ChessWorldModelV4(cfg).cuda().train()
@@ -53,7 +54,9 @@ def bench(data_dir: str, spec: str, preset: str = "pro"):
 
     def step(b):
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            out = fwd(b["sq_feats_all"][:, 0], b["rule_feats_all"][:, 0], b["pv_actions"], off_pv_actions=b["off_pv_actions"])
+            picks = sample_brain_picks(b, cfg.rollout_k, cfg.offpv_k) if sampled else None
+            out = fwd(b["sq_feats_all"][:, 0], b["rule_feats_all"][:, 0], b["pv_actions"], off_pv_actions=b["off_pv_actions"],
+                      brain_picks=picks)
             with torch.no_grad():
                 ez = ema(b["sq_feats_all"][:, 3], b["rule_feats_all"][:, 3])
             loss = loss_fn(out, b, ema_z_target=ez, ema_step_idx=3)["total"]
@@ -81,7 +84,7 @@ def bench(data_dir: str, spec: str, preset: str = "pro"):
 
 def main():
     data_dir = sys.argv[1]
-    specs = sys.argv[2:] or ["dyn_brain:256", "dyn_brain:256:compile", "brain:192:compile", "none:128:compile"]
+    specs = sys.argv[2:] or ["none:128:compile", "none:128:compile:sampled", "none:192:compile:sampled"]
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     print(f"GPU: {torch.cuda.get_device_name()} | torch {torch.__version__}")

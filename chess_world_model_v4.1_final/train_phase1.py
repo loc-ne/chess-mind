@@ -33,7 +33,7 @@ from chess_wm import (
     get_config,
 )
 from chess_wm.dataset import ChessWorldModelParquetDataset, HAS_RUST_LOADER
-from chess_wm.losses import regret_target
+from chess_wm.losses import sample_brain_picks, regret_target
 
 
 def parse_args():
@@ -66,6 +66,9 @@ def parse_args():
     p.add_argument("--precision", type=str, default="bf16", choices=["fp32", "fp16", "bf16"])
     p.add_argument("--num-workers", type=int, default=2)
     p.add_argument("--compile", action="store_true")
+    p.add_argument("--brain-states", default="sampled", choices=["sampled", "all"],
+                   help="sampled: Brain chạy 5/13 trạng thái mỗi mẫu (t0, t1, Off m0 + 1 PV sâu + 1 Off sâu ngẫu nhiên, "
+                        "trọng số importance -> cùng hàm mục tiêu về kỳ vọng), nhanh ~1.4x. all: đủ 13 trạng thái")
     p.add_argument("--grad-ckpt", nargs="?", const="all", default="none", choices=["none", "brain", "dyn_brain", "all"],
                    help="Gradient checkpointing: all = mọi block (~49 MB/mẫu pro), none = tắt (~277 MB/mẫu); "
                         "brain/dyn_brain = ở giữa. Checkpoint càng nhiều càng tốn thêm thời gian tính lại")
@@ -446,11 +449,14 @@ def main():
 
                 with sync_ctx:
                     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                        picks = (sample_brain_picks(batch, cfg.rollout_k, cfg.offpv_k)
+                                 if args.brain_states == "sampled" else None)
                         out = model(
                             batch["sq_feats_all"][:, 0],
                             batch["rule_feats_all"][:, 0],
                             batch["pv_actions"],
                             off_pv_actions=batch["off_pv_actions"],
+                            brain_picks=picks,
                         )
                         with torch.no_grad():
                             ema_z = ema_enc(batch["sq_feats_all"][:, t_star], batch["rule_feats_all"][:, t_star])

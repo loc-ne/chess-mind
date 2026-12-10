@@ -68,6 +68,19 @@ def _any(mask: torch.Tensor) -> torch.Tensor:
     return mask.any().float()
 
 
+def sample_brain_picks(batch: Dict[str, torch.Tensor], rollout_k: int, offpv_k: int):
+    """Chọn cho MỖI mẫu 1 trạng thái PV sâu (t ∈ 2..min(pv_len, K)) và 1 trạng thái Off-PV sâu
+    (m ∈ 1..min(off_len, K_off)-1), đều nhau trong các trạng thái hợp lệ. Trả (pv_idx, off_idx) với t = 2 + pv_idx,
+    m = 1 + off_idx — đưa vào model.forward_phase1(brain_picks=...)."""
+    pv_len = batch["pv_len"].long()
+    off_len = batch["off_pv_len"].long()
+    n_pv = (pv_len.clamp(max=rollout_k) - 1).clamp(min=1)
+    n_off = (off_len.clamp(max=offpv_k) - 1).clamp(min=1)
+    pv_idx = (torch.rand(pv_len.shape, device=pv_len.device) * n_pv).long().clamp(0, max(rollout_k - 2, 0))
+    off_idx = (torch.rand(off_len.shape, device=off_len.device) * n_off).long().clamp(0, max(offpv_k - 2, 0))
+    return pv_idx, off_idx
+
+
 def masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     denom = mask.float().sum().clamp(min=1.0)
     return (values * mask.float()).sum() / denom
@@ -187,25 +200,28 @@ class Phase1LossV4(nn.Module):
             has_state = _any(state_mask)
             pred_t = preds[t]
 
+            strategic = "value_logits" in pred_t  # False: trạng thái sâu không chạy Brain (ước lượng ở dưới)
             # Policy at t=0 uses Multi-PV Soft-Q Distillation; t=1..K-1 uses masked PV1 CE
             if t == 0:
                 l_policy_sum = l_policy_sum + self._root_soft_q_policy_loss(pred_t["policy_logits"], batch)
                 pol_steps += 1.0
             elif t < K:
                 act_mask = (pv_len > t)  # action a_t exists iff pv_len > t
-                ce_t = F.cross_entropy(
-                    pred_t["policy_logits"],
-                    batch["pv_actions"][:, t].long(),
-                    reduction="none",
-                )
-                l_policy_sum = l_policy_sum + masked_mean(ce_t, act_mask)
-                pol_steps = pol_steps + _any(act_mask)
+                if strategic:
+                    ce_t = F.cross_entropy(
+                        pred_t["policy_logits"],
+                        batch["pv_actions"][:, t].long(),
+                        reduction="none",
+                    )
+                    l_policy_sum = l_policy_sum + masked_mean(ce_t, act_mask)
+                pol_steps = pol_steps + _any(act_mask)  # mẫu số giữ như bản đủ 13 trạng thái
 
             # Alternating HL-Gauss Value along PV1
-            p_t = p0 if (t % 2 == 0) else (1.0 - p0)
-            v_tgt = hl_gauss_target(p_t, self.cfg.num_value_bins, self.cfg.hl_gauss_sigma)
-            v_ce = -(v_tgt * F.log_softmax(pred_t["value_logits"].float(), dim=-1)).sum(dim=-1)
-            l_value_sum = l_value_sum + masked_mean(v_ce, state_mask)
+            if strategic:
+                p_t = p0 if (t % 2 == 0) else (1.0 - p0)
+                v_tgt = hl_gauss_target(p_t, self.cfg.num_value_bins, self.cfg.hl_gauss_sigma)
+                v_ce = -(v_tgt * F.log_softmax(pred_t["value_logits"].float(), dim=-1)).sum(dim=-1)
+                l_value_sum = l_value_sum + masked_mean(v_ce, state_mask)
             val_steps = val_steps + has_state
 
             # Auxiliary physical grounding losses (masked by state_mask)
@@ -226,6 +242,22 @@ class Phase1LossV4(nn.Module):
             l_legal_sum = l_legal_sum + masked_mean(aux["legal"], state_mask)
             sq_weight_sum = sq_weight_sum + sq_w * has_state
             aux_steps = aux_steps + has_state
+
+        # Ước lượng importance cho trạng thái PV sâu được chọn: E[n · L(t_r)] = Σ_{t=2..min(pv_len,K)} L(t)
+        if "pv_deep_pred" in out:
+            d = out["pv_deep_pred"]
+            t_r = out["brain_picks"][0].long() + 2
+            n_pv = (pv_len.clamp(max=K) - 1).clamp(min=0).float()
+            valid = (pv_len >= t_r) & (n_pv > 0)
+            denom = (n_pv > 0).float().sum().clamp(min=1.0)
+            p_r = torch.where(t_r % 2 == 0, p0, 1.0 - p0)
+            v_tgt = hl_gauss_target(p_r, self.cfg.num_value_bins, self.cfg.hl_gauss_sigma)
+            v_ce = -(v_tgt * F.log_softmax(d["value_logits"].float(), dim=-1)).sum(dim=-1)
+            l_value_sum = l_value_sum + (n_pv * v_ce * valid.float()).sum() / denom
+            a_mask = valid & (t_r < K) & (pv_len > t_r)
+            a_tgt = batch["pv_actions"].long().gather(1, t_r.clamp(max=K - 1).unsqueeze(1)).squeeze(1)
+            ce = F.cross_entropy(d["policy_logits"], a_tgt, reduction="none")
+            l_policy_sum = l_policy_sum + (n_pv * ce * a_mask.float()).sum() / denom
 
         l_policy = l_policy_sum / pol_steps.clamp(min=1.0)
         l_value = l_value_sum / val_steps.clamp(min=1.0)
@@ -279,13 +311,17 @@ class Phase1LossV4(nn.Module):
                 )
 
                 eval_mask = step_mask & has_eval
-                p_m = (1.0 - p_off) if (m % 2 == 0) else p_off
-                v_tgt_m = hl_gauss_target(p_m, self.cfg.num_value_bins, self.cfg.hl_gauss_sigma)
-                v_ce_m = -(v_tgt_m * F.log_softmax(pred_m["value_logits"].float(), dim=-1)).sum(dim=-1)
-                l_val_m = masked_mean(v_ce_m, eval_mask)
+                strategic_m = "value_logits" in pred_m
+                if strategic_m:
+                    p_m = (1.0 - p_off) if (m % 2 == 0) else p_off
+                    v_tgt_m = hl_gauss_target(p_m, self.cfg.num_value_bins, self.cfg.hl_gauss_sigma)
+                    v_ce_m = -(v_tgt_m * F.log_softmax(pred_m["value_logits"].float(), dim=-1)).sum(dim=-1)
+                    l_val_m = masked_mean(v_ce_m, eval_mask)
+                else:
+                    l_val_m = torch.zeros((), device=device)
 
                 pol_mask = (off_len >= (m + 2)) & has_eval
-                if (m + 1) < K_off:
+                if (m + 1) < K_off and strategic_m:
                     p_ce_m = F.cross_entropy(
                         pred_m["policy_logits"],
                         batch["off_pv_actions"][:, m + 1].long(),
@@ -297,6 +333,23 @@ class Phase1LossV4(nn.Module):
 
                 l_off_pv = l_off_pv + (l_aux_m + 0.8 * l_val_m + 0.8 * l_pol_m) * has_step
                 off_total_steps = off_total_steps + has_step
+
+            # Ước lượng importance cho trạng thái Off-PV sâu được chọn (m = 1 + off_idx)
+            if "off_deep_pred" in out:
+                d = out["off_deep_pred"]
+                m_r = out["brain_picks"][1].long() + 1
+                n_off = (off_len.clamp(max=K_off) - 1).clamp(min=0).float()
+                denom = (n_off > 0).float().sum().clamp(min=1.0)
+                ev = (off_len >= m_r + 1) & has_eval & (n_off > 0)
+                p_r = torch.where(m_r % 2 == 0, 1.0 - p_off, p_off)
+                v_tgt = hl_gauss_target(p_r, self.cfg.num_value_bins, self.cfg.hl_gauss_sigma)
+                v_ce = -(v_tgt * F.log_softmax(d["value_logits"].float(), dim=-1)).sum(dim=-1)
+                val_est = (n_off * v_ce * ev.float()).sum() / denom
+                a_mask = ev & (m_r + 1 < K_off) & (off_len >= m_r + 2)
+                a_tgt = batch["off_pv_actions"].long().gather(1, (m_r + 1).clamp(max=K_off - 1).unsqueeze(1)).squeeze(1)
+                ce = F.cross_entropy(d["policy_logits"], a_tgt, reduction="none")
+                pol_est = (n_off * ce * a_mask.float()).sum() / denom
+                l_off_pv = l_off_pv + 0.8 * (val_est + pol_est)
 
             l_off_pv = l_off_pv / off_total_steps.clamp(min=1.0)
 

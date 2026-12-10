@@ -337,6 +337,7 @@ class ChessWorldModelV4(nn.Module):
         pv_actions: torch.Tensor,
         off_pv_actions: Optional[torch.Tensor] = None,
         batched: bool = True,
+        brain_picks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Dict[str, object]:
         """Full Phase 1 v4.1 forward pass over PV1 (K steps) and Off-PV refutation (K_off steps).
 
@@ -344,6 +345,12 @@ class ChessWorldModelV4(nn.Module):
           - nhánh PV và nhánh Off-PV đi chung một lệnh Dynamics mỗi bước (batch 2B);
           - ReasoningBrain + mọi head chạy MỘT lần trên cả 13 trạng thái (batch 13B) thay vì 13 lần.
         Mọi lớp đều xử lý từng mẫu độc lập (RMSNorm theo token, GAB/attention theo mẫu) nên gộp batch không đổi kết quả.
+
+        brain_picks=(pv_idx, off_idx) (mỗi tensor (B,), từ `sample_brain_picks`): ReasoningBrain + head chiến lược
+        chỉ chạy trên 5 trạng thái/mẫu — t=0, t=1, Off-PV m=0, cộng 1 trạng thái PV sâu (t = 2 + pv_idx) và
+        1 trạng thái Off-PV sâu (m = 1 + off_idx) chọn ngẫu nhiên theo từng mẫu — thay vì cả 13. Head vật lý vẫn
+        chạy trên đủ 13 trạng thái. Loss nhân trọng số importance nên kỳ vọng gradient = bản đủ 13 trạng thái.
+        brain_picks=None: chạy Brain trên đủ 13 trạng thái (dùng cho validation).
         """
         if not batched:
             return self._forward_phase1_loop(sq_feats_0, rule_feats_0, pv_actions, off_pv_actions)
@@ -375,19 +382,68 @@ class ChessWorldModelV4(nn.Module):
 
         states = latents + off_pv_latents
         z_all = torch.cat(states, 0)
-        z_reason = self.reason(z_all)
-        out_all = self.heads(z_all, z_reason=z_reason, include_policy_value=True, include_voc=False, include_aux=True)
-        voc_root = self.heads.voc_head(z_reason[:B])
 
-        chunks = {k: v.split(B, 0) for k, v in out_all.items()}
+        if brain_picks is None:
+            z_reason = self.reason(z_all)
+            out_all = self.heads(z_all, z_reason=z_reason, include_policy_value=True, include_voc=False, include_aux=True)
+            voc_root = self.heads.voc_head(z_reason[:B])
+            chunks = {k: v.split(B, 0) for k, v in out_all.items()}
+            preds_all = [{k: chunks[k][s] for k in chunks} for s in range(len(states))]
+            preds_all[0]["voc_vol_logit"] = voc_root
+            return {
+                "latents": latents,
+                "preds": preds_all[: K + 1],
+                "off_pv_latents": off_pv_latents,
+                "off_pv_preds": preds_all[K + 1:],
+            }
+
+        # --- Brain trên tập trạng thái đã chọn ---
+        aux_all = self.heads(z_all, include_policy_value=False, include_voc=False, include_aux=True)
+        chunks = {k: v.split(B, 0) for k, v in aux_all.items()}
         preds_all = [{k: chunks[k][s] for k in chunks} for s in range(len(states))]
-        preds_all[0]["voc_vol_logit"] = voc_root
-        return {
+
+        ar = torch.arange(B, device=z_0.device)
+        strat = [latents[0]]
+        if K >= 1:
+            strat.append(latents[1])
+        if K_off >= 1:
+            strat.append(off_pv_latents[0])
+        pv_idx, off_idx = brain_picks
+        has_pv_deep, has_off_deep = K >= 2, K_off >= 2
+        if has_pv_deep:
+            strat.append(torch.stack(latents[2:], 0)[pv_idx.long(), ar])          # t = 2 + pv_idx
+        if has_off_deep:
+            strat.append(torch.stack(off_pv_latents[1:], 0)[off_idx.long(), ar])  # m = 1 + off_idx
+        z_strat = torch.cat(strat, 0)
+        z_reason = self.reason(z_strat)
+        out_s = self.heads(z_strat, z_reason=z_reason, include_policy_value=True, include_voc=False, include_aux=False)
+        sc = {k: v.split(B, 0) for k, v in out_s.items()}
+        slot = 0
+
+        def take():
+            nonlocal slot
+            d = {k: sc[k][slot] for k in sc}
+            slot += 1
+            return d
+
+        preds_all[0].update(take())
+        preds_all[0]["voc_vol_logit"] = self.heads.voc_head(z_reason[:B])
+        if K >= 1:
+            preds_all[1].update(take())
+        if K_off >= 1:
+            preds_all[K + 1].update(take())
+        result = {
             "latents": latents,
             "preds": preds_all[: K + 1],
             "off_pv_latents": off_pv_latents,
             "off_pv_preds": preds_all[K + 1:],
+            "brain_picks": (pv_idx, off_idx),
         }
+        if has_pv_deep:
+            result["pv_deep_pred"] = take()
+        if has_off_deep:
+            result["off_deep_pred"] = take()
+        return result
 
     def _forward_phase1_loop(
         self,
@@ -458,12 +514,14 @@ class ChessWorldModelV4(nn.Module):
         rule_feats_0: torch.Tensor,
         pv_actions: torch.Tensor,
         off_pv_actions: Optional[torch.Tensor] = None,
+        brain_picks: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Dict[str, object]:
         return self.forward_phase1(
             sq_feats_0,
             rule_feats_0,
             pv_actions,
             off_pv_actions=off_pv_actions,
+            brain_picks=brain_picks,
         )
 
     @torch.no_grad()

@@ -16,6 +16,7 @@ EPOCHS = 1              # ~18.5K optimizer step trên 19M mẫu; resume thêm ep
 LR = 3e-4
 GRAD_CKPT = "none"      # none | brain | dyn_brain | all  (theo bench_speed)
 COMPILE = True          # gấp ~2.4x; mất ~4-6 phút biên dịch lúc khởi động
+BRAIN_STATES = "sampled"  # Brain 5/13 trạng thái + trọng số importance (cùng mục tiêu về kỳ vọng); "all" = bản cũ
 WORKERS = max(2, (os.cpu_count() or 4) - 2)
 
 def sh(cmd):
@@ -62,7 +63,7 @@ cmd = [
     "--precision", "bf16", "--num-workers", str(WORKERS),
     "--log-every", "50", "--val-every", "1000", "--val-batches", "40", "--save-every", "500",
     "--keep-last", "3", "--out-dir", OUT_DIR, "--resume", "auto",
-    "--grad-ckpt", GRAD_CKPT,
+    "--grad-ckpt", GRAD_CKPT, "--brain-states", BRAIN_STATES,
 ] + (["--compile"] if COMPILE else [])
 print("$", " ".join(cmd), flush=True)
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")  # bớt phân mảnh VRAM
