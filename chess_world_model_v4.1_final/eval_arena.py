@@ -2,16 +2,33 @@
 Fair Arena Evaluator for Chess World Model v4.1 Final.
 Supports swapped-color matches across 3 modes: `0-search`, `voc` (with optional calibrated
 thresholds JSON from `scripts/calibrate_voc.py`), and `mcts`.
+
+Cross-version play: either side may be a v3.1 checkpoint (`ChessWorldModelV3`, 0-search only).
+The architecture is auto-detected from the checkpoint (override with --arch-a / --arch-b).
+Default run = v4 (ckpt_v4_step_6000) vs v3 (ckpt_k6_final):
+    python eval_arena.py --games 50
 """
 from __future__ import annotations
 import argparse
+import importlib
+import importlib.util
 import json
 import math
+import os
 import random
+import sys
 from typing import Dict, Optional, Tuple
 
 import chess
 import torch
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+V3_PKG_DIR = os.path.join(os.path.dirname(SCRIPT_DIR), "chess_world_model_v3.1", "chess_wm")
+
+DEFAULT_CKPT_V4 = "/content/drive/MyDrive/ckpt_v4_1_pro/ckpt_v4_step_6000.pt"
+DEFAULT_CKPT_V3 = "/content/drive/MyDrive/chess_wm_a100_9m/ckpt_k6/ckpt_k6_final.pt"
 
 from chess_wm import (
     ChessWorldModelV4,
@@ -22,8 +39,70 @@ from chess_wm import (
 from chess_wm.dataset import encode_board_v4, build_legal_mask_tensor, build_history_tensor
 
 
-def load_model(path: str, device: torch.device, voc_json: Optional[str] = None) -> ChessWorldModelV4:
-    ckpt = torch.load(path, map_location=device)
+_V3_PKG = None
+
+
+def _import_v3_pkg():
+    """Import chess_world_model_v3.1/chess_wm as `chess_wm_v3` so it doesn't clash with v4's `chess_wm`."""
+    global _V3_PKG
+    if _V3_PKG is None:
+        init_py = os.path.join(V3_PKG_DIR, "__init__.py")
+        if not os.path.isfile(init_py):
+            raise FileNotFoundError(f"v3 package not found at {V3_PKG_DIR}")
+        spec = importlib.util.spec_from_file_location("chess_wm_v3", init_py, submodule_search_locations=[V3_PKG_DIR])
+        pkg = importlib.util.module_from_spec(spec)
+        sys.modules["chess_wm_v3"] = pkg
+        spec.loader.exec_module(pkg)
+        importlib.import_module("chess_wm_v3.dataset")
+        _V3_PKG = pkg
+    return _V3_PKG
+
+
+class V3Player:
+    """Wraps a v3.1 ChessWorldModelV3 checkpoint (policy argmax over legal moves, no search)."""
+
+    def __init__(self, ckpt: dict, device: torch.device):
+        v3 = _import_v3_pkg()
+        cfg = v3.get_config("compact")
+        if isinstance(ckpt.get("cfg"), dict):
+            for k, v in ckpt["cfg"].items():
+                if hasattr(cfg, k):
+                    setattr(cfg, k, v)
+        self.model = v3.ChessWorldModelV3(cfg).to(device)
+        self.model.load_state_dict(ckpt["model"] if "model" in ckpt else ckpt)
+        self.model.eval()
+        self.extract = sys.modules["chess_wm_v3.dataset"].extract_board_state_py
+        self.uci_to_aid = v3.uci_to_action_id
+        self.device = device
+
+    @torch.no_grad()
+    def select_move(self, board: chess.Board) -> chess.Move:
+        st = self.extract(board)
+        sq = torch.from_numpy(st["sq_feats"]).unsqueeze(0).to(self.device)
+        ru = torch.from_numpy(st["rule_feats"]).unsqueeze(0).to(self.device)
+        z0 = self.model.encode(sq, ru)
+        logits = self.model.predict(z0, include_policy_value=True, include_aux=False)["policy_logits"][0].float()
+        is_black = board.turn == chess.BLACK
+        moves = list(board.legal_moves)
+        scores = [float(logits[self.uci_to_aid(mv.uci(), is_black_turn=is_black)]) for mv in moves]
+        return moves[max(range(len(moves)), key=scores.__getitem__)]
+
+
+def detect_arch(ckpt: dict) -> str:
+    cfg = ckpt.get("cfg") if isinstance(ckpt, dict) else None
+    if isinstance(cfg, dict) and "voc_std_thresh" in cfg:
+        return "v4"
+    return "v3"
+
+
+def load_model(
+    path: str,
+    device: torch.device,
+    voc_json: Optional[str] = None,
+    ckpt: Optional[dict] = None,
+) -> ChessWorldModelV4:
+    if ckpt is None:
+        ckpt = torch.load(path, map_location=device, weights_only=False)
     cfg = WorldModelConfig(**ckpt["cfg"])
     if voc_json is not None:
         with open(voc_json, "r", encoding="utf-8") as f:
@@ -37,15 +116,35 @@ def load_model(path: str, device: torch.device, voc_json: Optional[str] = None) 
     return model
 
 
+def load_player(path: str, arch: str, device: torch.device, voc_json: Optional[str] = None):
+    """Load a v3 or v4 checkpoint. Returns (player, resolved_arch)."""
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    if arch == "auto":
+        arch = detect_arch(ckpt)
+    step = ckpt.get("step", "?") if isinstance(ckpt, dict) else "?"
+    if arch == "v3":
+        player = V3Player(ckpt, device)
+        n_params = sum(p.numel() for p in player.model.parameters())
+    else:
+        player = load_model(path, device, voc_json=voc_json, ckpt=ckpt)
+        n_params = sum(p.numel() for p in player.parameters())
+    del ckpt
+    print(f"Loaded {arch} from {path} (step={step}, params={n_params / 1e6:.1f}M)", flush=True)
+    return player, arch
+
+
 @torch.no_grad()
 def select_move(
-    model: ChessWorldModelV4,
+    model,
     board: chess.Board,
     rep_count: int,
     mode: str,
     device: torch.device,
     mcts: Optional[LatentMCTS] = None,
 ) -> Tuple[chess.Move, int]:
+    if isinstance(model, V3Player):
+        return model.select_move(board), 0
+
     res = encode_board_v4(board)
     sq_t = torch.from_numpy(res[0]).unsqueeze(0).to(device)
     rule_t = torch.from_numpy(res[1]).unsqueeze(0).to(device)
@@ -93,14 +192,16 @@ def elo_diff(w: int, d: int, l: int) -> Tuple[float, float]:
 
 
 def play_match(
-    model_a: ChessWorldModelV4,
-    model_b: ChessWorldModelV4,
+    model_a,
+    model_b,
     mode_a: str,
     mode_b: str,
     games: int,
     sims_a: int,
     sims_b: int,
     device: torch.device,
+    name_a: str = "ModelA",
+    name_b: str = "ModelB",
 ):
     mcts_a = LatentMCTS(model_a, num_simulations=sims_a) if mode_a == "mcts" else None
     mcts_b = LatentMCTS(model_b, num_simulations=sims_b) if mode_b == "mcts" else None
@@ -142,17 +243,25 @@ def play_match(
             w += 1
         else:
             l += 1
+        result = outcome.result() if outcome is not None else "*(ply cap)"
+        print(
+            f"  game {g + 1}/{games}: A plays {'White' if a_is_white else 'Black'} | {result} "
+            f"({board.ply()} plies) | running A: W={w} D={d} L={l}",
+            flush=True,
+        )
 
     elo, ci = elo_diff(w, d, l)
     extra = f" | avg_voc_depth={sum(voc_depths)/max(1,len(voc_depths)):.2f}" if voc_depths else ""
-    print(f"[{mode_a} vs {mode_b}] ModelA vs ModelB: W={w} D={d} L={l} | Elo = {elo:+.1f} +/- {ci:.1f}{extra}")
+    print(f"[{mode_a} vs {mode_b}] {name_a} vs {name_b}: W={w} D={d} L={l} | Elo = {elo:+.1f} +/- {ci:.1f}{extra}")
 
 
 def main():
-    p = argparse.ArgumentParser(description="Chess World Model v4.1 Arena")
-    p.add_argument("--ckpt-a", type=str, required=True)
-    p.add_argument("--ckpt-b", type=str, required=True)
-    p.add_argument("--mode-a", type=str, default="voc", choices=["0-search", "voc", "mcts"])
+    p = argparse.ArgumentParser(description="Chess World Model v4.1 Arena (v4 vs v4, or v4 vs v3.1)")
+    p.add_argument("--ckpt-a", type=str, default=DEFAULT_CKPT_V4)
+    p.add_argument("--ckpt-b", type=str, default=DEFAULT_CKPT_V3)
+    p.add_argument("--arch-a", type=str, default="auto", choices=["auto", "v3", "v4"])
+    p.add_argument("--arch-b", type=str, default="auto", choices=["auto", "v3", "v4"])
+    p.add_argument("--mode-a", type=str, default="0-search", choices=["0-search", "voc", "mcts"])
     p.add_argument("--mode-b", type=str, default="0-search", choices=["0-search", "voc", "mcts"])
     p.add_argument("--voc-config-a", type=str, default=None)
     p.add_argument("--voc-config-b", type=str, default=None)
@@ -162,9 +271,20 @@ def main():
     args = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model_a = load_model(args.ckpt_a, device, voc_json=args.voc_config_a)
-    model_b = load_model(args.ckpt_b, device, voc_json=args.voc_config_b)
-    play_match(model_a, model_b, args.mode_a, args.mode_b, args.games, args.sims_a, args.sims_b, device)
+    model_a, arch_a = load_player(args.ckpt_a, args.arch_a, device, voc_json=args.voc_config_a)
+    model_b, arch_b = load_player(args.ckpt_b, args.arch_b, device, voc_json=args.voc_config_b)
+    for arch, side in ((arch_a, "a"), (arch_b, "b")):
+        if arch == "v3" and getattr(args, f"mode_{side}") != "0-search":
+            print(f"Note: v3 model on side {side.upper()} supports only 0-search; using --mode-{side} 0-search")
+            setattr(args, f"mode_{side}", "0-search")
+
+    name_a = f"A[{arch_a}:{os.path.basename(args.ckpt_a)}]"
+    name_b = f"B[{arch_b}:{os.path.basename(args.ckpt_b)}]"
+    print(f"Arena: {name_a} ({args.mode_a}) vs {name_b} ({args.mode_b}), {args.games} games, swapped colors", flush=True)
+    play_match(
+        model_a, model_b, args.mode_a, args.mode_b, args.games, args.sims_a, args.sims_b, device,
+        name_a=name_a, name_b=name_b,
+    )
 
 
 if __name__ == "__main__":
