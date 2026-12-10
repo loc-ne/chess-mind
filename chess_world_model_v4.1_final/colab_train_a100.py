@@ -17,9 +17,14 @@ LR = 3e-4
 GRAD_CKPT = True        # bắt buộc với BATCH=256 trên 40GB; tắt thì hạ BATCH=96, ACCUM=11
 WORKERS = max(2, (os.cpu_count() or 4) - 2)
 
-def sh(cmd, **kw):
+def sh(cmd):
+    # Colab không hiện stdout/stderr của tiến trình con -> đọc rồi in lại vào cell
     print("$", cmd, flush=True)
-    subprocess.run(cmd, shell=True, check=True, **kw)
+    p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in p.stdout:
+        print(line, end="", flush=True)
+    if p.wait() != 0:
+        raise SystemExit(f"LỖI (exit {p.returncode}): {cmd}")
 
 # 1. Code mới nhất + Rust loader
 sh(f"git -C {REPO} pull --ff-only")
