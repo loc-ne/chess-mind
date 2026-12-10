@@ -10,7 +10,7 @@ LOCAL_DATA = "/content/data_gold_v4"                              # chép về S
 OUT_DIR = "/content/drive/MyDrive/ckpt_v4_1_pro"                  # checkpoint lưu thẳng lên Drive
 
 PRESET = "pro"          # ~38.5M tham số
-BATCH = 128             # bench A100 40GB: none:128:compile = 638 pos/s, VRAM 23.8 GB (nhanh nhất)
+BATCH = 256             # bench A100 40GB (sampled+compile): 128 -> 851, 192 -> 891 pos/s; 256 ~31 GB VRAM. OOM thì hạ 192
 ACCUM = max(1, 1024 // BATCH)  # giữ batch hiệu dụng ~1024 (LR 3e-4 chỉnh cho mức này)
 EPOCHS = 1              # ~18.5K optimizer step trên 19M mẫu; resume thêm epoch sau khi xem val
 LR = 3e-4

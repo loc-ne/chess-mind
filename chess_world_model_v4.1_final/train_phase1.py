@@ -379,8 +379,10 @@ def main():
     if args.skip_steps < 0:
         args.skip_steps = max(0, global_step - start_epoch * steps_per_epoch)
 
+    ema_fwd = ema_enc
     if args.compile and not args.tpu and hasattr(torch, "compile"):
         model = torch.compile(model)
+        ema_fwd = torch.compile(ema_enc)  # chỉ forward (no_grad); update()/state_dict vẫn dùng ema_enc gốc
         criterion = torch.compile(criterion)  # loss không còn nhánh phụ thuộc dữ liệu -> hợp nhất được ~hàng trăm op nhỏ
         import torch._dynamo as _dynamo
         for _k in ("recompile_limit", "cache_size_limit"):  # ema_step_idx có 6 giá trị -> 6 bản biên dịch loss
@@ -459,7 +461,7 @@ def main():
                             brain_picks=picks,
                         )
                         with torch.no_grad():
-                            ema_z = ema_enc(batch["sq_feats_all"][:, t_star], batch["rule_feats_all"][:, t_star])
+                            ema_z = ema_fwd(batch["sq_feats_all"][:, t_star], batch["rule_feats_all"][:, t_star])
                         losses = criterion(
                             out, batch, ema_z_target=ema_z, ema_step_idx=t_star,
                             tactical_scale=torch.tensor(tac_scale, device=device),  # tensor: không biên dịch lại mỗi bước
