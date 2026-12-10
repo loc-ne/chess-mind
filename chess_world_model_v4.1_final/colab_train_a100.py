@@ -19,6 +19,12 @@ COMPILE = True          # gấp ~2.4x; mất ~4-6 phút biên dịch lúc khởi
 BRAIN_STATES = "sampled"  # Brain 5/13 trạng thái + trọng số importance (cùng mục tiêu về kỳ vọng); "all" = bản cũ
 WORKERS = max(2, (os.cpu_count() or 4) - 2)
 
+# 0. Drive PHẢI được mount: nếu không, checkpoint ghi vào thư mục local /content/drive/... và mất khi runtime reset
+if not os.path.ismount("/content/drive"):
+    from google.colab import drive
+    drive.mount("/content/drive")
+assert os.path.isdir("/content/drive/MyDrive"), "Drive chưa mount — không train (checkpoint sẽ mất)"
+
 def sh(cmd):
     # Colab không hiện stdout/stderr của tiến trình con -> đọc rồi in lại vào cell
     print("$", cmd, flush=True)
