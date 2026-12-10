@@ -103,7 +103,9 @@ def main() -> int:
         seen = []
         for off in range(0, n_rows, 512):
             for rb in chess_wm_loader.load_row_group_v4(f0, 0, 1, 6, 6, 6, True, 12345, off, 512):
-                seen.append((rb["eval_cp"][0], rb["pv_actions"][0].tobytes(), rb["sq_feats_all"][0, 0].tobytes()))
+                # vân tay đủ phân biệt: vị trí quân + kênh luật (nhập thành/EP) + PV + nhánh Off-PV
+                seen.append((rb["eval_cp"][0], rb["pv_actions"][0].tobytes(), rb["sq_feats_all"][0, 0].tobytes(),
+                             rb["rule_feats_all"][0, 0].tobytes(), rb["off_pv_actions"][0].tobytes()))
         uniq = len(set(seen))
         print(f"4. Lát xáo trộn: {len(seen)} mẫu / {n_rows} dòng row group 0, duy nhất {uniq}")
         if len(seen) != n_rows or uniq != n_rows:
