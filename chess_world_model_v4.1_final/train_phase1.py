@@ -14,6 +14,7 @@ import json
 import math
 import os
 import random
+import shutil
 import time
 from typing import Dict
 
@@ -47,6 +48,9 @@ def parse_args():
     p.add_argument("--out-dir", type=str, default="./checkpoints_v4.1")
     p.add_argument("--resume", type=str, default=None, help="Đường dẫn ckpt, hoặc 'auto' = <out-dir>/ckpt_latest.pt nếu có")
     p.add_argument("--reset-optim", action="store_true")
+    p.add_argument("--rewarm-steps", type=int, default=500,
+                   help="Sau resume, nếu LR theo lịch cao hơn hẳn LR lúc lưu (vd train thêm epoch sau khi cosine đã "
+                        "về min), tăng dần LR trong N step thay vì nhảy vọt")
     p.add_argument("--skip-steps", type=int, default=-1,
                    help="-1 = tự tính khi resume (bỏ qua phần epoch đã train); >= 0 = số optimizer step bỏ qua")
     p.add_argument("--keep-last", type=int, default=3, help="Giữ N checkpoint ckpt_v4_step_* gần nhất (0 = giữ hết)")
@@ -361,8 +365,15 @@ def main():
     global_step = 0
     start_epoch = 0
     if args.resume == "auto":
-        cand = os.path.join(args.out_dir, "ckpt_latest.pt")
-        args.resume = cand if os.path.exists(cand) else None
+        # Lấy bản có step lớn nhất: ckpt_latest (lưu mỗi save-every) hoặc ckpt_v4_phase1_final (cuối epoch, mới hơn)
+        best, best_step = None, -1
+        for name in ("ckpt_latest.pt", "ckpt_v4_phase1_final.pt"):
+            cand = os.path.join(args.out_dir, name)
+            if os.path.exists(cand):
+                st = int(torch.load(cand, map_location="cpu", mmap=True, weights_only=False)["step"])
+                if st > best_step:
+                    best, best_step = cand, st
+        args.resume = best
     if args.resume and os.path.exists(args.resume):
         ckpt = torch.load(args.resume, map_location=device)
         model.load_state_dict(ckpt["model"])
@@ -376,6 +387,8 @@ def main():
             start_epoch = int(ckpt["epoch"])
         if is_main:
             print(f"Resume từ {args.resume} @ step {global_step} (epoch {start_epoch})")
+    resume_step = global_step
+    lr_at_resume = optimizer.param_groups[0]["lr"] if global_step > 0 else None
     if args.skip_steps < 0:
         args.skip_steps = max(0, global_step - start_epoch * steps_per_epoch)
 
@@ -435,6 +448,10 @@ def main():
     running: Dict[str, float] = {}
     running_n = 0
 
+    epoch = start_epoch - 1
+    if start_epoch >= args.epochs and is_main:
+        print(f"Checkpoint đã xong {start_epoch} epoch >= --epochs {args.epochs}: không còn gì để train "
+              f"(tăng EPOCHS để train thêm).")
     for epoch in range(start_epoch, args.epochs):
         if epoch > start_epoch:
             train_ds.skip_batches = 0
@@ -480,6 +497,10 @@ def main():
 
                 if micro_step % args.grad_accum == 0:
                     lr = get_lr(global_step, args.warmup_steps, args.total_steps, args.lr, args.min_lr)
+                    if lr_at_resume is not None and args.rewarm_steps > 0:
+                        done = global_step - resume_step
+                        if done < args.rewarm_steps and lr > 1.5 * lr_at_resume:
+                            lr = lr_at_resume + (lr - lr_at_resume) * (done + 1) / args.rewarm_steps
                     for pg in optimizer.param_groups:
                         pg["lr"] = lr
 
@@ -561,9 +582,13 @@ def main():
 
     if is_ddp:
         dist.barrier()
-    if is_main:
+    if is_main and global_step > resume_step:
+        finished_epochs = args.max_steps <= 0 or global_step < args.max_steps
+        ep_saved = (epoch + 1) if finished_epochs else epoch  # hết epoch => resume với EPOCHS lớn hơn đi thẳng epoch sau
         final_path = os.path.join(args.out_dir, "ckpt_v4_phase1_final.pt")
-        save_checkpoint(final_path, model, ema_enc, optimizer, scaler, global_step, epoch, cfg)
+        save_checkpoint(final_path, model, ema_enc, optimizer, scaler, global_step, ep_saved, cfg)
+        if finished_epochs:  # giữ riêng model của từng epoch (bản final ở trên bị ghi đè mỗi epoch)
+            shutil.copyfile(final_path, os.path.join(args.out_dir, f"ckpt_v4_phase1_ep{epoch + 1}.pt"))
         print(f"Phase 1 v4.1 Final complete! Saved to: {final_path}")
     if is_ddp:
         dist.destroy_process_group()

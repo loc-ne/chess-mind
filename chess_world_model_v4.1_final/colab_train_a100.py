@@ -14,7 +14,7 @@ OUT_DIR = "/content/drive/MyDrive/ckpt_v4_1_pro"                  # checkpoint l
 PRESET = "pro"          # ~38.5M tham số
 BATCH = 256             # bench A100 40GB (sampled+compile): 128 -> 851, 192 -> 891 pos/s; 256 ~31 GB VRAM. OOM thì hạ 192
 ACCUM = max(1, 1024 // BATCH)  # giữ batch hiệu dụng ~1024 (LR 3e-4 chỉnh cho mức này)
-EPOCHS = 1              # ~18.5K optimizer step trên 19M mẫu; resume thêm epoch sau khi xem val
+EPOCHS = 2              # tổng số epoch; resume từ model epoch 1 => train epoch 2 (LR tự tăng dần lại, không nhảy vọt)
 LR = 3e-4
 GRAD_CKPT = "none"      # none | brain | dyn_brain | all  (theo bench_speed)
 COMPILE = True          # gấp ~2.4x; mất ~4-6 phút biên dịch lúc khởi động
@@ -66,6 +66,12 @@ else:
 
     # 3. Kiểm tra nhanh loader trên dữ liệu thật trước khi đốt GPU
     sh(f"cd {CODE} && python tests/test_golden_loader.py {LOCAL_DATA} --batches 2")
+
+    # Giữ riêng model epoch 1 trước khi epoch 2 ghi đè ckpt_v4_phase1_final.pt (bản từ trước khi có tên theo epoch)
+    _final = f"{OUT_DIR}/ckpt_v4_phase1_final.pt"
+    if os.path.exists(_final) and not any(n.startswith("ckpt_v4_phase1_ep") for n in os.listdir(OUT_DIR)):
+        shutil.copyfile(_final, f"{OUT_DIR}/ckpt_v4_phase1_ep1.pt")
+        print("Đã lưu bản sao model epoch 1: ckpt_v4_phase1_ep1.pt", flush=True)
 
     # 4. Train (stream log ra cell)
     cmd = [
