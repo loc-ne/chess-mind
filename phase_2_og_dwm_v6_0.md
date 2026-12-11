@@ -180,14 +180,14 @@ $$\mathcal{L}_{\text{mono}} = \textstyle\sum_m \max\big(0,\ \mathcal{L}^{(m+1)} 
 * **Gốc và nút có $\hat{u}$ rất cao:** cho phép $M = 2\text{--}3$.
 * **Thứ tự thử:** Recurrent Brain 4L trước; chỉ thêm lớp (6–8L) nếu sau đó Elo **ở 1 s/nước** vẫn tăng, không chỉ Elo 0-search.
 
+### 6.3. Episodic Bypass
+$$Z_0^{\text{hist}} = Z_0 + \alpha_{\text{hist}} \odot \text{MLP}_{\text{zero}}\big(e_{\text{rep1}}, e_{\text{rep2}}, e_{\text{hmc}}, e_{\text{phase}}\big)$$
+chỉ vào `[RULE]` và `[REG]`; $\alpha_{\text{hist}} = 0$ lúc đầu. Lần đầu có dữ liệu lịch sử thật (ván tự chơi) và nhãn Stockfish tính lặp → học tránh lặp khi đang hơn.
+
 ### 6.4. Biểu diễn Giá trị: W/D/L + Moves-Left (bổ sung cho HL-Gauss)
 * **Head W/D/L** (~0.05M): một con số $p$ không phân biệt hòa chết (0/100/0) với hỗn chiến (48/4/48). Nhãn: tablebase (O1) cho W/D/L chính xác; các tầng còn lại tính từ **mô hình WDL của Stockfish** (hàm của cp và lượng quân) — áp **cùng một công thức** cho O2/O3/O4 để nhất quán. Dùng cho contempt: khi mạnh hơn đối thủ, ưu tiên nhánh có xác suất hòa thấp ở cùng kỳ vọng.
 * **Head Moves-Left** (~0.05M): dự đoán số ply còn lại. Nhãn: DTZ (O1), khoảng cách mate (O2/O3), độ dài còn lại của ván (Actor). Cộng một thưởng nhỏ trong backup để ưu tiên đường thắng ngắn và đường thua dài — chữa bệnh đi lòng vòng khi đã thắng chắc.
 * HL-Gauss vẫn giữ làm value chính (đã huấn luyện tốt ở Phase 1).
-
-### 6.3. Episodic Bypass
-$$Z_0^{\text{hist}} = Z_0 + \alpha_{\text{hist}} \odot \text{MLP}_{\text{zero}}\big(e_{\text{rep1}}, e_{\text{rep2}}, e_{\text{hmc}}, e_{\text{phase}}\big)$$
-chỉ vào `[RULE]` và `[REG]`; $\alpha_{\text{hist}} = 0$ lúc đầu. Lần đầu có dữ liệu lịch sử thật (ván tự chơi) và nhãn Stockfish tính lặp → học tránh lặp khi đang hơn.
 
 ---
 
