@@ -5,7 +5,7 @@ thresholds JSON from `scripts/calibrate_voc.py`), and `mcts`.
 
 Cross-version play: either side may be a v3.1 checkpoint (`ChessWorldModelV3`, 0-search only).
 The architecture is auto-detected from the checkpoint (override with --arch-a / --arch-b).
-Default run = v4 (ckpt_v4_step_6000) vs v3 (ckpt_k6_final):
+Default run = v4 (ckpt_v4_phase1_final) vs v3 (ckpt_k6_final):
     python eval_arena.py --games 50
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 V3_PKG_DIR = os.path.join(os.path.dirname(SCRIPT_DIR), "chess_world_model_v3.1", "chess_wm")
 
-DEFAULT_CKPT_V4 = "/content/drive/MyDrive/ckpt_v4_1_pro/ckpt_v4_step_6000.pt"
+DEFAULT_CKPT_V4 = "/content/drive/MyDrive/ckpt_v4_1_pro/ckpt_v4_phase1_final.pt"
 DEFAULT_CKPT_V3 = "/content/drive/MyDrive/chess_wm_a100_9m/ckpt_k6/ckpt_k6_final.pt"
 
 from chess_wm import (
