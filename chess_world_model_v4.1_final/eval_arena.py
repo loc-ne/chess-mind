@@ -175,7 +175,73 @@ def select_move(
     if mv not in board.legal_moves:
         mv_q = chess.Move.from_uci(uci + "q")
         mv = mv_q if mv_q in board.legal_moves else random.choice(list(board.legal_moves))
+    mv = apply_contempt(model, board, mv, device)
     return mv, depth_used
+
+
+# Phase 1 chưa học lịch sử ván (history_proj zero-init, chỉ mở ở Phase 2) nên model không biết lặp 3 lần /
+# luật 50 nước: đang thắng vẫn có thể đi vòng tròn và bị xử hòa. Các luật dưới đây chỉ can thiệp ở các tình huống đó,
+# chấm nước thay thế bằng value trên BÀN CỜ THẬT sau nước đi (không qua Dynamics).
+CONTEMPT = True
+CONTEMPT_WIN = 0.55      # chỉ né hòa khi model tự đánh giá đang hơn
+FIFTY_CLOCK = 70         # nửa nước không ăn quân/đi tốt
+
+
+@torch.no_grad()
+def _our_values_after(model, board: chess.Board, moves, device) -> list:
+    """Xác suất thắng của bên đang đi sau mỗi nước (đánh giá trên bàn cờ thật)."""
+    sq, rule, fixed = [], [], []
+    for m in moves:
+        board.push(m)
+        if board.is_checkmate():
+            fixed.append(1.0)
+        elif board.is_stalemate() or board.is_insufficient_material():
+            fixed.append(0.5)
+        else:
+            fixed.append(None)
+        r = encode_board_v4(board)
+        board.pop()
+        sq.append(torch.from_numpy(r[0]))
+        rule.append(torch.from_numpy(r[1]))
+    z = model.encode(torch.stack(sq).to(device), torch.stack(rule).to(device))
+    pred = model.predict(z, include_policy_value=True, include_voc=False, include_aux=False)
+    v_opp = model.heads.value_head.expected_win_prob(pred["value_logits"]).tolist()
+    return [f if f is not None else 1.0 - v for f, v in zip(fixed, v_opp)]
+
+
+def _repeats(board: chess.Board, m: chess.Move) -> bool:
+    board.push(m)
+    r = board.is_repetition(2)
+    board.pop()
+    return r
+
+
+def apply_contempt(model, board: chess.Board, mv: chess.Move, device) -> chess.Move:
+    if not CONTEMPT:
+        return mv
+    legal = list(board.legal_moves)
+    for m in legal:  # chiếu hết 1 nước: luôn đi
+        board.push(m)
+        mate = board.is_checkmate()
+        board.pop()
+        if mate:
+            return m
+    rep = _repeats(board, mv)
+    stale_clock = (board.halfmove_clock >= FIFTY_CLOCK and not board.is_capture(mv)
+                   and board.piece_type_at(mv.from_square) != chess.PAWN)
+    if not (rep or stale_clock) or len(legal) < 2:
+        return mv
+    vals = _our_values_after(model, board, legal, device)
+    v_of = dict(zip(legal, vals))
+    v_cur = v_of[mv]
+    if v_cur < CONTEMPT_WIN:
+        return mv  # không hơn thì hòa là chấp nhận được
+    if rep:
+        cands = [m for m in legal if not _repeats(board, m) and v_of[m] >= max(0.5, v_cur - 0.10)]
+    else:
+        cands = [m for m in legal if (board.is_capture(m) or board.piece_type_at(m.from_square) == chess.PAWN)
+                 and v_of[m] >= v_cur - 0.05]
+    return max(cands, key=lambda m: v_of[m]) if cands else mv
 
 
 def elo_diff(w: int, d: int, l: int) -> Tuple[float, float]:
@@ -204,12 +270,14 @@ def play_match(
     name_a: str = "ModelA",
     name_b: str = "ModelB",
     pgn_out: Optional[str] = None,
+    max_plies: int = 400,
 ):
     mcts_a = LatentMCTS(model_a, num_simulations=sims_a) if mode_a == "mcts" else None
     mcts_b = LatentMCTS(model_b, num_simulations=sims_b) if mode_b == "mcts" else None
 
     w = d = l = 0
     voc_depths = []
+    reasons: Dict[str, int] = {}
     pgn_games = []
 
     for g in range(games):
@@ -223,7 +291,7 @@ def play_match(
         a_is_white = (g % 2 == 0)
         pos_counts: Dict[str, int] = {}
 
-        for _ in range(180):
+        for _ in range(max_plies):
             if board.is_game_over(claim_draw=True):
                 break
             key = " ".join(board.fen().split()[:4])
@@ -247,6 +315,10 @@ def play_match(
         else:
             l += 1
         result = outcome.result() if outcome is not None else "*(ply cap)"
+        reason = outcome.termination.name if outcome is not None else "PLY_CAP"
+        if outcome is not None and outcome.winner is not None:
+            reason += "_A_WIN" if (outcome.winner == chess.WHITE) == a_is_white else "_A_LOSS"
+        reasons[reason] = reasons.get(reason, 0) + 1
         if pgn_out:
             game = chess.pgn.Game.from_board(board)
             game.headers["Event"] = "ChessWM Arena"
@@ -273,6 +345,7 @@ def play_match(
     elo, ci = elo_diff(w, d, l)
     extra = f" | avg_voc_depth={sum(voc_depths)/max(1,len(voc_depths)):.2f}" if voc_depths else ""
     print(f"[{mode_a} vs {mode_b}] {name_a} vs {name_b}: W={w} D={d} L={l} | Elo = {elo:+.1f} +/- {ci:.1f}{extra}")
+    print("Lý do kết thúc: " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items(), key=lambda x: -x[1])))
 
 
 def main():
@@ -289,8 +362,13 @@ def main():
     p.add_argument("--sims-a", type=int, default=32)
     p.add_argument("--sims-b", type=int, default=32)
     p.add_argument("--pgn-out", type=str, default="arena_games.pgn", help="Write all games as PGN ('' to disable)")
+    p.add_argument("--max-plies", type=int, default=400, help="Quá số nửa nước này mà chưa xong => xử hòa")
+    p.add_argument("--no-contempt", action="store_true",
+                   help="Tắt luật né lặp/50 nước khi đang thắng (đo model 'trần', như các trận trước)")
     args = p.parse_args()
 
+    global CONTEMPT
+    CONTEMPT = not args.no_contempt
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model_a, arch_a = load_player(args.ckpt_a, args.arch_a, device, voc_json=args.voc_config_a)
     model_b, arch_b = load_player(args.ckpt_b, args.arch_b, device, voc_json=args.voc_config_b)
@@ -304,7 +382,7 @@ def main():
     print(f"Arena: {name_a} ({args.mode_a}) vs {name_b} ({args.mode_b}), {args.games} games, swapped colors", flush=True)
     play_match(
         model_a, model_b, args.mode_a, args.mode_b, args.games, args.sims_a, args.sims_b, device,
-        name_a=name_a, name_b=name_b, pgn_out=args.pgn_out or None,
+        name_a=name_a, name_b=name_b, pgn_out=args.pgn_out or None, max_plies=args.max_plies,
     )
 
 
