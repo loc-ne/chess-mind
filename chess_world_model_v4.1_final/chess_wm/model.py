@@ -598,42 +598,47 @@ class ChessWorldModelV4(nn.Module):
             )
             a_beam = c_acts.reshape(N_beam)
 
-            # Track per-beam frozen terminal value & active flag
+            # Mỗi thế cờ dừng ĐỘC LẬP (giống hệt khi chạy riêng lẻ) => batch nhiều ván không đổi kết quả.
+            # Chỉ chạy GPU cho các nhánh còn hoạt động.
             beam_done = torch.zeros(N_beam, dtype=torch.bool, device=device)
             beam_root_val = torch.full((N_beam,), 0.5, dtype=torch.float32, device=device)
-            final_depth = 0
+            pos_of_beam = torch.arange(Bt, device=device).repeat_interleave(k_cand)
+            pos_depth = torch.zeros(Bt, dtype=torch.long, device=device)
+            z_beam = z_beam.clone()
+            a_beam = a_beam.clone()
+            std_stop = self.cfg.voc_std_thresh * 0.70
 
             for d in range(1, D_max + 1):
-                z_beam = self.step(z_beam, a_beam, add_jitter=False)
-                pred_d = self.predict(
-                    z_beam,
-                    include_policy_value=True,
-                    include_voc=False,
-                    include_aux=True,
-                )
+                act_idx = torch.nonzero(~beam_done, as_tuple=False).squeeze(-1)
+                if act_idx.numel() == 0:
+                    break
+                z_new = self.step(z_beam[act_idx], a_beam[act_idx], add_jitter=False)
+                pred_d = self.predict(z_new, include_policy_value=True, include_voc=False, include_aux=True)
                 v_d, std_d = self.heads.value_head.value_stats(pred_d["value_logits"])
                 # Even ply d -> root player's turn; odd ply d -> opponent's turn
                 root_v_d = v_d if (d % 2 == 0) else (1.0 - v_d)
 
-                # Terminal detection from predicted term_logits (0=ongoing, 1=checkmate, 2/3=draw)
                 term_cls = pred_d["term_logits"].argmax(dim=-1)
                 is_mate_now = (term_cls == 1)
                 is_draw_now = (term_cls == 2) | (term_cls == 3)
                 # Side-to-move is mated -> opponent just delivered checkmate!
                 mate_root_v = torch.full_like(root_v_d, 0.005 if (d % 2 == 0) else 0.995)
-                draw_root_v = torch.full_like(root_v_d, 0.5)
+                step_val = torch.where(is_mate_now, mate_root_v,
+                                       torch.where(is_draw_now, torch.full_like(root_v_d, 0.5), root_v_d))
+                beam_root_val[act_idx] = step_val.float()
+                now_done = is_mate_now | is_draw_now
+                beam_done[act_idx] = now_done
+                z_beam[act_idx] = z_new.to(z_beam.dtype)
 
-                step_val = torch.where(is_mate_now, mate_root_v, torch.where(is_draw_now, draw_root_v, root_v_d))
-
-                # Update only non-terminated beams (final leaf value replaces previous estimate)
-                beam_root_val = torch.where(beam_done, beam_root_val, step_val)
-                beam_done = beam_done | is_mate_now | is_draw_now
-                final_depth = d
-
-                if beam_done.all():
-                    break
-                if d >= 2 and float(std_d[~beam_done].mean().item()) < self.cfg.voc_std_thresh * 0.70:
-                    break
+                pos_act = pos_of_beam[act_idx]
+                pos_depth[pos_act] = d
+                # Dừng sớm theo TỪNG thế cờ: std TB của các nhánh còn chạy của thế đó < ngưỡng (từ ply 2)
+                if d >= 2:
+                    alive = ~now_done
+                    s_sum = torch.zeros(Bt, device=device).index_add_(0, pos_act, (std_d.float() * alive))
+                    s_cnt = torch.zeros(Bt, device=device).index_add_(0, pos_act, alive.float())
+                    stop_pos = (s_cnt > 0) & (s_sum / s_cnt.clamp(min=1.0) < std_stop)
+                    beam_done |= stop_pos[pos_of_beam]
 
                 # Select next greedy legal action in latent space for next ply
                 if d < D_max:
@@ -641,7 +646,7 @@ class ChessWorldModelV4(nn.Module):
                     has_any = pred_legal.any(dim=-1, keepdim=True)
                     p_logits = pred_d["policy_logits"].float()
                     p_masked = torch.where(has_any, p_logits.masked_fill(~pred_legal, -1e9), p_logits)
-                    a_beam = p_masked.argmax(dim=-1)
+                    a_beam[act_idx] = p_masked.argmax(dim=-1)
 
             q_beam = beam_root_val.view(Bt, k_cand)
             valid_cand = c_probs > 1e-8
@@ -652,7 +657,7 @@ class ChessWorldModelV4(nn.Module):
             chosen_action[trig_idx] = c_acts[torch.arange(Bt, device=device), best_m]
             chosen_value[trig_idx] = q_beam[torch.arange(Bt, device=device), best_m]
             cand_values[trig_idx] = q_beam
-            depth_used[trig_idx] = final_depth
+            depth_used[trig_idx] = pos_depth
 
         if was_training:
             self.train()

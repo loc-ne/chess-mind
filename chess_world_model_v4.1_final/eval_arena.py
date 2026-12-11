@@ -17,8 +17,10 @@ import math
 import os
 import random
 import sys
+import time
 from typing import Dict, Optional, Tuple
 
+import numpy as np
 import chess
 import chess.pgn
 import torch
@@ -265,6 +267,43 @@ def elo_diff(w: int, d: int, l: int) -> Tuple[float, float]:
     return elo, 0.5 * (elo_hi - elo_lo)
 
 
+def _aid_to_move(board: chess.Board, aid: int) -> chess.Move:
+    uci = action_id_to_uci(aid, is_black_turn=not board.turn, is_pawn_promotion=False)
+    mv = chess.Move.from_uci(uci)
+    if mv not in board.legal_moves:
+        mv_q = chess.Move.from_uci(uci + "q")
+        mv = mv_q if mv_q in board.legal_moves else random.choice(list(board.legal_moves))
+    return mv
+
+
+@torch.no_grad()
+def select_moves_batch(model, boards, reps, mode: str, device: torch.device, mcts=None):
+    """Chọn nước cho NHIỀU ván cùng lúc trong 1 lượt GPU (0-search / voc / mcts). Trả [(move, depth)]."""
+    if isinstance(model, V3Player):
+        return [(model.select_move(b), 0) for b in boards]
+    enc = [encode_board_v4(b) for b in boards]
+    sq_t = torch.from_numpy(np.stack([e[0] for e in enc])).to(device)
+    rule_t = torch.from_numpy(np.stack([e[1] for e in enc])).to(device)
+    legal = torch.cat([build_legal_mask_tensor(b, device) for b in boards], 0)
+    hist = torch.cat([build_history_tensor(b.halfmove_clock, r, device) for b, r in zip(boards, reps)], 0)
+    depths = [0] * len(boards)
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        if mode == "0-search":
+            z_0 = model.encode(sq_t, rule_t)
+            pred = model.predict(z_0, history_feats=hist, include_policy_value=True, include_voc=False, include_aux=False)
+            aids = pred["policy_logits"].float().masked_fill(~legal, -1e9).argmax(dim=-1).tolist()
+        elif mode == "voc":
+            out = model.infer_voc(sq_t, rule_t, legal, history_feats=hist)
+            aids = out["action_id"].tolist()
+            depths = out["depth_used"].tolist()
+        elif mode == "mcts":
+            aids, _, _ = mcts.search_batch(sq_t, rule_t, legal, history_feats=hist, add_noise=False)
+            depths = [mcts.num_simulations] * len(boards)
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+    return [(apply_contempt(model, b, _aid_to_move(b, int(a)), device), dd) for b, a, dd in zip(boards, aids, depths)]
+
+
 def play_match(
     model_a,
     model_b,
@@ -279,14 +318,12 @@ def play_match(
     pgn_out: Optional[str] = None,
     max_plies: int = 400,
 ):
+    """Mọi ván chạy SONG SONG: mỗi lượt gom mọi thế cờ cần đi của cùng một bên vào 1 batch GPU."""
+    play_match._last = -1
     mcts_a = LatentMCTS(model_a, num_simulations=sims_a) if mode_a == "mcts" else None
     mcts_b = LatentMCTS(model_b, num_simulations=sims_b) if mode_b == "mcts" else None
 
-    w = d = l = 0
-    voc_depths = []
-    reasons: Dict[str, int] = {}
-    pgn_games = []
-
+    states = []
     for g in range(games):
         board = chess.Board()
         rng = random.Random(1000 + (g // 2))
@@ -294,26 +331,44 @@ def play_match(
             if board.is_game_over():
                 break
             board.push(rng.choice(list(board.legal_moves)))
+        states.append({"g": g, "board": board, "a_white": (g % 2 == 0), "pos": {}, "plies": 0, "done": False})
 
-        a_is_white = (g % 2 == 0)
-        pos_counts: Dict[str, int] = {}
-
-        for _ in range(max_plies):
-            if board.is_game_over(claim_draw=True):
-                break
-            key = " ".join(board.fen().split()[:4])
-            rep = pos_counts.get(key, 0)
-            pos_counts[key] = rep + 1
-
-            is_a_turn = (board.turn == chess.WHITE) == a_is_white
-            if is_a_turn:
-                mv, depth = select_move(model_a, board, rep, mode_a, device, mcts_a)
-                if mode_a == "voc":
+    voc_depths = []
+    t0 = time.time()
+    while True:
+        active = [st for st in states if not st["done"]]
+        if not active:
+            break
+        turn_a, turn_b = [], []
+        for st in active:
+            b = st["board"]
+            if b.is_game_over(claim_draw=True) or st["plies"] >= max_plies:
+                st["done"] = True
+                continue
+            key = " ".join(b.fen().split()[:4])
+            st["rep"] = st["pos"].get(key, 0)
+            st["pos"][key] = st["rep"] + 1
+            (turn_a if (b.turn == chess.WHITE) == st["a_white"] else turn_b).append(st)
+        for group, model, mode, mcts, is_a in ((turn_a, model_a, mode_a, mcts_a, True),
+                                               (turn_b, model_b, mode_b, mcts_b, False)):
+            if not group:
+                continue
+            res = select_moves_batch(model, [st["board"] for st in group], [st["rep"] for st in group], mode, device, mcts)
+            for st, (mv, depth) in zip(group, res):
+                st["board"].push(mv)
+                st["plies"] += 1
+                if is_a and mode == "voc":
                     voc_depths.append(depth)
-            else:
-                mv, _ = select_move(model_b, board, rep, mode_b, device, mcts_b)
-            board.push(mv)
+        n_done = sum(st["done"] for st in states)
+        if active and n_done and n_done % 10 == 0 and n_done != getattr(play_match, "_last", -1):
+            play_match._last = n_done
+            print(f"  ... {n_done}/{games} ván xong ({time.time() - t0:.0f}s)", flush=True)
 
+    w = d = l = 0
+    reasons: Dict[str, int] = {}
+    pgn_games = []
+    for st in states:
+        g, board, a_is_white = st["g"], st["board"], st["a_white"]
         outcome = board.outcome(claim_draw=True)
         if outcome is None or outcome.winner is None:
             d += 1
@@ -333,15 +388,11 @@ def play_match(
             game.headers["White"] = f"{name_a} ({mode_a})" if a_is_white else f"{name_b} ({mode_b})"
             game.headers["Black"] = f"{name_b} ({mode_b})" if a_is_white else f"{name_a} ({mode_a})"
             game.headers["Result"] = outcome.result() if outcome is not None else "1/2-1/2"
-            if outcome is None:
-                game.headers["Termination"] = "Adjudicated draw (ply cap)"
+            game.headers["Termination"] = reason if outcome is not None else "Adjudicated draw (ply cap)"
             game.comment = "First 4 plies are random opening moves"
             pgn_games.append(game)
-        print(
-            f"  game {g + 1}/{games}: A plays {'White' if a_is_white else 'Black'} | {result} "
-            f"({board.ply()} plies) | running A: W={w} D={d} L={l}",
-            flush=True,
-        )
+        print(f"  game {g + 1}/{games}: A plays {'White' if a_is_white else 'Black'} | {result} "
+              f"({board.ply()} plies) | {reason}", flush=True)
 
     if pgn_out:
         with open(pgn_out, "w", encoding="utf-8") as f:
@@ -351,7 +402,8 @@ def play_match(
 
     elo, ci = elo_diff(w, d, l)
     extra = f" | avg_voc_depth={sum(voc_depths)/max(1,len(voc_depths)):.2f}" if voc_depths else ""
-    print(f"[{mode_a} vs {mode_b}] {name_a} vs {name_b}: W={w} D={d} L={l} | Elo = {elo:+.1f} +/- {ci:.1f}{extra}")
+    print(f"[{mode_a} vs {mode_b}] {name_a} vs {name_b}: W={w} D={d} L={l} | Elo = {elo:+.1f} +/- {ci:.1f}{extra}"
+          f" | {time.time() - t0:.0f}s")
     print("Lý do kết thúc: " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items(), key=lambda x: -x[1])))
 
 

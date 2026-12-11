@@ -43,6 +43,7 @@ class BatchedLatentMCTS:
         dirichlet_alpha: float = 0.3,
         dirichlet_eps: float = 0.25,
         top_k_expand: int = 24,
+        amp: bool = True,
     ):
         self.model = model
         self.num_simulations = num_simulations
@@ -50,7 +51,7 @@ class BatchedLatentMCTS:
         self.dirichlet_alpha = dirichlet_alpha
         self.dirichlet_eps = dirichlet_eps
         self.top_k_expand = top_k_expand
-
+        self.amp = amp  # bf16 trên CUDA: nhanh ~2x, chỉ ảnh hưởng làm tròn của value/prior
     @torch.no_grad()
     def search_batch(
         self,
@@ -71,6 +72,12 @@ class BatchedLatentMCTS:
         Returns:
             (selected_actions [B], pi_targets [B, 1858], root_q_values [B])
         """
+        device = sq_feats.device
+        use_amp = self.amp and device.type == "cuda"
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+            return self._search_batch(sq_feats, rule_feats, legal_masks, history_feats, add_noise, temperatures)
+
+    def _search_batch(self, sq_feats, rule_feats, legal_masks, history_feats, add_noise, temperatures):
         was_training = self.model.training
         self.model.eval()
         B = sq_feats.shape[0]
@@ -91,12 +98,13 @@ class BatchedLatentMCTS:
         legal_bool = legal_masks.bool()
         logits_0 = pred_0["policy_logits"].float().masked_fill(~legal_bool, -1e9)
         probs_0 = F.softmax(logits_0, dim=-1).cpu().numpy()
+        legal_np = legal_bool.cpu().numpy()  # 1 lần chuyển thay vì B lần
 
         roots: List[MCTSNode] = []
         legal_ids_list: List[List[int]] = []
 
         for b in range(B):
-            l_ids = torch.nonzero(legal_bool[b], as_tuple=False).squeeze(-1).cpu().tolist()
+            l_ids = np.flatnonzero(legal_np[b]).tolist()
             legal_ids_list.append(l_ids)
             node = MCTSNode(prior=1.0, latent=z_0[b], is_expanded=True)
             if len(l_ids) > 0:
@@ -126,16 +134,17 @@ class BatchedLatentMCTS:
                 path: List[MCTSNode] = [node]
                 last_act = -1
 
+                c_puct = self.c_puct
                 while node.is_expanded and (not node.is_terminal) and len(node.children) > 0:
-                    sqrt_n = math.sqrt(max(1, node.visit_count))
+                    c_sqrt = c_puct * math.sqrt(max(1, node.visit_count))
                     best_score = -1e9
                     best_act = -1
                     best_child = None
                     for act, child in node.children.items():
-                        q = (1.0 - child.q_value) if child.visit_count > 0 else 0.5
-                        u = self.c_puct * child.prior * sqrt_n / (1.0 + child.visit_count)
-                        if q + u > best_score:
-                            best_score = q + u
+                        vc = child.visit_count
+                        s_ = ((1.0 - child.value_sum / vc) if vc > 0 else 0.5) + c_sqrt * child.prior / (1.0 + vc)
+                        if s_ > best_score:
+                            best_score = s_
                             best_act = act
                             best_child = child
                     last_act = best_act
@@ -168,10 +177,22 @@ class BatchedLatentMCTS:
                 include_voc=False,
                 include_aux=True,
             )
-            leaf_vals = self.model.heads.value_head.expected_win_prob(pred_next["value_logits"]).cpu().tolist()
-            term_cls = pred_next["term_logits"].argmax(dim=-1).cpu().tolist()
-            pred_legal_all = pred_next["legal_logits"] > 0.0
-            p_logits_all = pred_next["policy_logits"].float()
+            # Mở rộng mọi lá trong MỘT lượt GPU + MỘT lần chuyển về CPU (trước đây ~6 lần đồng bộ mỗi lá)
+            leaf_vals_t = self.model.heads.value_head.expected_win_prob(pred_next["value_logits"])
+            term_t = pred_next["term_logits"].argmax(dim=-1)
+            p_leg = pred_next["legal_logits"] > 0.0
+            n_leg = p_leg.sum(dim=-1)
+            has_leg = n_leg > 0
+            pl = pred_next["policy_logits"].float()
+            pl = torch.where(has_leg.unsqueeze(-1), pl.masked_fill(~p_leg, -1e9), pl)
+            k_max = min(self.top_k_expand, pl.shape[-1])
+            k_exp = torch.where(has_leg, n_leg.clamp(max=k_max), torch.full_like(n_leg, k_max)).clamp(min=1)
+            top_v, top_i = pl.topk(k=k_max, dim=-1)
+            keep = torch.arange(k_max, device=device).unsqueeze(0) < k_exp.unsqueeze(1)
+            top_p = F.softmax(top_v.masked_fill(~keep, float("-inf")), dim=-1)
+            leaf_vals, term_cls, top_i_l, top_p_l, k_l = (
+                t.cpu().tolist() for t in (leaf_vals_t.float(), term_t, top_i, top_p, k_exp)
+            )
 
             for idx_in_batch, path in enumerate(expand_paths):
                 leaf = path[-1]
@@ -189,17 +210,8 @@ class BatchedLatentMCTS:
                     v = 0.5
                 else:
                     v = float(leaf_vals[idx_in_batch])
-                    p_leg = pred_legal_all[idx_in_batch]
-                    pl = p_logits_all[idx_in_batch]
-                    if p_leg.any():
-                        pl = pl.masked_fill(~p_leg, -1e9)
-                        k_exp = min(self.top_k_expand, int(p_leg.sum().item()))
-                    else:
-                        k_exp = self.top_k_expand
-                    k_exp = max(1, k_exp)
-                    top_v, top_i = pl.topk(k=k_exp)
-                    top_p = F.softmax(top_v, dim=-1).cpu().tolist()
-                    for a_id, p_val in zip(top_i.cpu().tolist(), top_p):
+                    k = k_l[idx_in_batch]
+                    for a_id, p_val in zip(top_i_l[idx_in_batch][:k], top_p_l[idx_in_batch][:k]):
                         leaf.children[int(a_id)] = MCTSNode(prior=float(p_val))
 
                 # Backprop alternating perspective
