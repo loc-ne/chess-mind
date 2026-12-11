@@ -1,6 +1,6 @@
 # Đặc tả Kiến trúc Phase 2 — Oracle-Grounded Deliberative World Model (OG-DWM v6.0)
 
-> **Trạng thái:** BẢN MASTER, chốt 12/2026. Hợp nhất `phase_2_ad_cwm_v4_2.md` (v4.3, Stockfish làm thầy) và `phase_2_sc_tbwm_v5_0.md` (v5.0, tensor backup, wave search, oracle mâu thuẫn), thêm các đột phá riêng của v6. Kế thừa checkpoint Phase 1 `chess_world_model_v4.1_final` (preset `pro`, 38.51M tham số).
+> **Trạng thái:** BẢN MASTER v6.1, chốt 12/2026 (v6.1 vá 4 điểm: chi phí Dynamics vs Encoder khi search, phân tầng tính toán Brain theo nút, chưng cất chỉ trên thế chưa có nhãn sâu, nhãn policy cho nút giữa cây + lịch sử đường đi khi chấm lá). Hợp nhất `phase_2_ad_cwm_v4_2.md` (v4.3, Stockfish làm thầy) và `phase_2_sc_tbwm_v5_0.md` (v5.0, tensor backup, wave search, oracle mâu thuẫn), thêm các đột phá riêng của v6. Kế thừa checkpoint Phase 1 `chess_world_model_v4.1_final` (preset `pro`, 38.51M tham số).
 > **Mục tiêu:** $\ge 3000$ UCI\_Elo trên thước đo **thời gian công bằng** (model và Stockfish cùng 1 s/nước), xuất phát từ $\approx 2600$.
 > **Nguyên lý một dòng:** *Tưởng tượng trong latent — Kiểm chứng trên bàn cờ thật — Học từ Oracle ở đúng nơi mình nhìn.*
 
@@ -77,7 +77,7 @@ Quy tắc: luôn dùng tầng **chính xác nhất còn rẻ** (O0 > O1 > O2/O3)
 * Mỗi nút giữ bàn cờ thật $b$ (O0) và latent $Z = \text{Encoder}(b)$ (**tái neo**: không tích lũy sai số dynamics qua nhiều tầng).
 * Kiểm tra O0 tại mọi nút: chỉ mở nước hợp lệ; chiếu hết, pat, lặp, 50 nước được chấm **chính xác** (không còn hòa lặp do model không thấy lịch sử trong cây).
 * Lá ≤ 5 quân: dùng O1 (tablebase) thay value.
-* **Lookahead tưởng tượng:** từ một nút, Dynamics unroll thêm $k \le 2$ ply trong latent cho các nhánh phản đòn (rẻ, không cần bàn cờ), rồi tái neo khi nhánh được chọn đi tiếp.
+* **Lookahead tưởng tượng — phải đo mới dùng:** một lượt Dynamics (4L) tốn ≈ 80% một lượt Encoder (5L) trên cùng 72 token, nên Dynamics **không rẻ hơn về FLOPs**. Lợi thế duy nhất: không phải dựng bàn cờ, mã hóa đặc trưng trên CPU và chép CPU → GPU (code hiện dùng `python-chess` thuần Python nên phần này không rẻ). G1 bắt buộc benchmark **nodes/giây** giữa (a) 100% tái neo bằng Encoder batch lớn và (b) Encoder + Dynamics $k \le 2$ cho nhánh phản đòn; chọn theo Elo ở cùng thời gian. Nếu (a) thắng, Dynamics chỉ còn vai trò huấn luyện và giải thích (Qwen). Nếu phần CPU là nút thắt, chuyển sinh nước + mã hóa đặc trưng sang Rust (`shakmaty`, đã có trong builder).
 
 ### 3.2. Proposer / Prosecutor
 * **Proposer:** top-$B$ nước theo policy sau Brain.
@@ -111,8 +111,9 @@ Search dừng khi hết ngân sách thời gian do VoC cấp (mục 7) hoặc kh
    * lá ở các nhánh phản đòn của Prosecutor;
    * lá ở nút mà quyết định của search **đổi chiều** (nước tốt nhất thay đổi khi đi sâu);
    * một phần lá chọn ngẫu nhiên.
-3. Chấm bằng O3 (value-only, depth 12–14) hoặc O1 nếu ≤ 5 quân.
+3. Chấm bằng O3 (depth 12–14) hoặc O1 nếu ≤ 5 quân. **Luôn gửi đủ lịch sử:** `position startpos moves <nước từ đầu ván> <đường đi trong cây tới lá>` — nếu chỉ gửi FEN, một nhánh vừa lặp nước lần 3 sẽ bị chấm như thế thường (ví dụ +2.0 thay vì hòa), làm nhiễu ngược value head.
 4. Train value head (HL-Gauss) và value sau Brain trên các lá này, trộn với dữ liệu thường.
+5. **Không bỏ phí `bestmove`:** O3 trả nước tốt nhất miễn phí. Chấm thêm các **nút giữa cây** (ply 1–3) trên đường dẫn tới lá được chọn, và dùng `bestmove` của O3 làm nhãn policy one-hot (trọng số thấp hơn soft-Q của O2) cho Proposer và Prosecutor. Lý do: nếu chỉ sửa value ở lá mà policy ở ply 2 vẫn sai ngoài phân phối, cây sẽ không mở đúng nhánh để chạm tới lá đó.
 
 **Vì sao trúng đích:** search chỉ hơn trực giác khi value **ở các lá** đúng. Dữ liệu Lichess không bao giờ chứa phần lớn các lá đó. Leaf-DAgger lấp đúng khoảng trống mà search sử dụng, theo phân phối mà chính search tạo ra, và tự cập nhật khi search thay đổi.
 
@@ -160,6 +161,12 @@ Thêm lớp Brain 4 → 6 (rồi 8 nếu còn lời), lối ra mỗi lớp mới
 * Train: $M$ ngẫu nhiên trong $\{1, 2, 3\}$. Lúc chơi: VoC quyết định $M$ (thế êm $M = 1$, thế vách đá $M$ lớn).
 * Thêm năng lực suy nghĩ **không thêm tham số**, đúng nơi ablation chỉ ra là quan trọng nhất.
 
+### 6.2b. Phân tầng tính toán trong cây (chống nghịch lý độ trễ)
+Ở thước đo thời gian công bằng, sức cờ ≈ chất lượng mỗi nút × số nút duyệt được. Chi phí một nút (Encoder 5L + Brain): Brain 8L ≈ 1.4×, Brain 4L lặp 3 vòng ≈ 1.9×, Brain 8L lặp 3 vòng ≈ 3.2× so với hiện tại. Quy tắc:
+* **Lá và nút thường:** Brain $M = 1$ — giữ tốc độ duyệt.
+* **Gốc và nút có $\hat{u}$ rất cao:** cho phép $M = 2\text{--}3$.
+* **Thứ tự thử:** Recurrent Brain 4L trước; chỉ thêm lớp (6–8L) nếu sau đó Elo **ở 1 s/nước** vẫn tăng, không chỉ Elo 0-search.
+
 ### 6.3. Episodic Bypass
 $$Z_0^{\text{hist}} = Z_0 + \alpha_{\text{hist}} \odot \text{MLP}_{\text{zero}}\big(e_{\text{rep1}}, e_{\text{rep2}}, e_{\text{hmc}}, e_{\text{phase}}\big)$$
 chỉ vào `[RULE]` và `[REG]`; $\alpha_{\text{hist}} = 0$ lúc đầu. Lần đầu có dữ liệu lịch sử thật (ván tự chơi) và nhãn Stockfish tính lặp → học tránh lặp khi đang hơn.
@@ -186,13 +193,15 @@ chỉ vào `[RULE]` và `[REG]`; $\alpha_{\text{hist}} = 0$ lúc đầu. Lần �
 
 ## 9. Verified Expert Iteration (đưa search vào trực giác)
 
-Tự chưng cất search vào trực giác (v4.2) có nguy cơ tự củng cố cái sai. v6 chỉ chưng cất khi **Oracle xác nhận** deliberation thật sự tốt hơn:
+Tự chưng cất search vào trực giác (v4.2) có nguy cơ tự củng cố cái sai. Và ở thế cờ **đã có nhãn O2** (MultiPV 4), policy trực giác học thẳng soft-Q của Stockfish — tốt hơn học theo $\pi^{(M)}$ — nên chưng cất ở đó là thừa. v6.1 chỉ chưng cất trên **thế cờ chưa có nhãn sâu**, với kiểm chứng siêu rẻ:
 
+1. Actor ghi mọi thế mà deliberation đổi ý: $a_M \ne a_0$.
+2. Labeler chấm **chỉ hai nước**: `position ... moves <lịch sử>` + `go depth 12-14 searchmoves a_M a_0`, MultiPV 2 → $p_{\text{SF}}(s, a_M)$, $p_{\text{SF}}(s, a_0)$. Rẻ hơn MultiPV 4 trên toàn bộ nước (mức nhanh cần đo).
+3. Chưng cất khi Oracle xác nhận search tìm ra nước tốt hơn:
 $$\mathcal{L}_{\text{distill}} = \mathbb{1}\big[p_{\text{SF}}(s, a_M) \ge p_{\text{SF}}(s, a_0) + \delta\big] \cdot \text{CE}\big(\pi^{(0)}(\cdot \mid s),\ \pi^{(M)}(\cdot \mid s)\big)$$
+4. Nếu Oracle bác bỏ ($a_0$ tốt hơn hoặc bằng): không chưng cất; thế đó được đẩy lên ưu tiên Leaf-DAgger và O2 (search đang sai ở đây).
 
-* Nếu deliberation tìm ra nước tốt hơn và Stockfish đồng ý → trực giác học theo.
-* Nếu deliberation sai → không học; thế đó vào nhóm ưu tiên của Leaf-DAgger.
-* Kết quả: trực giác mạnh dần → search xuất phát từ điểm cao hơn → vòng lặp tự tăng cường **có neo sự thật**.
+Kết quả: lượng thế được chưng cất lớn hơn nhiều so với số thế có nhãn O2, trực giác mạnh dần, vòng tự tăng cường **có neo sự thật**.
 
 ---
 
@@ -240,7 +249,7 @@ Các con số Elo dưới đây là **giả thuyết** để lập kế hoạch,
 | **G0** | Phase 1 epoch 2 (đang chạy) | Có | +30–80 | ≥ mốc ep1 |
 | **G1** | Thước đo thời gian công bằng + Grounded search (tái neo, O0, O1 tablebase) | **Không** | +50–200 | Grounded search > latent MCTS ở cùng thời gian |
 | **G2** | Vòng dữ liệu nóng + Leaf-DAgger + O4 | Có | +100–200 | MAE value ở lá giảm; Elo tăng qua mỗi vòng |
-| **G3** | Brain sâu + Recurrent Brain + Episodic Bypass + VoC $u^*$ | Có | +50–120 | Vòng $m+1$ tốt hơn vòng $m$; ít ván lặp khi đang hơn |
+| **G3** | Recurrent Brain 4L (rồi mới thêm lớp) + phân tầng tính toán + Episodic Bypass + VoC $u^*$ | Có | +50–120 | Elo **ở 1 s/nước** tăng (không chỉ 0-search); vòng $m+1$ tốt hơn vòng $m$; ít ván lặp khi đang hơn |
 | **G4** | Deliberation: Wave + cắt tỉa giám sát + Backward A/B | Có | +50–150 | Deliberation > grounded search thường ở cùng thời gian |
 | **G5** | Verified Expert Iteration, lặp G2–G4 | Có | +50–100 / vòng | Elo trực giác (0 search) tăng |
 | **G6** | Qwen Coach | — | — | Tỉ lệ khẳng định sai trên tập kiểm thử |
@@ -255,6 +264,7 @@ Tổng giả thuyết G0–G5: $\approx +330$ đến $+850$ → vùng 2930–345
 * **Thang trực giác:** model 0-search với Stockfish 2600/2900, để đo riêng phần chưng cất.
 * **Ablation bắt buộc** cho mỗi module mới: bật/tắt ở cùng thời gian.
 * **Đối chứng kiến trúc:** transformer chỉ policy/value, cùng tham số, cùng dữ liệu — để chứng minh giá trị của world model.
+* **Hiệu năng search:** nodes/giây và độ sâu trung bình ở 1 s/nước cho mỗi cấu hình (tái neo vs Dynamics; Brain $M$; số lớp Brain).
 * **Chẩn đoán phụ:** MAE value trên lá vs trên thế trong ván; độ bắt lỗi của điểm ưu tiên; `diag_brain` theo từng giai đoạn; `analyze_arena` phân loại lỗi.
 
 ---
