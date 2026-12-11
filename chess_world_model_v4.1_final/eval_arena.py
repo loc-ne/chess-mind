@@ -319,7 +319,6 @@ def play_match(
     max_plies: int = 400,
 ):
     """Mọi ván chạy SONG SONG: mỗi lượt gom mọi thế cờ cần đi của cùng một bên vào 1 batch GPU."""
-    play_match._last = -1
     mcts_a = LatentMCTS(model_a, num_simulations=sims_a) if mode_a == "mcts" else None
     mcts_b = LatentMCTS(model_b, num_simulations=sims_b) if mode_b == "mcts" else None
 
@@ -335,6 +334,8 @@ def play_match(
 
     voc_depths = []
     t0 = time.time()
+    rounds = 0
+    print(f"Chạy song song {games} ván (mỗi lượt = mỗi bên đi 1 nước ở mọi ván còn dở)...", flush=True)
     while True:
         active = [st for st in states if not st["done"]]
         if not active:
@@ -359,10 +360,11 @@ def play_match(
                 st["plies"] += 1
                 if is_a and mode == "voc":
                     voc_depths.append(depth)
-        n_done = sum(st["done"] for st in states)
-        if active and n_done and n_done % 10 == 0 and n_done != getattr(play_match, "_last", -1):
-            play_match._last = n_done
-            print(f"  ... {n_done}/{games} ván xong ({time.time() - t0:.0f}s)", flush=True)
+        rounds += 1
+        if rounds % 10 == 0:
+            n_done = sum(st["done"] for st in states)
+            print(f"  ... lượt {rounds} | {n_done}/{games} ván xong | {time.time() - t0:.0f}s "
+                  f"({(time.time() - t0) / rounds:.1f}s/lượt)", flush=True)
 
     w = d = l = 0
     reasons: Dict[str, int] = {}
