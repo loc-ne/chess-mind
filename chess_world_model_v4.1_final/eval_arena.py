@@ -226,6 +226,13 @@ def apply_contempt(model, board: chess.Board, mv: chess.Move, device) -> chess.M
         board.pop()
         if mate:
             return m
+    board.push(mv)  # nước gây pat: hòa ngay => đổi sang nước tốt nhất không pat nếu nó hơn hòa
+    stalemate = board.is_stalemate()
+    board.pop()
+    if stalemate and len(legal) > 1:
+        vals = _our_values_after(model, board, legal, device)  # nước pat được gán cố định 0.5
+        best_v, best_m = max(zip(vals, legal), key=lambda x: x[0])
+        return best_m if best_v > 0.5 else mv
     rep = _repeats(board, mv)
     stale_clock = (board.halfmove_clock >= FIFTY_CLOCK and not board.is_capture(mv)
                    and board.piece_type_at(mv.from_square) != chess.PAWN)
