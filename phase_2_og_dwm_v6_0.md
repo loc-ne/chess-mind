@@ -1,6 +1,6 @@
 # Đặc tả Kiến trúc Phase 2 — Oracle-Grounded Deliberative World Model (OG-DWM v6.0)
 
-> **Trạng thái:** BẢN MASTER v6.3, chốt 12/2026 (v6.3: sửa dấu negamax trong soft backup; chưng cất theo cặp có ngưỡng an toàn; tách thước đo 1 s/nước và đồng hồ cả ván; đồng bộ văn bản mục 2, 8, 11, 12. v6.2: nhãn cắt tỉa cục bộ theo đường đi; backup soft-minimax có ràng buộc KL + LCB so với MCTS-PUCT; tùy chọn dừng ở thế yên tĩnh; head W/D/L + Moves-Left; token chất lượng Oracle; phạt vòng Brain không tiến bộ. v6.1 vá 4 điểm: chi phí Dynamics vs Encoder khi search, phân tầng tính toán Brain theo nút, chưng cất chỉ trên thế chưa có nhãn sâu, nhãn policy cho nút giữa cây + lịch sử đường đi khi chấm lá). Hợp nhất `phase_2_ad_cwm_v4_2.md` (v4.3, Stockfish làm thầy) và `phase_2_sc_tbwm_v5_0.md` (v5.0, tensor backup, wave search, oracle mâu thuẫn), thêm các đột phá riêng của v6. Kế thừa checkpoint Phase 1 `chess_world_model_v4.1_final` (preset `pro`, 38.51M tham số).
+> **Trạng thái:** BẢN MASTER v6.4, chốt 12/2026 (v6.4: chuẩn hóa prior trên nhánh đã mở trong soft backup; $u^*$ tính lại lúc train theo trực giác hiện tại; MCTS batch + eval cache theo Zobrist có khóa lịch sử; tách ký hiệu vòng Brain $r$ và vòng tranh biện $d$; bỏ hiệu chỉnh importance đầy đủ. v6.3: sửa dấu negamax trong soft backup; chưng cất theo cặp có ngưỡng an toàn; tách thước đo 1 s/nước và đồng hồ cả ván; đồng bộ văn bản mục 2, 8, 11, 12. v6.2: nhãn cắt tỉa cục bộ theo đường đi; backup soft-minimax có ràng buộc KL + LCB so với MCTS-PUCT; tùy chọn dừng ở thế yên tĩnh; head W/D/L + Moves-Left; token chất lượng Oracle; phạt vòng Brain không tiến bộ. v6.1 vá 4 điểm: chi phí Dynamics vs Encoder khi search, phân tầng tính toán Brain theo nút, chưng cất chỉ trên thế chưa có nhãn sâu, nhãn policy cho nút giữa cây + lịch sử đường đi khi chấm lá). Hợp nhất `phase_2_ad_cwm_v4_2.md` (v4.3, Stockfish làm thầy) và `phase_2_sc_tbwm_v5_0.md` (v5.0, tensor backup, wave search, oracle mâu thuẫn), thêm các đột phá riêng của v6. Kế thừa checkpoint Phase 1 `chess_world_model_v4.1_final` (preset `pro`, 38.51M tham số).
 > **Mục tiêu:** $\ge 3000$ UCI\_Elo trên thước đo **thời gian công bằng** (model và Stockfish cùng 1 s/nước), xuất phát từ $\approx 2600$.
 > **Nguyên lý một dòng:** *Tưởng tượng trong latent — Kiểm chứng trên bàn cờ thật — Học từ Oracle ở đúng nơi mình nhìn.*
 
@@ -34,6 +34,11 @@
 | **Trong** (mỗi nước) | ms → 1 s | **Grounded Deliberation**: tranh biện trong latent, kiểm chứng trên bàn cờ thật, Brain lặp theo ngân sách VoC | Chẩn đoán 2, 3 |
 | **Giữa** (giờ) | liên tục | **Vòng Dữ liệu Nóng + Leaf-DAgger**: Oracle chấm thế cờ ván đấu **và lá của chính cây search** | Chẩn đoán 1, 4 |
 | **Ngoài** (ngày) | theo giai đoạn | **Verified Expert Iteration** + tăng sức chứa Brain | Đưa sức mạnh của search vào trực giác |
+
+### 1.0. Ký hiệu
+* $r = 0 \dots N_r - 1$: vòng lặp **nội bộ** của Recurrent Brain (mục 6.2); $\pi^{(r)}, V^{(r)}$ là đầu ra sau vòng $r$. $\pi^{(0)}$ là **trực giác**, nước phản xạ $a_0 = \arg\max \pi^{(0)}$.
+* $d = 0 \dots D$: vòng **tranh biện** — kết quả cây search ghi ngược vào `[REG]` (mục 3.4); $\pi^{\langle d \rangle}, V^{\langle d \rangle}$.
+* $\pi^{(M)}$, $a_M$: đầu ra và nước **sau toàn bộ deliberation** (cây search + các vòng tranh biện) — dùng ở mục 8, 9.
 
 ### 1.1. Hợp nhất v4.3 và v5.0
 
@@ -95,15 +100,20 @@ Quy tắc: luôn dùng tầng **chính xác nhất còn rẻ** (O0 > O1 > O2/O3)
 * **Kênh vô hướng — không dùng minimax cứng.** Value 38–50M tham số có sai số MAE ~0.04–0.06; phép $\max$ cứng tự săn đúng những lá bị đánh giá vống (optimizer's curse). Hai ứng viên, chọn bằng arena ở cùng thời gian:
   * **Đối chứng:** MCTS-PUCT trên cây bàn cờ thật (kiểu Lc0) — trung bình nhiều lượt thăm, dựa vào prior policy.
   * **Soft backup có ràng buộc KL + LCB** (dạng negamax, mỗi nút xét từ góc nhìn bên đi):
-  $$Q_{\text{LCB}}(s, a) = \big(1 - \mathbb{E}[V(s')]\big) - c\,\sigma_{\text{HL}}(s'), \qquad V^*(s) = \tau \log \sum_a \pi(a \mid s) \exp\!\big(Q_{\text{LCB}}(s, a)/\tau\big)$$
+  $$Q_{\text{LCB}}(s, a) = \big(1 - \mathbb{E}[V(s')]\big) - c\,\sigma_{\text{HL}}(s'), \qquad V^*(s) = \tau \log \sum_a \pi(a \mid s) \exp\!\big(Q_{\text{LCB}}(s, a)/\tau\big), \quad a \in \mathcal{A}_{\text{exp}}$$
+  Tổng chỉ lấy trên **tập nhánh đã mở** $\mathcal{A}_{\text{exp}}$ (top-$B$/top-$R$), nên phải dùng prior **chuẩn hóa lại** $\tilde{\pi}(a \mid s) = \pi(a \mid s) / \sum_{a' \in \mathcal{A}_{\text{exp}}} \pi(a' \mid s)$ thay cho $\pi$. Nếu không, khi mọi $Q = c$ thì $V^* = c + \tau \ln Z_{\text{exp}} < c$ (ví dụ $Z_{\text{exp}} = 0.5$, $\tau = 0.1$ → tụt ~0.07), và qua negamax engine sẽ ưa đưa đối thủ vào thế có nhiều nước khả dĩ. Với $\tilde{\pi}$, mọi $Q = c$ cho đúng $V^* = c$.
   $V(s')$ là xác suất thắng **theo bên đi tại $s'$ (đối thủ)** nên phải lật $1 - V$ khi kéo về $s$; phần phạt bất định giữ nguyên dấu trừ (độ rộng phân phối không đổi khi lật). $V^*$ là nghiệm đóng của $\max_q \mathbb{E}_q[Q] - \tau\,\text{KL}(q \,\|\, \pi)$: một nước có $\pi(a \mid s)$ nhỏ cần $Q$ hơn khoảng $\tau \log(1/\pi)$ mới được tính, nên lá ảo giác ở nước rác bị chặn. $\sigma_{\text{HL}}$ lấy từ phân phối 64 bin (0 tham số mới). **Lưu ý:** $\sigma_{\text{HL}}$ gồm cả độ khó đoán thật của thế cờ chứ không chỉ sai số model; $c$ quá lớn làm model né thế sắc và hòa nhiều — chỉnh $c, \tau$ bằng arena, cho phép $c = 0$.
-* **Kênh không gian:** `BackwardTrajectoryEncoder` đọc các latent dọc quỹ đạo từ lá về gốc, ghi vào 7 token `[REG]` qua cross-attention zero-init ($\gamma_{\text{back}} = 0$), rồi Brain chạy lại → $\pi^{(m+1)}, V^{(m+1)}$.
+* **Kênh không gian:** `BackwardTrajectoryEncoder` đọc các latent dọc quỹ đạo từ lá về gốc, ghi vào 7 token `[REG]` qua cross-attention zero-init ($\gamma_{\text{back}} = 0$), rồi Brain chạy lại → $\pi^{\langle d+1 \rangle}, V^{\langle d+1 \rangle}$.
   * Biến thể A: truyền ngược theo ô với định tuyến nước đi ngược (Spatial-Tensor Backup của v5.0).
   * Biến thể B: cross-attention thường từ `[REG]` lên mọi latent của quỹ đạo.
   * **Chỉ giữ A nếu thắng B** trên thước đo mục 13.
 
 ### 3.4b. Dừng ở thế yên tĩnh (tùy chọn, phải đo)
 Search đồng bộ theo ply cố định có thể dừng giữa chuỗi đổi quân (hiệu ứng đường chân trời). Value head học nhãn Stockfish **đã search** nên phần nào đã biết nước ăn lại, nhưng lá không yên tĩnh vẫn có thể kém chính xác hơn. Tùy chọn: lá đang bị chiếu hoặc có nước ăn quân có lợi (SEE > 0, tính bằng O0) được kéo dài thêm 1–2 ply chỉ với nước chiếu/ăn lại trước khi chấm value. **Chỉ bật nếu G1 đo được MAE value ở lá không yên tĩnh cao hơn rõ ở lá yên tĩnh.**
+
+### 3.4c. Hiệu năng: batch và eval cache
+* **Không chạy search batch = 1:** trên A100, một lượt batch 64 tốn gần như batch 4. MCTS-PUCT dùng **virtual loss** để chọn 32–64 lá mỗi lượt GPU; Wave Search vốn đã batch theo tầng. (Arena đo được: chạy từng thế một lãng phí GPU rất lớn.)
+* **Eval cache theo Zobrist:** cây 1 s/nước có nhiều nút hoán vị (tỉ lệ phải đo ở G1). Khóa cache = `(zobrist, rep_count, hmc_bucket)`; **không cache** nút có `rep_count > 0` hoặc `hmc ≥ 80` — tránh lỗi Graph History Interaction (điểm hòa lặp của một nhánh bị dùng cho nhánh khác có lịch sử khác).
 
 ### 3.5. Anytime
 Search dừng khi hết ngân sách thời gian do VoC cấp (mục 7) hoặc khi giá trị gốc ổn định; luôn có nước tốt nhất hiện tại để trả về.
@@ -152,7 +162,7 @@ O0/O1 trước (miễn phí), rồi O2 cho thế trong ván, O3 cho lá. Xuất 
 
 ### 5.4. Learner (GPU)
 * Batch: **70–85% dữ liệu cũ** (golden-3 + O4) **+ 15–30% dữ liệu nóng** (gồm lá).
-* Mẫu nóng được lấy theo ưu tiên $\propto u^* + \epsilon$ (học kỹ nơi đi sai), có hiệu chỉnh trọng số importance để không lệch mục tiêu.
+* Mẫu nóng được lấy theo ưu tiên $p_i \propto u^*_{\text{live},i} + \epsilon$ (học kỹ nơi đi sai). **Không** nhân bù đầy đủ $w_i \propto 1/p_i$: với loss supervised, việc đó triệt tiêu đúng sự ưu tiên về kỳ vọng và làm nổ gradient ở mẫu dễ khi $\epsilon$ nhỏ. Dùng bù nhẹ kiểu PER $w_i \propto (u^*_{\text{live},i} + \epsilon)^{-\alpha}$, $\alpha \approx 0.4$, hoặc bỏ hẳn.
 * Loader Rust 1–2 worker; nhường CPU cho Labeler.
 * Mỗi 2.000 bước: checkpoint → Actor nạp. Mỗi 10.000 bước: đo thước mục 13, giữ checkpoint tốt nhất.
 
@@ -164,20 +174,20 @@ O0/O1 trước (miễn phí), rồi O2 cho thế trong ván, O3 cho lá. Xuất 
 Thêm lớp Brain 4 → 6 (rồi 8 nếu còn lời), lối ra mỗi lớp mới khởi tạo 0 → bước 0 trùng khít model cũ. Chỉ làm khi epoch 2 cho thấy chạm trần sức chứa (train và VAL cùng đứng).
 
 ### 6.2. Adaptive Recurrent Brain
-* Brain chạy lặp $M$ lần **chung trọng số**, mỗi vòng cộng embedding vòng lặp và cổng zero-init:
-  $$H^{(m+1)} = H^{(m)} + \gamma_m \odot \text{Brain}\big(H^{(m)} + e_m\big)$$
-* **Giám sát sâu:** policy/value của **mọi vòng** học theo nhãn Oracle; vòng sau phải tốt hơn vòng trước (loss vòng $m$ trọng số tăng dần).
-* Train: $M$ ngẫu nhiên trong $\{1, 2, 3\}$. Lúc chơi: VoC quyết định $M$ (thế êm $M = 1$, thế vách đá $M$ lớn).
+* Brain chạy lặp $N_r$ vòng **chung trọng số**, mỗi vòng cộng embedding vòng lặp và cổng zero-init:
+  $$H^{(r+1)} = H^{(r)} + \gamma_r \odot \text{Brain}\big(H^{(r)} + e_r\big)$$
+* **Giám sát sâu:** policy/value của **mọi vòng** học theo nhãn Oracle; vòng sau phải tốt hơn vòng trước (loss vòng $r$ trọng số tăng dần).
+* Train: $N_r$ ngẫu nhiên trong $\{1, 2, 3\}$. Lúc chơi: VoC quyết định $N_r$ (thế êm $N_r = 1$, thế vách đá $N_r$ lớn).
 * Thêm năng lực suy nghĩ **không thêm tham số**, đúng nơi ablation chỉ ra là quan trọng nhất.
 
 **Chống vòng lặp suy biến thành phép đồng nhất:** mọi vòng đều học **nhãn tốt nhất có** (không gán nhãn nông cho vòng 0 — vòng 0 là trực giác và là thứ chạy ở mọi lá, làm nó học nhãn depth 10–12 sẽ làm yếu cả trực giác lẫn value ở lá). Thêm phạt khi vòng sau không tiến bộ, chỉ trên thế có $u^* > 0.08$ (nơi suy nghĩ thêm có ích):
-$$\mathcal{L}_{\text{mono}} = \textstyle\sum_m \max\big(0,\ \mathcal{L}^{(m+1)} - \text{sg}\big(\mathcal{L}^{(m)}\big) + \delta_{\text{margin}}\big)$$
+$$\mathcal{L}_{\text{mono}} = \textstyle\sum_r \max\big(0,\ \mathcal{L}^{(r+1)} - \text{sg}\big(\mathcal{L}^{(r)}\big) + \delta_{\text{margin}}\big)$$
 ($\text{sg}$: dừng gradient, để vòng sau phải tự tiến bộ thay vì kéo vòng trước xấu đi.)
 
 ### 6.2b. Phân tầng tính toán trong cây (chống nghịch lý độ trễ)
 Ở thước đo thời gian công bằng, sức cờ ≈ chất lượng mỗi nút × số nút duyệt được. Chi phí một nút (Encoder 5L + Brain): Brain 8L ≈ 1.4×, Brain 4L lặp 3 vòng ≈ 1.9×, Brain 8L lặp 3 vòng ≈ 3.2× so với hiện tại. Quy tắc:
-* **Lá và nút thường:** Brain $M = 1$ — giữ tốc độ duyệt.
-* **Gốc và nút có $\hat{u}$ rất cao:** cho phép $M = 2\text{--}3$.
+* **Lá và nút thường:** Brain $N_r = 1$ — giữ tốc độ duyệt.
+* **Gốc và nút có $\hat{u}$ rất cao:** cho phép $N_r = 2\text{--}3$.
 * **Thứ tự thử:** Recurrent Brain 4L trước; chỉ thêm lớp (6–8L) nếu sau đó Elo **ở 1 s/nước** vẫn tăng, không chỉ Elo 0-search.
 
 ### 6.3. Episodic Bypass
@@ -194,6 +204,9 @@ chỉ vào `[RULE]` và `[REG]`; $\alpha_{\text{hist}} = 0$ lúc đầu. Lần �
 ## 7. Decision-Theoretic VoC → Bộ điều khiển Ngân sách
 
 * Nhãn: $u^*(s) = \text{clip}\big(p_{\text{SF}}(s, a^*) - p_{\text{SF}}(s, a_0),\ 0,\ 1\big)$ — xác suất thắng mất đi nếu đi nước phản xạ.
+* **Tính lại lúc train ($u^*_{\text{live}}$), không lưu cứng:** $a_0$ trong parquet là nước phản xạ của checkpoint Actor cũ; khi trực giác đã học được $a^*$, nhãn lưu cứng vẫn ép VoC báo nguy (VoC "hoang tưởng", đốt thời gian vô ích). Learner tính từ trực giác **hiện tại** (dừng gradient) và điểm MultiPV trong parquet:
+  $$u^*_{\text{live}}(s) = \textstyle\sum_{a} \text{sg}\big(\pi^{(0)}(a \mid s)\big)\,\big[p_{\text{SF}}(s, a^*) - p_{\text{SF}}(s, a)\big]$$
+  Nước ngoài MultiPV lấy $p_{\text{SF}}$ bằng nước kém nhất trong MultiPV (cận trên lạc quan của nước đó). Bản cứng $\text{clip}(p_{\text{SF}}(a^*) - p_{\text{SF}}(\arg\max \pi^{(0)}))$ cũng dùng được.
 * Head VoC dự đoán $\hat{u}(s)$ → phân bổ thời gian:
   $$T(s) = T_{\min} + (T_{\max} - T_{\min}) \cdot \text{clip}\big(\hat{u}(s) / u_{\text{ref}},\ 0,\ 1\big)$$
   cộng quản lý tổng thời gian ván. Thế êm: vài ms. Thế vách đá: dồn tới $T_{\max}$, Brain lặp nhiều vòng, Wave Search đi sâu.
@@ -228,7 +241,7 @@ Kết quả: lượng thế được chưng cất lớn hơn nhiều so với s�
 
 $$
 \begin{aligned}
-\mathcal{L}_{\text{v6}} =\ & \textstyle\sum_{m=0}^{M} w_m \big[\mathcal{L}_\pi^{\text{O}}(\pi^{(m)}) + \lambda_V \mathcal{L}_V^{\text{O}}(V^{(m)})\big] && \text{(giám sát sâu theo Oracle)}\\
+\mathcal{L}_{\text{v6}} =\ & \textstyle\sum_{r=0}^{N_r - 1} w_r \big[\mathcal{L}_\pi^{\text{O}}(\pi^{(r)}) + \lambda_V \mathcal{L}_V^{\text{O}}(V^{(r)})\big] + \mathcal{L}_\pi^{\text{O}}(\pi^{(M)}) && \text{(giám sát sâu theo Oracle)}\\
 &+ \lambda_{\text{leaf}} \mathcal{L}_V^{\text{leaf}} && \text{(Leaf-DAgger)}\\
 &+ \lambda_u \mathcal{L}_{u^*} + \lambda_{\text{prune}} \mathcal{L}_{\text{gate}} + \lambda_{\text{ref}} \mathcal{L}_{\text{refute}} && \text{(VoC, cắt tỉa, phản đòn)}\\
 &+ \lambda_{\text{distill}} \mathcal{L}_{\text{distill}} && \text{(Verified Expert Iteration)}\\
@@ -250,7 +263,7 @@ $$
 | :--- | :--- | :--- | :--- | :---: |
 | Encoder 5L (13.76M) | Mở, lr $1\text{--}3 \times 10^{-5}$ | Mở, lr thấp | Đóng băng | 0 |
 | Dynamics 4L (12.59M) + head vật lý | Mở (nhãn O0) | Mở | Đóng băng | 0 |
-| Brain 4L (11.24M) | Mở | +2–4 lớp zero-init, lặp $M$ | Mở | ~5.6–11.2M |
+| Brain 4L (11.24M) | Mở | +2–4 lớp zero-init, lặp $N_r$ | Mở | ~5.6–11.2M |
 | Episodic Bypass | — | Mở mới, zero-init | Mở | ~0.15M |
 | Head W/D/L + Moves-Left | — | Mở mới | Mở | ~0.1M |
 | Token chất lượng Oracle | — | Mở mới | Mở | ~0.002M |
@@ -271,7 +284,7 @@ Các con số Elo dưới đây là **giả thuyết** để lập kế hoạch,
 | **G0** | Phase 1 epoch 2 (đang chạy) | Có | +30–80 | ≥ mốc ep1 |
 | **G1** | Thước đo thời gian công bằng + Grounded search (tái neo, O0, O1 tablebase) | **Không** | +50–200 | Grounded search > latent MCTS ở cùng thời gian |
 | **G2** | Vòng dữ liệu nóng + Leaf-DAgger + O4 | Có | +100–200 | MAE value ở lá giảm; Elo tăng qua mỗi vòng |
-| **G3** | Recurrent Brain 4L (rồi mới thêm lớp) + phân tầng tính toán + Episodic Bypass + VoC $u^*$ + head W/D/L, Moves-Left + token chất lượng Oracle | Có | +50–120 | Elo **ở 1 s/nước** tăng (không chỉ 0-search); vòng $m+1$ tốt hơn vòng $m$; ít ván lặp khi đang hơn |
+| **G3** | Recurrent Brain 4L (rồi mới thêm lớp) + phân tầng tính toán + Episodic Bypass + VoC $u^*$ + head W/D/L, Moves-Left + token chất lượng Oracle | Có | +50–120 | Elo **ở 1 s/nước** tăng (không chỉ 0-search); vòng $r+1$ tốt hơn vòng $r$; ít ván lặp khi đang hơn |
 | **G4** | Deliberation: Wave + cắt tỉa giám sát + Backward A/B | Có | +50–150 | Deliberation > grounded search thường ở cùng thời gian |
 | **G5** | Verified Expert Iteration, lặp G2–G4 | Có | +50–100 / vòng | Elo trực giác (0 search) tăng |
 | **G6** | Qwen Coach | — | — | Tỉ lệ khẳng định sai trên tập kiểm thử |
@@ -289,7 +302,7 @@ Tổng giả thuyết G0–G5: $\approx +330$ đến $+850$ → vùng 2930–345
 * **Ablation bắt buộc** cho mỗi module mới: bật/tắt ở cùng thời gian.
 * **Đối chứng kiến trúc:** transformer chỉ policy/value, cùng tham số, cùng dữ liệu — để chứng minh giá trị của world model.
 * **Backup:** MCTS-PUCT vs soft backup KL + LCB (lưới $c, \tau$) ở cùng thời gian; MAE value ở lá yên tĩnh vs không yên tĩnh (quyết định mục 3.4b).
-* **Hiệu năng search:** nodes/giây và độ sâu trung bình ở 1 s/nước cho mỗi cấu hình (tái neo vs Dynamics; Brain $M$; số lớp Brain).
+* **Hiệu năng search:** nodes/giây và độ sâu trung bình ở 1 s/nước cho mỗi cấu hình (tái neo vs Dynamics; Brain $N_r$; số lớp Brain; batch virtual loss; tỉ lệ trúng eval cache).
 * **Chẩn đoán phụ:** MAE value trên lá vs trên thế trong ván; độ bắt lỗi của điểm ưu tiên; `diag_brain` theo từng giai đoạn; `analyze_arena` phân loại lỗi.
 
 ---
