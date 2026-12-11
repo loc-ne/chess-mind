@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -19,7 +20,8 @@ def main():
     ap.add_argument("out_dir")
     ap.add_argument("--wdl-only", action="store_true")
     ap.add_argument("--base-url", default=BASE)
-    ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--jobs", type=int, default=3)
+    ap.add_argument("--retries", type=int, default=8)
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
 
@@ -39,9 +41,21 @@ def main():
         if os.path.exists(dst) and os.path.getsize(dst) > 0:
             return 0
         tmp = dst + ".part"
-        urllib.request.urlretrieve(src, tmp)
-        os.replace(tmp, dst)
-        return os.path.getsize(dst)
+        for attempt in range(args.retries):
+            try:
+                with urllib.request.urlopen(src, timeout=120) as resp, open(tmp, "wb") as f:
+                    while True:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                os.replace(tmp, dst)
+                return os.path.getsize(dst)
+            except Exception as e:  # server hay reset kết nối khi tải nhiều luồng: chờ rồi thử lại
+                wait = min(60, 2 ** attempt)
+                print(f"  {name}: {type(e).__name__} ({e}) — thử lại sau {wait}s ({attempt + 1}/{args.retries})", flush=True)
+                time.sleep(wait)
+        raise SystemExit(f"Không tải được {name} sau {args.retries} lần — chạy lại lệnh để tiếp tục (file đã xong được giữ)")
 
     total = 0
     with ThreadPoolExecutor(max_workers=args.jobs) as ex:
