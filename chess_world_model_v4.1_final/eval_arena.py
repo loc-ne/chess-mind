@@ -136,6 +136,52 @@ def load_player(path: str, arch: str, device: torch.device, voc_json: Optional[s
     return player, arch
 
 
+class StockfishPlayer:
+    """Stockfish giới hạn Elo (UCI_LimitStrength + UCI_Elo). Nhiều engine chạy song song trên CPU,
+    mỗi engine 1 luồng, để theo kịp arena chạy song song mọi ván."""
+
+    def __init__(self, path: str, elo: int, movetime: float, workers: int):
+        import chess.engine
+        import queue
+        from concurrent.futures import ThreadPoolExecutor
+        self.movetime = movetime
+        self.engines = []
+        self.pool: "queue.Queue" = queue.Queue()
+        for _ in range(max(1, workers)):
+            eng = chess.engine.SimpleEngine.popen_uci(path)
+            opt = eng.options.get("UCI_Elo")
+            lo, hi = (opt.min, opt.max) if opt is not None else (elo, elo)
+            self.elo = int(min(max(elo, lo), hi))
+            eng.configure({"Threads": 1, "Hash": 16, "UCI_LimitStrength": True, "UCI_Elo": self.elo})
+            self.engines.append(eng)
+            self.pool.put(eng)
+        if self.elo != elo:
+            print(f"Lưu ý: Stockfish chỉ hỗ trợ UCI_Elo trong [{lo}, {hi}] => dùng {self.elo}", flush=True)
+        self.executor = ThreadPoolExecutor(max_workers=len(self.engines))
+
+    def _one(self, board: chess.Board) -> chess.Move:
+        import chess.engine
+        eng = self.pool.get()
+        try:
+            return eng.play(board, chess.engine.Limit(time=self.movetime)).move
+        finally:
+            self.pool.put(eng)
+
+    def select_moves(self, boards):
+        return list(self.executor.map(self._one, [b.copy(stack=False) for b in boards]))
+
+    def select_move(self, board: chess.Board) -> chess.Move:
+        return self._one(board)
+
+    def close(self):
+        self.executor.shutdown()
+        for eng in self.engines:
+            try:
+                eng.quit()
+            except Exception:
+                pass
+
+
 @torch.no_grad()
 def select_move(
     model,
@@ -279,6 +325,8 @@ def _aid_to_move(board: chess.Board, aid: int) -> chess.Move:
 @torch.no_grad()
 def select_moves_batch(model, boards, reps, mode: str, device: torch.device, mcts=None):
     """Chọn nước cho NHIỀU ván cùng lúc trong 1 lượt GPU (0-search / voc / mcts). Trả [(move, depth)]."""
+    if isinstance(model, StockfishPlayer):
+        return [(m, 0) for m in model.select_moves(boards)]
     if isinstance(model, V3Player):
         return [(model.select_move(b), 0) for b in boards]
     enc = [encode_board_v4(b) for b in boards]
@@ -411,6 +459,62 @@ def play_match(
     print(f"[{mode_a} vs {mode_b}] {name_a} vs {name_b}: W={w} D={d} L={l} | Elo = {elo:+.1f} +/- {ci:.1f}{extra}"
           f" | {time.time() - t0:.0f}s")
     print("Lý do kết thúc: " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items(), key=lambda x: -x[1])))
+    return w, d, l
+
+
+def rating_from_ladder(results) -> Tuple[float, float]:
+    """Elo ước lượng (MLE, mô hình logistic) từ kết quả với nhiều đối thủ có Elo đã biết.
+    results: [(elo_đối_thủ, W, D, L)]. Trả (elo, ±95%)."""
+    def grad(r):
+        g, h = 0.0, 0.0
+        for e, w, d, l in results:
+            n = w + d + l
+            p = 1.0 / (1.0 + 10.0 ** ((e - r) / 400.0))
+            g += (w + 0.5 * d) - n * p
+            h += n * p * (1.0 - p)
+        return g, h
+    lo, hi = -1000.0, 5000.0
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        if grad(mid)[0] > 0:
+            lo = mid
+        else:
+            hi = mid
+    r = 0.5 * (lo + hi)
+    info = grad(r)[1] * (math.log(10) / 400.0) ** 2
+    return r, 1.96 / math.sqrt(max(info, 1e-9))
+
+
+def run_stockfish_ladder(args, model_a, arch_a, device):
+    elos = [int(x) for x in str(args.stockfish_elo).split(",") if x.strip()]
+    workers = args.sf_workers or max(1, min(16, (os.cpu_count() or 2) - 1))
+    name_a = f"A[{arch_a}:{os.path.basename(args.ckpt_a)}]"
+    print(f"Stockfish: {args.stockfish_path} | movetime {args.sf_movetime}s | {workers} engine song song", flush=True)
+    results = []
+    for elo in elos:
+        sf = StockfishPlayer(args.stockfish_path, elo, args.sf_movetime, workers)
+        name_b = f"B[Stockfish UCI_Elo={sf.elo}]"
+        pgn = None
+        if args.pgn_out:
+            root, ext = os.path.splitext(args.pgn_out)
+            pgn = f"{root}_sf{sf.elo}{ext or '.pgn'}"
+        print(f"\n=== {name_a} ({args.mode_a}) vs {name_b}, {args.games} ván ===", flush=True)
+        try:
+            w, d, l = play_match(model_a, sf, args.mode_a, "stockfish", args.games, args.sims_a, 0, device,
+                                 name_a=name_a, name_b=name_b, pgn_out=pgn, max_plies=args.max_plies)
+        finally:
+            sf.close()
+        diff, ci = elo_diff(w, d, l)
+        print(f">>> Với Stockfish {sf.elo}: điểm {(w + 0.5 * d) / max(1, w + d + l):.0%} => hiệu suất ≈ {sf.elo + diff:.0f} "
+              f"(±{ci:.0f})", flush=True)
+        results.append((sf.elo, w, d, l))
+    r, ci = rating_from_ladder(results)
+    print("\n==================== ELO ƯỚC LƯỢNG ====================")
+    for e, w, d, l in results:
+        print(f"  vs Stockfish {e}: W={w} D={d} L={l}")
+    print(f"  => Model ({args.mode_a}) ≈ {r:.0f} ± {ci:.0f} Elo (thang UCI_Elo của Stockfish, movetime {args.sf_movetime}s)")
+    if all(w + 0.5 * d >= (w + d + l) - 0.5 for _, w, d, l in results) or all(w + 0.5 * d <= 0.5 for _, w, d, l in results):
+        print("  Cảnh báo: thắng/thua gần trắng mọi mức => ước lượng không tin cậy, hãy thêm mức Elo cao/thấp hơn.")
 
 
 def main():
@@ -428,6 +532,11 @@ def main():
     p.add_argument("--sims-b", type=int, default=32)
     p.add_argument("--pgn-out", type=str, default="arena_games.pgn", help="Write all games as PGN ('' to disable)")
     p.add_argument("--max-plies", type=int, default=400, help="Quá số nửa nước này mà chưa xong => xử hòa")
+    p.add_argument("--stockfish-elo", type=str, default=None,
+                   help="Đấu với Stockfish giới hạn Elo thay vì --ckpt-b, vd '1500,1800,2100' (thang nhiều mức)")
+    p.add_argument("--stockfish-path", type=str, default=None)
+    p.add_argument("--sf-movetime", type=float, default=0.1, help="Giây suy nghĩ mỗi nước của Stockfish")
+    p.add_argument("--sf-workers", type=int, default=0, help="Số engine Stockfish song song (0 = số CPU - 1)")
     p.add_argument("--no-contempt", action="store_true",
                    help="Tắt luật né lặp/50 nước khi đang thắng (đo model 'trần', như các trận trước)")
     args = p.parse_args()
@@ -436,6 +545,13 @@ def main():
     CONTEMPT = not args.no_contempt
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model_a, arch_a = load_player(args.ckpt_a, args.arch_a, device, voc_json=args.voc_config_a)
+    if args.stockfish_elo:
+        import shutil
+        args.stockfish_path = args.stockfish_path or shutil.which("stockfish") or "/usr/games/stockfish"
+        if arch_a == "v3" and args.mode_a != "0-search":
+            args.mode_a = "0-search"
+        run_stockfish_ladder(args, model_a, arch_a, device)
+        return
     model_b, arch_b = load_player(args.ckpt_b, args.arch_b, device, voc_json=args.voc_config_b)
     for arch, side in ((arch_a, "a"), (arch_b, "b")):
         if arch == "v3" and getattr(args, f"mode_{side}") != "0-search":
