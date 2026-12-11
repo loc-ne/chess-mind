@@ -461,7 +461,8 @@ def main():
             for batch in train_loader:
                 batch = move_batch(batch, device)
                 t_star = random.randint(1, cfg.rollout_k)
-                tac_scale = get_tactical_scale(global_step, args.total_steps, cfg.tactical_min_scale)
+                # Lịch giảm loss chiến thuật chạy trong epoch ĐẦU; các epoch sau giữ ở mức min (không reset về ~1)
+                tac_scale = get_tactical_scale(global_step, min(args.total_steps, steps_per_epoch), cfg.tactical_min_scale)
 
                 is_accum_step = ((micro_step + 1) % args.grad_accum != 0)
                 sync_ctx = model.no_sync() if (is_ddp and is_accum_step) else nullcontext()
