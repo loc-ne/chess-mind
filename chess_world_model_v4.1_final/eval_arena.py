@@ -1,7 +1,10 @@
 """
 Fair Arena Evaluator for Chess World Model v4.1 Final.
-Supports swapped-color matches across 3 modes: `0-search`, `voc` (with optional calibrated
-thresholds JSON from `scripts/calibrate_voc.py`), and `mcts`.
+Supports swapped-color matches across 4 modes: `0-search`, `voc` (with optional calibrated
+thresholds JSON from `scripts/calibrate_voc.py`), `mcts` (latent MCTS qua Dynamics) and
+`puct` (G1 — grounded MCTS-PUCT trên bàn cờ thật, xem chess_wm/grounded_search.py):
+    python eval_arena.py --ckpt-a A.pt --mode-a puct --nodes-a 800 --ckpt-b A.pt --mode-b voc --games 100
+    python eval_arena.py --ckpt-a A.pt --mode-a puct --movetime-a 1 --parallel-games 1 --stockfish-elo 2600,2900 --sf-movetime 1
 
 Cross-version play: either side may be a v3.1 checkpoint (`ChessWorldModelV3`, 0-search only).
 The architecture is auto-detected from the checkpoint (override with --arch-a / --arch-b).
@@ -40,6 +43,7 @@ from chess_wm import (
     action_id_to_uci,
 )
 from chess_wm.dataset import encode_board_v4, build_legal_mask_tensor, build_history_tensor
+from chess_wm.grounded_search import GroundedPUCT, SearchStats, is_quiet
 
 
 _V3_PKG = None
@@ -329,6 +333,14 @@ def select_moves_batch(model, boards, reps, mode: str, device: torch.device, mct
         return [(m, 0) for m in model.select_moves(boards)]
     if isinstance(model, V3Player):
         return [(model.select_move(b), 0) for b in boards]
+    if mode == "puct":
+        searcher, budget = mcts  # (GroundedPUCT, {"nodes": int|None, "movetime": float|None})
+        res = searcher.search(boards, nodes=budget["nodes"], movetime=budget["movetime"])
+        budget["stats"].merge_all(res)
+        if searcher.leaf_logger is not None:
+            for b, rr in zip(boards, res):
+                searcher.leaf_logger.log_root(b, rr)
+        return [(rr.move, rr.stats.nodes) for rr in res]
     enc = [encode_board_v4(b) for b in boards]
     sq_t = torch.from_numpy(np.stack([e[0] for e in enc])).to(device)
     rule_t = torch.from_numpy(np.stack([e[1] for e in enc])).to(device)
@@ -365,10 +377,15 @@ def play_match(
     name_b: str = "ModelB",
     pgn_out: Optional[str] = None,
     max_plies: int = 400,
+    search_a=None,
+    search_b=None,
+    parallel_games: int = 0,
 ):
-    """Mọi ván chạy SONG SONG: mỗi lượt gom mọi thế cờ cần đi của cùng một bên vào 1 batch GPU."""
-    mcts_a = LatentMCTS(model_a, num_simulations=sims_a) if mode_a == "mcts" else None
-    mcts_b = LatentMCTS(model_b, num_simulations=sims_b) if mode_b == "mcts" else None
+    """Mọi ván chạy SONG SONG: mỗi lượt gom mọi thế cờ cần đi của cùng một bên vào 1 batch GPU.
+    search_a/search_b: (GroundedPUCT, budget dict) cho mode 'puct'. parallel_games > 0: chỉ chạy tối đa ngần ấy ván
+    cùng lúc (=1 để mỗi nước được trọn GPU/CPU trong --movetime, tức thời gian công bằng thật)."""
+    mcts_a = LatentMCTS(model_a, num_simulations=sims_a) if mode_a == "mcts" else search_a
+    mcts_b = LatentMCTS(model_b, num_simulations=sims_b) if mode_b == "mcts" else search_b
 
     states = []
     for g in range(games):
@@ -389,6 +406,8 @@ def play_match(
         active = [st for st in states if not st["done"]]
         if not active:
             break
+        if parallel_games > 0:
+            active = active[:parallel_games]
         turn_a, turn_b = [], []
         for st in active:
             b = st["board"]
@@ -454,6 +473,10 @@ def play_match(
                 print(game, file=f, end="\n\n")
         print(f"Saved {len(pgn_games)} games to {pgn_out}", flush=True)
 
+    for side, mode, srch in (("A", mode_a, search_a), ("B", mode_b, search_b)):
+        if mode == "puct" and srch is not None:
+            print(f"Search {side} (puct): {srch[1]['stats'].summary(spent[side])}", flush=True)
+
     elo, ci = elo_diff(w, d, l)
     extra = f" | avg_voc_depth={sum(voc_depths)/max(1,len(voc_depths)):.2f}" if voc_depths else ""
     print(f"[{mode_a} vs {mode_b}] {name_a} vs {name_b}: W={w} D={d} L={l} | Elo = {elo:+.1f} +/- {ci:.1f}{extra}"
@@ -485,13 +508,94 @@ def rating_from_ladder(results) -> Tuple[float, float]:
     return r, 1.96 / math.sqrt(max(info, 1e-9))
 
 
+class PuctStats:
+    """Cộng dồn thống kê search của một bên qua cả trận."""
+
+    def __init__(self):
+        self.s = SearchStats()
+        self.moves = 0
+        self.searched = 0
+        self.sources: Dict[str, int] = {}
+
+    def merge_all(self, results):
+        for rr in results:
+            self.moves += 1
+            self.sources[rr.source] = self.sources.get(rr.source, 0) + 1
+            if rr.source == "search":
+                self.searched += 1
+                self.s.merge(rr.stats)
+
+    def summary(self, seconds_spent: float) -> str:
+        s, n = self.s, max(1, self.searched)
+        leaf_like = max(1, s.nodes)
+        return (f"{self.moves} nước ({self.sources}) | {s.nodes / n:.0f} nodes/nước | "
+                f"{s.nodes / max(seconds_spent, 1e-9):.0f} nodes/s (cả bên, mọi ván song song) | "
+                f"độ sâu TB {s.depth_sum / leaf_like:.1f}, max {s.max_depth} | GPU {s.gpu_evals / leaf_like:.0%}, "
+                f"cache {s.cache_hits / leaf_like:.0%}, chính xác (terminal+TB) {s.terminal_hits / leaf_like:.0%}, "
+                f"TB {s.tb_hits} | va chạm {s.collisions}")
+
+
+class LeafDump:
+    """Ghi mẫu lá (theo tỉ lệ) và mọi thế gốc ra JSONL để chấm bằng Stockfish (scripts/leaf_value_mae.py)."""
+
+    def __init__(self, path: str, rate: float, seed: int = 0):
+        self.f = open(path, "a", encoding="utf-8")
+        self.rate = rate
+        self.rng = random.Random(seed)
+        self.n_leaf = self.n_root = 0
+
+    def sample(self) -> bool:
+        return self.rng.random() < self.rate
+
+    def __call__(self, info, v: float):
+        fen, quiet, moves = info
+        self.f.write(json.dumps({"kind": "leaf", "fen": fen, "moves": moves, "v": round(v, 5), "quiet": quiet}) + "\n")
+        self.n_leaf += 1
+
+    def log_root(self, board: chess.Board, rr):
+        if rr.source != "search":
+            return
+        legal = list(board.legal_moves)
+        self.f.write(json.dumps({"kind": "root", "fen": board.fen(), "moves": [m.uci() for m in board.move_stack],
+                                 "v": round(rr.root_v_raw, 5), "q": round(rr.root_q, 5), "quiet": is_quiet(board, legal),
+                                 "move": rr.move.uci()}) + "\n")
+        self.n_root += 1
+
+    def close(self):
+        self.f.close()
+        print(f"Leaf dump: {self.n_leaf} lá + {self.n_root} gốc", flush=True)
+
+
+def make_search(args, side: str, model, device):
+    """Tạo (GroundedPUCT, budget) cho bên `side` nếu mode của bên đó là puct."""
+    if getattr(args, f"mode_{side}") != "puct":
+        return None
+    nodes = getattr(args, f"nodes_{side}") or None
+    movetime = getattr(args, f"movetime_{side}") or None
+    if movetime:
+        nodes = None  # thời gian là ngân sách chính
+        if (args.parallel_games or args.games) > 1:
+            print(f"Lưu ý: --movetime-{side} {movetime}s chia GPU/CPU cho {args.parallel_games or args.games} ván song song "
+                  f"=> mỗi nước được ít hơn {movetime}s tính toán riêng. Thời gian công bằng thật: --parallel-games 1.",
+                  flush=True)
+    logger = None
+    if args.leaf_dump and side == "a":
+        logger = LeafDump(args.leaf_dump, args.leaf_dump_rate)
+    srch = GroundedPUCT(model, device, c_puct=args.c_puct, fpu_reduction=args.fpu, vl_batch=args.vl_batch,
+                        policy_temp=args.policy_temp, syzygy_path=args.syzygy, leaf_logger=logger)
+    return srch, {"nodes": nodes, "movetime": movetime, "stats": PuctStats()}
+
+
 def run_stockfish_ladder(args, model_a, arch_a, device):
     elos = [int(x) for x in str(args.stockfish_elo).split(",") if x.strip()]
     workers = args.sf_workers or max(1, min(16, (os.cpu_count() or 2) - 1))
     name_a = f"A[{arch_a}:{os.path.basename(args.ckpt_a)}]"
     print(f"Stockfish: {args.stockfish_path} | movetime {args.sf_movetime}s | {workers} engine song song", flush=True)
     results = []
+    search_a = make_search(args, "a", model_a, device)
     for elo in elos:
+        if search_a is not None:
+            search_a[1]["stats"] = PuctStats()  # thống kê search riêng cho từng mức Elo
         sf = StockfishPlayer(args.stockfish_path, elo, args.sf_movetime, workers)
         name_b = f"B[Stockfish UCI_Elo={sf.elo}]"
         pgn = None
@@ -501,13 +605,16 @@ def run_stockfish_ladder(args, model_a, arch_a, device):
         print(f"\n=== {name_a} ({args.mode_a}) vs {name_b}, {args.games} ván ===", flush=True)
         try:
             w, d, l = play_match(model_a, sf, args.mode_a, "stockfish", args.games, args.sims_a, 0, device,
-                                 name_a=name_a, name_b=name_b, pgn_out=pgn, max_plies=args.max_plies)
+                                 name_a=name_a, name_b=name_b, pgn_out=pgn, max_plies=args.max_plies,
+                                 search_a=search_a, parallel_games=args.parallel_games)
         finally:
             sf.close()
         diff, ci = elo_diff(w, d, l)
         print(f">>> Với Stockfish {sf.elo}: điểm {(w + 0.5 * d) / max(1, w + d + l):.0%} => hiệu suất ≈ {sf.elo + diff:.0f} "
               f"(±{ci:.0f})", flush=True)
         results.append((sf.elo, w, d, l))
+    if search_a is not None and search_a[0].leaf_logger is not None:
+        search_a[0].leaf_logger.close()
     r, ci = rating_from_ladder(results)
     print("\n==================== ELO ƯỚC LƯỢNG ====================")
     for e, w, d, l in results:
@@ -523,8 +630,8 @@ def main():
     p.add_argument("--ckpt-b", type=str, default=DEFAULT_CKPT_V3)
     p.add_argument("--arch-a", type=str, default="auto", choices=["auto", "v3", "v4"])
     p.add_argument("--arch-b", type=str, default="auto", choices=["auto", "v3", "v4"])
-    p.add_argument("--mode-a", type=str, default="0-search", choices=["0-search", "voc", "mcts"])
-    p.add_argument("--mode-b", type=str, default="0-search", choices=["0-search", "voc", "mcts"])
+    p.add_argument("--mode-a", type=str, default="0-search", choices=["0-search", "voc", "mcts", "puct"])
+    p.add_argument("--mode-b", type=str, default="0-search", choices=["0-search", "voc", "mcts", "puct"])
     p.add_argument("--voc-config-a", type=str, default=None)
     p.add_argument("--voc-config-b", type=str, default=None)
     p.add_argument("--games", type=int, default=50)
@@ -537,6 +644,19 @@ def main():
     p.add_argument("--stockfish-path", type=str, default=None)
     p.add_argument("--sf-movetime", type=float, default=0.1, help="Giây suy nghĩ mỗi nước của Stockfish")
     p.add_argument("--sf-workers", type=int, default=0, help="Số engine Stockfish song song (0 = số CPU - 1)")
+    # --- G1: grounded MCTS-PUCT (mode puct) ---
+    p.add_argument("--nodes-a", type=int, default=800, help="puct: số lá mỗi nước (bị bỏ qua nếu có --movetime-a)")
+    p.add_argument("--nodes-b", type=int, default=800)
+    p.add_argument("--movetime-a", type=float, default=0.0, help="puct: giây mỗi nước (0 = dùng --nodes-a)")
+    p.add_argument("--movetime-b", type=float, default=0.0)
+    p.add_argument("--c-puct", type=float, default=1.75)
+    p.add_argument("--fpu", type=float, default=0.15, help="FPU reduction (đơn vị xác suất thắng)")
+    p.add_argument("--vl-batch", type=int, default=32, help="Số lá mỗi cây gom (virtual loss) trước mỗi lượt GPU")
+    p.add_argument("--policy-temp", type=float, default=1.0, help="Nhiệt độ softmax của prior policy")
+    p.add_argument("--syzygy", type=str, default=None, help="Thư mục Syzygy (≤5 quân, scripts/download_syzygy.py)")
+    p.add_argument("--parallel-games", type=int, default=0, help="Số ván chạy cùng lúc (0 = tất cả)")
+    p.add_argument("--leaf-dump", type=str, default=None, help="JSONL: mẫu lá + thế gốc của bên A (puct) để đo MAE value")
+    p.add_argument("--leaf-dump-rate", type=float, default=0.02, help="Tỉ lệ lá được ghi")
     p.add_argument("--no-contempt", action="store_true",
                    help="Tắt luật né lặp/50 nước khi đang thắng (đo model 'trần', như các trận trước)")
     args = p.parse_args()
@@ -561,10 +681,15 @@ def main():
     name_a = f"A[{arch_a}:{os.path.basename(args.ckpt_a)}]"
     name_b = f"B[{arch_b}:{os.path.basename(args.ckpt_b)}]"
     print(f"Arena: {name_a} ({args.mode_a}) vs {name_b} ({args.mode_b}), {args.games} games, swapped colors", flush=True)
+    search_a = make_search(args, "a", model_a, device)
+    search_b = make_search(args, "b", model_b, device)
     play_match(
         model_a, model_b, args.mode_a, args.mode_b, args.games, args.sims_a, args.sims_b, device,
         name_a=name_a, name_b=name_b, pgn_out=args.pgn_out or None, max_plies=args.max_plies,
+        search_a=search_a, search_b=search_b, parallel_games=args.parallel_games,
     )
+    if search_a is not None and search_a[0].leaf_logger is not None:
+        search_a[0].leaf_logger.close()
 
 
 if __name__ == "__main__":
