@@ -1,6 +1,6 @@
 # Đặc tả Kiến trúc Phase 2 — Oracle-Grounded Deliberative World Model (OG-DWM v6.0)
 
-> **Trạng thái:** BẢN MASTER v6.1, chốt 12/2026 (v6.1 vá 4 điểm: chi phí Dynamics vs Encoder khi search, phân tầng tính toán Brain theo nút, chưng cất chỉ trên thế chưa có nhãn sâu, nhãn policy cho nút giữa cây + lịch sử đường đi khi chấm lá). Hợp nhất `phase_2_ad_cwm_v4_2.md` (v4.3, Stockfish làm thầy) và `phase_2_sc_tbwm_v5_0.md` (v5.0, tensor backup, wave search, oracle mâu thuẫn), thêm các đột phá riêng của v6. Kế thừa checkpoint Phase 1 `chess_world_model_v4.1_final` (preset `pro`, 38.51M tham số).
+> **Trạng thái:** BẢN MASTER v6.2, chốt 12/2026 (v6.2: nhãn cắt tỉa cục bộ theo đường đi; backup soft-minimax có ràng buộc KL + LCB so với MCTS-PUCT; tùy chọn dừng ở thế yên tĩnh; head W/D/L + Moves-Left; token chất lượng Oracle; phạt vòng Brain không tiến bộ. v6.1 vá 4 điểm: chi phí Dynamics vs Encoder khi search, phân tầng tính toán Brain theo nút, chưng cất chỉ trên thế chưa có nhãn sâu, nhãn policy cho nút giữa cây + lịch sử đường đi khi chấm lá). Hợp nhất `phase_2_ad_cwm_v4_2.md` (v4.3, Stockfish làm thầy) và `phase_2_sc_tbwm_v5_0.md` (v5.0, tensor backup, wave search, oracle mâu thuẫn), thêm các đột phá riêng của v6. Kế thừa checkpoint Phase 1 `chess_world_model_v4.1_final` (preset `pro`, 38.51M tham số).
 > **Mục tiêu:** $\ge 3000$ UCI\_Elo trên thước đo **thời gian công bằng** (model và Stockfish cùng 1 s/nước), xuất phát từ $\approx 2600$.
 > **Nguyên lý một dòng:** *Tưởng tượng trong latent — Kiểm chứng trên bàn cờ thật — Học từ Oracle ở đúng nơi mình nhìn.*
 
@@ -65,6 +65,8 @@
 | **O3 Stockfish nhanh** | MultiPV 1, depth 12–14 | Thấp | **Chỉ value** — cho lá của cây search (Leaf-DAgger) |
 | **O4 Lichess eval** | `lichess_db_eval` chưa dùng hết | 0 CPU | Nhãn golden-3 khối lượng lớn (chống quên + tăng dữ liệu) |
 
+**Token chất lượng Oracle:** một embedding 4 mức (`O4_Lichess`, `O3_d13`, `O2_d17`, `O1_TB`) cộng vào token `[RULE]` khi train, để các tầng nhãn khác đời Stockfish/độ sâu không kéo value head về các hướng khác nhau; khi chơi cố định ở mức tốt nhất (`O2_d17`, hoặc `O1_TB` khi ≤ 5 quân). Gần như 0 tham số; ưu tiên thấp, đo bằng ablation.
+
 Quy tắc: luôn dùng tầng **chính xác nhất còn rẻ** (O0 > O1 > O2/O3). Gửi Stockfish **chuỗi nước từ đầu ván**, không chỉ FEN, để eval tính đúng lặp nước.
 
 ---
@@ -86,15 +88,22 @@ Quy tắc: luôn dùng tầng **chính xác nhất còn rẻ** (O0 > O1 > O2/O3)
 ### 3.3. Wave Search (từ v5.0, có giám sát)
 * Các nhánh còn sống mở rộng **đồng bộ theo tầng**, gom thành một batch GPU.
 * Sau mỗi tầng, token `[REG]` của các nhánh trao đổi qua một lớp attention theo chiều nhánh, cổng $\gamma_{\text{wave}} = 0$ lúc khởi tạo.
-* **Cổng cắt tỉa** $g^{(i)} = \sigma(\text{MLP}(R^{(i)}, \max_j V^{(j)}))$, **được giám sát bằng O2**: nhãn 1 nếu nước gốc của nhánh nằm trong top-2 Stockfish hoặc kém nước tốt nhất < 0.05 xác suất thắng.
+* **Cổng cắt tỉa** $g_t^{(i)} = \sigma(\text{MLP}(R_t^{(i)}, \max_j V_t^{(j)}))$, giám sát bằng **nhãn cục bộ dọc đường đi**: nút ở ply $t$ có nhãn 1 khi **mọi** nước trên đường từ gốc tới nó đều kém nước tốt nhất tại nút cha **từ góc nhìn của bên đi nước đó** không quá 0.05 xác suất thắng. Ply 1 dùng O2 tại gốc (MultiPV); ply ≥ 2 dùng value/bestmove của O3 tại các nút trung gian (mục 4, bước 5). Nhánh có nước tệ của **mình** hoặc nước đáp yếu của **đối thủ** ở bất kỳ ply nào đều bị gán 0 — đối thủ hợp lý sẽ không đi nước đó, mình cũng không. Nút chưa có nhãn ở ply ≥ 2 thì không tính loss.
 * Ngân sách giải phóng từ nhánh bị cắt dồn cho nhánh sống → đi sâu 6–10 ply ở biến ép buộc.
 
 ### 3.4. Backup hai kênh
-* **Kênh vô hướng:** minimax/expectimax trên cây thật (đúng tuyệt đối về luật).
+* **Kênh vô hướng — không dùng minimax cứng.** Value 38–50M tham số có sai số MAE ~0.04–0.06; phép $\max$ cứng tự săn đúng những lá bị đánh giá vống (optimizer's curse). Hai ứng viên, chọn bằng arena ở cùng thời gian:
+  * **Đối chứng:** MCTS-PUCT trên cây bàn cờ thật (kiểu Lc0) — trung bình nhiều lượt thăm, dựa vào prior policy.
+  * **Soft backup có ràng buộc KL + LCB** (dạng negamax, mỗi nút xét từ góc nhìn bên đi):
+  $$Q_{\text{LCB}}(s, a) = \mathbb{E}[V(s')] - c\,\sigma_{\text{HL}}(s'), \qquad V^*(s) = \tau \log \sum_a \pi(a \mid s) \exp\!\big(Q_{\text{LCB}}(s, a)/\tau\big)$$
+  $V^*$ là nghiệm đóng của $\max_q \mathbb{E}_q[Q] - \tau\,\text{KL}(q \,\|\, \pi)$: một nước có $\pi(a \mid s)$ nhỏ cần $Q$ hơn khoảng $\tau \log(1/\pi)$ mới được tính, nên lá ảo giác ở nước rác bị chặn. $\sigma_{\text{HL}}$ lấy từ phân phối 64 bin (0 tham số mới). **Lưu ý:** $\sigma_{\text{HL}}$ gồm cả độ khó đoán thật của thế cờ chứ không chỉ sai số model; $c$ quá lớn làm model né thế sắc và hòa nhiều — chỉnh $c, \tau$ bằng arena, cho phép $c = 0$.
 * **Kênh không gian:** `BackwardTrajectoryEncoder` đọc các latent dọc quỹ đạo từ lá về gốc, ghi vào 7 token `[REG]` qua cross-attention zero-init ($\gamma_{\text{back}} = 0$), rồi Brain chạy lại → $\pi^{(m+1)}, V^{(m+1)}$.
   * Biến thể A: truyền ngược theo ô với định tuyến nước đi ngược (Spatial-Tensor Backup của v5.0).
   * Biến thể B: cross-attention thường từ `[REG]` lên mọi latent của quỹ đạo.
   * **Chỉ giữ A nếu thắng B** trên thước đo mục 13.
+
+### 3.4b. Dừng ở thế yên tĩnh (tùy chọn, phải đo)
+Search đồng bộ theo ply cố định có thể dừng giữa chuỗi đổi quân (hiệu ứng đường chân trời). Value head học nhãn Stockfish **đã search** nên phần nào đã biết nước ăn lại, nhưng lá không yên tĩnh vẫn có thể kém chính xác hơn. Tùy chọn: lá đang bị chiếu hoặc có nước ăn quân có lợi (SEE > 0, tính bằng O0) được kéo dài thêm 1–2 ply chỉ với nước chiếu/ăn lại trước khi chấm value. **Chỉ bật nếu G1 đo được MAE value ở lá không yên tĩnh cao hơn rõ ở lá yên tĩnh.**
 
 ### 3.5. Anytime
 Search dừng khi hết ngân sách thời gian do VoC cấp (mục 7) hoặc khi giá trị gốc ổn định; luôn có nước tốt nhất hiện tại để trả về.
@@ -161,11 +170,20 @@ Thêm lớp Brain 4 → 6 (rồi 8 nếu còn lời), lối ra mỗi lớp mới
 * Train: $M$ ngẫu nhiên trong $\{1, 2, 3\}$. Lúc chơi: VoC quyết định $M$ (thế êm $M = 1$, thế vách đá $M$ lớn).
 * Thêm năng lực suy nghĩ **không thêm tham số**, đúng nơi ablation chỉ ra là quan trọng nhất.
 
+**Chống vòng lặp suy biến thành phép đồng nhất:** mọi vòng đều học **nhãn tốt nhất có** (không gán nhãn nông cho vòng 0 — vòng 0 là trực giác và là thứ chạy ở mọi lá, làm nó học nhãn depth 10–12 sẽ làm yếu cả trực giác lẫn value ở lá). Thêm phạt khi vòng sau không tiến bộ, chỉ trên thế có $u^* > 0.08$ (nơi suy nghĩ thêm có ích):
+$$\mathcal{L}_{\text{mono}} = \textstyle\sum_m \max\big(0,\ \mathcal{L}^{(m+1)} - \text{sg}\big(\mathcal{L}^{(m)}\big) + \delta_{\text{margin}}\big)$$
+($\text{sg}$: dừng gradient, để vòng sau phải tự tiến bộ thay vì kéo vòng trước xấu đi.)
+
 ### 6.2b. Phân tầng tính toán trong cây (chống nghịch lý độ trễ)
 Ở thước đo thời gian công bằng, sức cờ ≈ chất lượng mỗi nút × số nút duyệt được. Chi phí một nút (Encoder 5L + Brain): Brain 8L ≈ 1.4×, Brain 4L lặp 3 vòng ≈ 1.9×, Brain 8L lặp 3 vòng ≈ 3.2× so với hiện tại. Quy tắc:
 * **Lá và nút thường:** Brain $M = 1$ — giữ tốc độ duyệt.
 * **Gốc và nút có $\hat{u}$ rất cao:** cho phép $M = 2\text{--}3$.
 * **Thứ tự thử:** Recurrent Brain 4L trước; chỉ thêm lớp (6–8L) nếu sau đó Elo **ở 1 s/nước** vẫn tăng, không chỉ Elo 0-search.
+
+### 6.4. Biểu diễn Giá trị: W/D/L + Moves-Left (bổ sung cho HL-Gauss)
+* **Head W/D/L** (~0.05M): một con số $p$ không phân biệt hòa chết (0/100/0) với hỗn chiến (48/4/48). Nhãn: tablebase (O1) cho W/D/L chính xác; các tầng còn lại tính từ **mô hình WDL của Stockfish** (hàm của cp và lượng quân) — áp **cùng một công thức** cho O2/O3/O4 để nhất quán. Dùng cho contempt: khi mạnh hơn đối thủ, ưu tiên nhánh có xác suất hòa thấp ở cùng kỳ vọng.
+* **Head Moves-Left** (~0.05M): dự đoán số ply còn lại. Nhãn: DTZ (O1), khoảng cách mate (O2/O3), độ dài còn lại của ván (Actor). Cộng một thưởng nhỏ trong backup để ưu tiên đường thắng ngắn và đường thua dài — chữa bệnh đi lòng vòng khi đã thắng chắc.
+* HL-Gauss vẫn giữ làm value chính (đã huấn luyện tốt ở Phase 1).
 
 ### 6.3. Episodic Bypass
 $$Z_0^{\text{hist}} = Z_0 + \alpha_{\text{hist}} \odot \text{MLP}_{\text{zero}}\big(e_{\text{rep1}}, e_{\text{rep2}}, e_{\text{hmc}}, e_{\text{phase}}\big)$$
@@ -214,6 +232,7 @@ $$
 &+ \lambda_u \mathcal{L}_{u^*} + \lambda_{\text{prune}} \mathcal{L}_{\text{gate}} + \lambda_{\text{ref}} \mathcal{L}_{\text{refute}} && \text{(VoC, cắt tỉa, phản đòn)}\\
 &+ \lambda_{\text{distill}} \mathcal{L}_{\text{distill}} && \text{(Verified Expert Iteration)}\\
 &+ \lambda_{\text{phys}} \mathcal{L}_{\text{O0}} + \lambda_{\text{cyc}} \mathcal{L}_{\text{cycle}} && \text{(vật lý miễn phí, nhất quán hoán vị)}\\
+&+ \lambda_{\text{wdl}} \mathcal{L}_{\text{WDL}} + \lambda_{\text{mlh}} \mathcal{L}_{\text{MLH}} + \lambda_{\text{mono}} \mathcal{L}_{\text{mono}} && \text{(W/D/L, moves-left, vòng Brain phải tiến bộ)}\\
 &+ \beta(s)\, \text{KL}(\pi_\theta \,\|\, \pi_{\text{P1}}) + \lambda_{\text{P1}} \mathcal{L}_{\text{Phase1}}^{\text{replay}} && \text{(chống quên)}
 \end{aligned}
 $$
@@ -264,6 +283,7 @@ Tổng giả thuyết G0–G5: $\approx +330$ đến $+850$ → vùng 2930–345
 * **Thang trực giác:** model 0-search với Stockfish 2600/2900, để đo riêng phần chưng cất.
 * **Ablation bắt buộc** cho mỗi module mới: bật/tắt ở cùng thời gian.
 * **Đối chứng kiến trúc:** transformer chỉ policy/value, cùng tham số, cùng dữ liệu — để chứng minh giá trị của world model.
+* **Backup:** MCTS-PUCT vs soft backup KL + LCB (lưới $c, \tau$) ở cùng thời gian; MAE value ở lá yên tĩnh vs không yên tĩnh (quyết định mục 3.4b).
 * **Hiệu năng search:** nodes/giây và độ sâu trung bình ở 1 s/nước cho mỗi cấu hình (tái neo vs Dynamics; Brain $M$; số lớp Brain).
 * **Chẩn đoán phụ:** MAE value trên lá vs trên thế trong ván; độ bắt lỗi của điểm ưu tiên; `diag_brain` theo từng giai đoạn; `analyze_arena` phân loại lỗi.
 
