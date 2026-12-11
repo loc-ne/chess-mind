@@ -1,6 +1,6 @@
 # Đặc tả Kiến trúc Phase 2 — Oracle-Grounded Deliberative World Model (OG-DWM v6.0)
 
-> **Trạng thái:** BẢN MASTER v6.2, chốt 12/2026 (v6.2: nhãn cắt tỉa cục bộ theo đường đi; backup soft-minimax có ràng buộc KL + LCB so với MCTS-PUCT; tùy chọn dừng ở thế yên tĩnh; head W/D/L + Moves-Left; token chất lượng Oracle; phạt vòng Brain không tiến bộ. v6.1 vá 4 điểm: chi phí Dynamics vs Encoder khi search, phân tầng tính toán Brain theo nút, chưng cất chỉ trên thế chưa có nhãn sâu, nhãn policy cho nút giữa cây + lịch sử đường đi khi chấm lá). Hợp nhất `phase_2_ad_cwm_v4_2.md` (v4.3, Stockfish làm thầy) và `phase_2_sc_tbwm_v5_0.md` (v5.0, tensor backup, wave search, oracle mâu thuẫn), thêm các đột phá riêng của v6. Kế thừa checkpoint Phase 1 `chess_world_model_v4.1_final` (preset `pro`, 38.51M tham số).
+> **Trạng thái:** BẢN MASTER v6.3, chốt 12/2026 (v6.3: sửa dấu negamax trong soft backup; chưng cất theo cặp có ngưỡng an toàn; tách thước đo 1 s/nước và đồng hồ cả ván; đồng bộ văn bản mục 2, 8, 11, 12. v6.2: nhãn cắt tỉa cục bộ theo đường đi; backup soft-minimax có ràng buộc KL + LCB so với MCTS-PUCT; tùy chọn dừng ở thế yên tĩnh; head W/D/L + Moves-Left; token chất lượng Oracle; phạt vòng Brain không tiến bộ. v6.1 vá 4 điểm: chi phí Dynamics vs Encoder khi search, phân tầng tính toán Brain theo nút, chưng cất chỉ trên thế chưa có nhãn sâu, nhãn policy cho nút giữa cây + lịch sử đường đi khi chấm lá). Hợp nhất `phase_2_ad_cwm_v4_2.md` (v4.3, Stockfish làm thầy) và `phase_2_sc_tbwm_v5_0.md` (v5.0, tensor backup, wave search, oracle mâu thuẫn), thêm các đột phá riêng của v6. Kế thừa checkpoint Phase 1 `chess_world_model_v4.1_final` (preset `pro`, 38.51M tham số).
 > **Mục tiêu:** $\ge 3000$ UCI\_Elo trên thước đo **thời gian công bằng** (model và Stockfish cùng 1 s/nước), xuất phát từ $\approx 2600$.
 > **Nguyên lý một dòng:** *Tưởng tượng trong latent — Kiểm chứng trên bàn cờ thật — Học từ Oracle ở đúng nơi mình nhìn.*
 
@@ -62,7 +62,7 @@
 | **O0 Luật** | `python-chess` / `shakmaty` | ~0 | Nước hợp lệ, chiếu, chiếu hết, pat, lặp, 50 nước, bàn cờ sau $k$ nước (nhãn vật lý cho Dynamics và mọi head grounding) |
 | **O1 Tablebase** | Syzygy ≤ 5 quân (~1 GB) | ~0 | Kết quả **tuyệt đối** thắng/hòa/thua + DTZ cho cờ tàn; thay Stockfish ở mọi thế ≤ 5 quân |
 | **O2 Stockfish sâu** | MultiPV 4, depth 16–18, kèm lịch sử nước đi | Cao | Soft-Q policy, value, PV, Off-PV, regret, cliff, $u^*$ — cho thế cờ trong ván |
-| **O3 Stockfish nhanh** | MultiPV 1, depth 12–14 | Thấp | **Chỉ value** — cho lá của cây search (Leaf-DAgger) |
+| **O3 Stockfish nhanh** | MultiPV 1, depth 12–14 (hoặc `searchmoves` 2 nước) | Thấp | Value + `bestmove` — cho lá và nút giữa cây ply 1–3 (Leaf-DAgger, nhãn cắt tỉa cục bộ), và kiểm chứng chưng cất (mục 9) |
 | **O4 Lichess eval** | `lichess_db_eval` chưa dùng hết | 0 CPU | Nhãn golden-3 khối lượng lớn (chống quên + tăng dữ liệu) |
 
 **Token chất lượng Oracle:** một embedding 4 mức (`O4_Lichess`, `O3_d13`, `O2_d17`, `O1_TB`) cộng vào token `[RULE]` khi train, để các tầng nhãn khác đời Stockfish/độ sâu không kéo value head về các hướng khác nhau; khi chơi cố định ở mức tốt nhất (`O2_d17`, hoặc `O1_TB` khi ≤ 5 quân). Gần như 0 tham số; ưu tiên thấp, đo bằng ablation.
@@ -95,8 +95,8 @@ Quy tắc: luôn dùng tầng **chính xác nhất còn rẻ** (O0 > O1 > O2/O3)
 * **Kênh vô hướng — không dùng minimax cứng.** Value 38–50M tham số có sai số MAE ~0.04–0.06; phép $\max$ cứng tự săn đúng những lá bị đánh giá vống (optimizer's curse). Hai ứng viên, chọn bằng arena ở cùng thời gian:
   * **Đối chứng:** MCTS-PUCT trên cây bàn cờ thật (kiểu Lc0) — trung bình nhiều lượt thăm, dựa vào prior policy.
   * **Soft backup có ràng buộc KL + LCB** (dạng negamax, mỗi nút xét từ góc nhìn bên đi):
-  $$Q_{\text{LCB}}(s, a) = \mathbb{E}[V(s')] - c\,\sigma_{\text{HL}}(s'), \qquad V^*(s) = \tau \log \sum_a \pi(a \mid s) \exp\!\big(Q_{\text{LCB}}(s, a)/\tau\big)$$
-  $V^*$ là nghiệm đóng của $\max_q \mathbb{E}_q[Q] - \tau\,\text{KL}(q \,\|\, \pi)$: một nước có $\pi(a \mid s)$ nhỏ cần $Q$ hơn khoảng $\tau \log(1/\pi)$ mới được tính, nên lá ảo giác ở nước rác bị chặn. $\sigma_{\text{HL}}$ lấy từ phân phối 64 bin (0 tham số mới). **Lưu ý:** $\sigma_{\text{HL}}$ gồm cả độ khó đoán thật của thế cờ chứ không chỉ sai số model; $c$ quá lớn làm model né thế sắc và hòa nhiều — chỉnh $c, \tau$ bằng arena, cho phép $c = 0$.
+  $$Q_{\text{LCB}}(s, a) = \big(1 - \mathbb{E}[V(s')]\big) - c\,\sigma_{\text{HL}}(s'), \qquad V^*(s) = \tau \log \sum_a \pi(a \mid s) \exp\!\big(Q_{\text{LCB}}(s, a)/\tau\big)$$
+  $V(s')$ là xác suất thắng **theo bên đi tại $s'$ (đối thủ)** nên phải lật $1 - V$ khi kéo về $s$; phần phạt bất định giữ nguyên dấu trừ (độ rộng phân phối không đổi khi lật). $V^*$ là nghiệm đóng của $\max_q \mathbb{E}_q[Q] - \tau\,\text{KL}(q \,\|\, \pi)$: một nước có $\pi(a \mid s)$ nhỏ cần $Q$ hơn khoảng $\tau \log(1/\pi)$ mới được tính, nên lá ảo giác ở nước rác bị chặn. $\sigma_{\text{HL}}$ lấy từ phân phối 64 bin (0 tham số mới). **Lưu ý:** $\sigma_{\text{HL}}$ gồm cả độ khó đoán thật của thế cờ chứ không chỉ sai số model; $c$ quá lớn làm model né thế sắc và hòa nhiều — chỉnh $c, \tau$ bằng arena, cho phép $c = 0$.
 * **Kênh không gian:** `BackwardTrajectoryEncoder` đọc các latent dọc quỹ đạo từ lá về gốc, ghi vào 7 token `[REG]` qua cross-attention zero-init ($\gamma_{\text{back}} = 0$), rồi Brain chạy lại → $\pi^{(m+1)}, V^{(m+1)}$.
   * Biến thể A: truyền ngược theo ô với định tuyến nước đi ngược (Spatial-Tensor Backup của v5.0).
   * Biến thể B: cross-attention thường từ `[REG]` lên mọi latent của quỹ đạo.
@@ -204,7 +204,7 @@ chỉ vào `[RULE]` và `[REG]`; $\alpha_{\text{hist}} = 0$ lúc đầu. Lần �
 ## 8. Huấn luyện Deliberation Module
 
 * **Dữ liệu:** vết search (trace) do Actor ghi: bàn cờ gốc, các nhánh, nước, độ sâu. Learner tái dựng latent bằng Encoder (tái neo) và Dynamics (đoạn tưởng tượng ngắn).
-* **Mục tiêu:** $\pi^{(M)}, V^{(M)}$ theo nhãn O2; cổng cắt tỉa theo nhãn top-2 của O2; phản đòn của Prosecutor theo PV phản đòn thật; value lá theo O3/O1.
+* **Mục tiêu:** $\pi^{(M)}, V^{(M)}$ theo nhãn O2; cổng cắt tỉa theo nhãn cục bộ dọc đường đi (mục 3.3); phản đòn của Prosecutor theo PV phản đòn thật; value lá theo O3/O1.
 * **Chi phí thật:** mỗi mẫu deliberation tốn hàng chục lượt Dynamics/Encoder → tốc độ train phần này chỉ khoảng vài chục đến ~100 mẫu/s (ước lượng). Vì vậy tách hai luồng: luồng thường (~900 pos/s, mọi tham số) và luồng deliberation (ít mẫu, chỉ module mới + Brain), xen kẽ theo tỉ lệ bước.
 
 ---
@@ -215,8 +215,9 @@ Tự chưng cất search vào trực giác (v4.2) có nguy cơ tự củng cố 
 
 1. Actor ghi mọi thế mà deliberation đổi ý: $a_M \ne a_0$.
 2. Labeler chấm **chỉ hai nước**: `position ... moves <lịch sử>` + `go depth 12-14 searchmoves a_M a_0`, MultiPV 2 → $p_{\text{SF}}(s, a_M)$, $p_{\text{SF}}(s, a_0)$. Rẻ hơn MultiPV 4 trên toàn bộ nước (mức nhanh cần đo).
-3. Chưng cất khi Oracle xác nhận search tìm ra nước tốt hơn:
-$$\mathcal{L}_{\text{distill}} = \mathbb{1}\big[p_{\text{SF}}(s, a_M) \ge p_{\text{SF}}(s, a_0) + \delta\big] \cdot \text{CE}\big(\pi^{(0)}(\cdot \mid s),\ \pi^{(M)}(\cdot \mid s)\big)$$
+3. Chưng cất **theo cặp**, chỉ khi Oracle xác nhận $a_M$ tốt hơn $a_0$ **và** $a_M$ không phải nước sập trận:
+$$\mathcal{L}_{\text{distill}} = \mathbb{1}\Big[p_{\text{SF}}(s, a_M) \ge p_{\text{SF}}(s, a_0) + \delta \ \wedge\ p_{\text{SF}}(s, a_M) \ge \hat{V}_{\text{root}}(s) - 0.05\Big] \cdot \Big(-\log \sigma\big(\ell_{a_M} - \ell_{a_0}\big)\Big)$$
+   với $\ell$ là logit của $\pi^{(0)}$. Chỉ dời xác suất từ $a_0$ sang $a_M$, không kéo cả phân phối về $\pi^{(M)}$ — tránh trường hợp "blunder nhỏ thắng blunder lớn" ($a_0$ mất Hậu, $a_M$ mất Xe) đè tụt xác suất của nước tốt thật mà cả hai không phải.
 4. Nếu Oracle bác bỏ ($a_0$ tốt hơn hoặc bằng): không chưng cất; thế đó được đẩy lên ưu tiên Leaf-DAgger và O2 (search đang sai ở đây).
 
 Kết quả: lượng thế được chưng cất lớn hơn nhiều so với số thế có nhãn O2, trực giác mạnh dần, vòng tự tăng cường **có neo sự thật**.
@@ -251,6 +252,8 @@ $$
 | Dynamics 4L (12.59M) + head vật lý | Mở (nhãn O0) | Mở | Đóng băng | 0 |
 | Brain 4L (11.24M) | Mở | +2–4 lớp zero-init, lặp $M$ | Mở | ~5.6–11.2M |
 | Episodic Bypass | — | Mở mới, zero-init | Mở | ~0.15M |
+| Head W/D/L + Moves-Left | — | Mở mới | Mở | ~0.1M |
+| Token chất lượng Oracle | — | Mở mới | Mở | ~0.002M |
 | Wave Attention + cổng cắt tỉa | — | — | Mở mới, zero-init | ~1.5M |
 | Backward Trajectory Encoder (A hoặc B) | — | — | Mở mới, zero-init | ~2.5M |
 | Head policy/value/VoC (0.84M) | Mở | Mở | Mở | 0 |
@@ -268,7 +271,7 @@ Các con số Elo dưới đây là **giả thuyết** để lập kế hoạch,
 | **G0** | Phase 1 epoch 2 (đang chạy) | Có | +30–80 | ≥ mốc ep1 |
 | **G1** | Thước đo thời gian công bằng + Grounded search (tái neo, O0, O1 tablebase) | **Không** | +50–200 | Grounded search > latent MCTS ở cùng thời gian |
 | **G2** | Vòng dữ liệu nóng + Leaf-DAgger + O4 | Có | +100–200 | MAE value ở lá giảm; Elo tăng qua mỗi vòng |
-| **G3** | Recurrent Brain 4L (rồi mới thêm lớp) + phân tầng tính toán + Episodic Bypass + VoC $u^*$ | Có | +50–120 | Elo **ở 1 s/nước** tăng (không chỉ 0-search); vòng $m+1$ tốt hơn vòng $m$; ít ván lặp khi đang hơn |
+| **G3** | Recurrent Brain 4L (rồi mới thêm lớp) + phân tầng tính toán + Episodic Bypass + VoC $u^*$ + head W/D/L, Moves-Left + token chất lượng Oracle | Có | +50–120 | Elo **ở 1 s/nước** tăng (không chỉ 0-search); vòng $m+1$ tốt hơn vòng $m$; ít ván lặp khi đang hơn |
 | **G4** | Deliberation: Wave + cắt tỉa giám sát + Backward A/B | Có | +50–150 | Deliberation > grounded search thường ở cùng thời gian |
 | **G5** | Verified Expert Iteration, lặp G2–G4 | Có | +50–100 / vòng | Elo trực giác (0 search) tăng |
 | **G6** | Qwen Coach | — | — | Tỉ lệ khẳng định sai trên tập kiểm thử |
@@ -279,7 +282,9 @@ Tổng giả thuyết G0–G5: $\approx +330$ đến $+850$ → vùng 2930–345
 
 ## 13. Thước đo
 
-* **Thang chính:** `eval_arena.py --stockfish-elo 2600,2900,3100 --games 50 --sf-movetime 1`, model được cùng **1 s/nước** (chế độ thời gian công bằng cần bổ sung vào arena).
+* **Thang chính (a) — cố định 1 s/nước:** `eval_arena.py --stockfish-elo 2600,2900,3100 --games 50 --sf-movetime 1`, model cũng 1 s/nước. Đo thuần sức mạnh search/Brain.
+* **Thang chính (b) — đồng hồ cả ván:** cả hai bên cùng ví dụ 40 s + 0.5 s/nước. Đo riêng phần Elo do VoC phân bổ thời gian (mục 7) mang lại; ở thang (a) bộ phân bổ không có chỗ tiết kiệm.
+* Cả hai chế độ cần bổ sung vào arena.
 * **Thang trực giác:** model 0-search với Stockfish 2600/2900, để đo riêng phần chưng cất.
 * **Ablation bắt buộc** cho mỗi module mới: bật/tắt ở cùng thời gian.
 * **Đối chứng kiến trúc:** transformer chỉ policy/value, cùng tham số, cùng dữ liệu — để chứng minh giá trị của world model.
