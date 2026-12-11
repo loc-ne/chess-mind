@@ -335,6 +335,7 @@ def play_match(
     voc_depths = []
     t0 = time.time()
     rounds = 0
+    spent = {"A": 0.0, "B": 0.0}
     print(f"Chạy song song {games} ván (mỗi lượt = mỗi bên đi 1 nước ở mọi ván còn dở)...", flush=True)
     while True:
         active = [st for st in states if not st["done"]]
@@ -354,7 +355,9 @@ def play_match(
                                                (turn_b, model_b, mode_b, mcts_b, False)):
             if not group:
                 continue
+            t_sel = time.time()
             res = select_moves_batch(model, [st["board"] for st in group], [st["rep"] for st in group], mode, device, mcts)
+            spent["A" if is_a else "B"] += time.time() - t_sel
             for st, (mv, depth) in zip(group, res):
                 st["board"].push(mv)
                 st["plies"] += 1
@@ -364,7 +367,8 @@ def play_match(
         if rounds % 10 == 0:
             n_done = sum(st["done"] for st in states)
             print(f"  ... lượt {rounds} | {n_done}/{games} ván xong | {time.time() - t0:.0f}s "
-                  f"({(time.time() - t0) / rounds:.1f}s/lượt)", flush=True)
+                  f"({(time.time() - t0) / rounds:.1f}s/lượt; A {mode_a} {spent['A']:.0f}s, B {mode_b} {spent['B']:.0f}s)",
+                  flush=True)
 
     w = d = l = 0
     reasons: Dict[str, int] = {}
