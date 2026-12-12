@@ -113,6 +113,7 @@ class Engine:
         model = ChessWorldModelV4(WorldModelConfig(**ck["cfg"]))
         model.load_state_dict(ck["model"])
         model.to(dev).eval()
+        self.lock = threading.Lock()    # một bộ search, mỗi lúc chỉ một ván được dùng
         self.s = GroundedPUCT(model, dev, vl_batch=args.vl_batch, syzygy_path=args.syzygy, rounds=args.rounds, wdl_mix=args.wdl_mix)
         if dev.type == "cuda":
             self.pick_precision(torch)
@@ -150,7 +151,10 @@ class Engine:
         log(f"GPU không có bf16: dùng {'fp16' if ok else 'fp32'} (lệch value tối đa {dv:.4f}, policy {dp:.4f})")
 
     def search(self, board: chess.Board, seconds: float):
-        return self.s.search([board], movetime=seconds)[0]
+        """seconds tính cả lúc chờ ván khác dùng xong bộ search."""
+        t = time.time()
+        with self.lock:
+            return self.s.search([board], movetime=max(0.03, seconds - (time.time() - t)))[0]
 
 
 class Bot:
@@ -192,6 +196,10 @@ class Bot:
         if me.get("title") != "BOT":
             raise SystemExit(f"LỖI: {self.me} chưa phải tài khoản BOT. Chạy: python lichess_bot.py --upgrade")
         log(f"Đăng nhập: {self.me} | {self.speed} {self.args.tc} | điểm hiện tại {self.rating()}")
+        # Lời thách còn treo từ lần chạy trước: hủy hết, kẻo được nhận muộn rồi phải đánh hai ván một lúc
+        _, old = self.api.call("GET", "/api/challenge")
+        for ch in old.get("out", []) if isinstance(old, dict) else []:
+            self.api.call("POST", f"/api/challenge/{ch['id']}/cancel", tries=1)
         threading.Thread(target=self.events, daemon=True).start()
         while True:
             try:
@@ -242,8 +250,11 @@ class Bot:
                 if gid not in self.games:
                     t = threading.Thread(target=self.play, args=(gid,), daemon=True)
                     self.games[gid] = t
-                    self.pending = None
                     t.start()
+            if self.pending and self.pending[0] == gid:
+                self.pending = None
+            else:
+                self.cancel_pending()  # vào ván khác rồi: rút lời thách đang treo
 
     # ---------------------------------------------------------------- thách đấu
     def on_challenge(self, ch: dict):
@@ -316,6 +327,8 @@ class Bot:
                 self.avoid[name.lower()] = now + 6 * 3600
             if self.pending[0] in self.answered:
                 self.pending = None
+            elif self.games:  # vừa vào một ván khác trong lúc gửi lời thách
+                self.cancel_pending()
         elif code == 429:
             self.next_challenge = now + res["seconds"]
             log(f"Hết lượt thách đấu tạm thời, chờ {res['seconds'] // 60} phút (vẫn nhận lời thách đấu)")
@@ -347,7 +360,12 @@ class Bot:
                         finished = True
                         self.finish(gid, opp, white, state)
                         break
-                    self.move(gid, white, state)
+                    try:
+                        self.move(gid, white, state)
+                    except requests.RequestException:
+                        raise
+                    except Exception as e:  # lỗi search: báo đúng tên, không nhầm với lỗi mạng
+                        raise RuntimeError(f"khi đi quân: {type(e).__name__}: {e}") from e
             except (requests.RequestException, ValueError) as e:
                 failed += 1
                 log(f"[{gid}] mất kết nối ({type(e).__name__}), nối lại")
@@ -371,7 +389,8 @@ class Bot:
             return
         ms = lambda k: state[k] / 1000.0
         me, inc = (ms("wtime"), ms("winc")) if white else (ms("btime"), ms("binc"))
-        r = self.engine.search(board, think_time(me, inc, board.ply(), self.args.max_think, self.lag))
+        t = think_time(me, inc, board.ply(), self.args.max_think, self.lag)
+        r = self.engine.search(board, max(0.03, t / max(1, len(self.games))))  # lỡ có nhiều ván thì chia nhau thời gian
         if state.get("bdraw" if white else "wdraw") and r.root_q <= 0.5:
             code, _ = self.api.call("POST", f"/api/bot/game/{gid}/draw/yes", tries=1, wait=False)
             if code == 200:

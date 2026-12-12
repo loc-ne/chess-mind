@@ -65,6 +65,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         p = self.path
+        if p == "/api/challenge":
+            return self.out({"in": [], "out": [{"id": "stale"}]})
         if p == "/api/account":
             return self.out({"id": "me", "title": "BOT", "perfs": {"blitz": {"rating": 2000}}})
         self.send_response(200)
@@ -116,6 +118,9 @@ class H(BaseHTTPRequestHandler):
             else:
                 S["games"][cid] = Game(cid, len(S["games"]) % 2 == 0)
                 S["events"].put({"type": "gameStart", "game": {"gameId": cid}})
+                if len(S["games"]) == 1:  # ván thứ hai chen ngang: bot phải đánh được cả hai
+                    S["games"]["extra"] = Game("extra", True)
+                    S["events"].put({"type": "gameStart", "game": {"gameId": "extra"}})
                 S["events"].put({"type": "challenge", "challenge": {  # bị thách khi đang bận: phải từ chối "later"
                     "id": "hum", "challenger": {"id": "h", "name": "H"}, "variant": {"key": "standard"},
                     "timeControl": {"type": "clock", "limit": 300, "increment": 3, "show": "5+3"}}})
@@ -137,9 +142,9 @@ def main():
         print(x, end="", flush=True)
     rc, text = p.wait(), "".join(lines)
     posts = [p for p, _ in S["log"]]
-    assert rc == 0 and len(S["games"]) == 2 and all(g.status != "started" for g in S["games"].values())
+    assert rc == 0 and len(S["games"]) >= 2 and all(g.status != "started" for g in S["games"].values())
     assert posts.count("/api/challenge/Nope") <= 2  # một lần có thể dính 429; bị từ chối rồi thì không thách lại
-    assert S["cut"] == 1 and "LỖI gửi" not in text
+    assert S["cut"] == 1 and "LỖI gửi" not in text and " lỗi " not in text and "/api/challenge/stale/cancel" in posts
     assert "/api/challenge/TooStrong" not in posts and "/api/challenge/me" not in posts
     assert ("/api/challenge/hum/decline", "reason=later") in S["log"]
     assert any("rated=true" in b and ("clock.limit=300" in b or "clock.limit=180" in b) for _, b in S["log"])
