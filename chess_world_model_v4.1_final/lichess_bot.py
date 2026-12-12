@@ -111,10 +111,40 @@ class Engine:
         model.load_state_dict(ck["model"])
         model.to(dev).eval()
         self.s = GroundedPUCT(model, dev, vl_batch=args.vl_batch, syzygy_path=args.syzygy, rounds=args.rounds, wdl_mix=args.wdl_mix)
+        if dev.type == "cuda":
+            self.pick_precision(torch)
         self.search(chess.Board(), 1.0)  # làm nóng GPU
         r = self.search(chess.Board(), 1.0)
         log(f"Model sẵn sàng trên {dev} | search {'Rust' if self.s.pool is not None else 'Python'} | "
             f"{r.stats.nodes / max(r.stats.seconds, 1e-6):.0f} nodes/s")
+
+    def pick_precision(self, torch):
+        """T4 (Kaggle) chỉ giả lập bf16 nên chậm. Dùng fp16 nếu đầu ra gần trùng fp32, không thì chạy fp32."""
+        if torch.cuda.get_device_capability()[0] >= 8:
+            return
+        rng, boards = random.Random(0), []
+        while len(boards) < 64:
+            b = chess.Board()
+            for _ in range(rng.randint(0, 80)):
+                if b.is_game_over():
+                    break
+                b.push(rng.choice(list(b.legal_moves)))
+            if not b.is_game_over():
+                boards.append(b)
+        from chess_wm.dataset import encode_board_v4
+        enc = [encode_board_v4(b) for b in boards]
+        sq, ru = (torch.stack([torch.as_tensor(e[i]) for e in enc]).to(self.s.device) for i in (0, 1))
+        out = []
+        with torch.inference_mode():
+            for half in (False, True):
+                with torch.autocast("cuda", dtype=torch.float16, enabled=half):
+                    v, logits = self.s._forward(sq, ru, None)
+                out.append((v.float(), torch.softmax(logits.float(), -1)))
+        dv = float((out[0][0] - out[1][0]).abs().max())
+        dp = float((out[0][1] - out[1][1]).abs().max())
+        ok = dv < 0.02 and dp < 0.05  # NaN => False
+        self.s.amp, self.s.amp_dtype = ok, torch.float16
+        log(f"GPU không có bf16: dùng {'fp16' if ok else 'fp32'} (lệch value tối đa {dv:.4f}, policy {dp:.4f})")
 
     def search(self, board: chess.Board, seconds: float):
         return self.s.search([board], movetime=seconds)[0]
@@ -134,6 +164,7 @@ class Bot:
         self.answered = set()           # lời thách đã thành ván / bị từ chối (sự kiện có thể tới trước phản hồi của lệnh thách)
         self.next_challenge = 0.0
         self.stop = False
+        self.t0 = time.time()
         self.score = [0, 0, 0]
 
     # ---------------------------------------------------------------- tài khoản
@@ -157,7 +188,8 @@ class Bot:
         while True:
             try:
                 time.sleep(1)
-                done = self.args.max_games and sum(self.score) >= self.args.max_games
+                done = (self.args.max_games and sum(self.score) >= self.args.max_games) or \
+                       (self.args.hours and time.time() - self.t0 > self.args.hours * 3600)
                 with self.lock:
                     self.games = {g: t for g, t in self.games.items() if t.is_alive()}
                     busy = bool(self.games)
@@ -216,7 +248,7 @@ class Bot:
             reason = "standard"
         elif tc.get("type") != "clock":
             reason = "timeControl"
-        elif tc["limit"] < 60:
+        elif tc["limit"] < 60 or (tc["limit"] < 180 and tc["increment"] == 0):  # không có giây cộng thì thua vì độ trễ mạng
             reason = "tooFast"
         elif tc["limit"] > 1800:
             reason = "tooSlow"
@@ -362,6 +394,7 @@ def main():
     ap.add_argument("--bots-only", action="store_true", help="Từ chối người thật")
     ap.add_argument("--casual", action="store_true", help="Ván không tính điểm")
     ap.add_argument("--max-games", type=int, default=0, help="0 = chơi tới khi bấm Ctrl+C")
+    ap.add_argument("--hours", type=float, default=0, help="Nghỉ sau ngần ấy giờ, đánh nốt ván đang dở (0 = không giới hạn)")
     ap.add_argument("--max-think", type=float, default=30.0)
     ap.add_argument("--rounds", type=int, default=1)
     ap.add_argument("--wdl-mix", type=float, default=0.0)

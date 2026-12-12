@@ -218,6 +218,7 @@ class GroundedPUCT:
         self.vl_batch = max(1, vl_batch)
         self.policy_temp = policy_temp
         self.amp = amp and device.type == "cuda"
+        self.amp_dtype = torch.bfloat16
         self.use_history = use_history
         self.cache: Dict[tuple, Tuple[float, np.ndarray]] = {}
         self.cache_size = cache_size
@@ -296,7 +297,7 @@ class GroundedPUCT:
             m = max(16, 1 << (n - 1).bit_length())
             pad = lambda x: None if x is None else torch.nn.functional.pad(x, (0, 0) * (x.ndim - 1) + (0, m - n))
             sq_t, rule_t, hist_t = pad(sq_t), pad(rule_t), pad(hist_t)
-        with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
+        with torch.autocast(device_type=dev.type, dtype=self.amp_dtype, enabled=self.amp):
             v, logits = self._net(sq_t, rule_t, hist_t)
         aids = up("aids").long()
         ok = aids >= 0
@@ -336,7 +337,7 @@ class GroundedPUCT:
             valid[i, : len(a)] = True
         idx_t = torch.from_numpy(idx).to(self.device, non_blocking=True)
         valid_t = torch.from_numpy(valid).to(self.device, non_blocking=True)
-        with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.amp):
+        with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp):
             vals, logits_all = self._forward(sq_t, rule_t, hist_t)
         logits = logits_all.gather(1, idx_t) / self.policy_temp
         pri = torch.softmax(logits.masked_fill(~valid_t, -1e9), dim=-1)
