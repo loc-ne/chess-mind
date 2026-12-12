@@ -30,6 +30,7 @@ def nps(model, device, rounds, vl, positions, seconds=1.0, syzygy=None, wdl_mix=
     """Trung bình nodes/s khi nghĩ đúng `seconds` giây mỗi nước, một ván một lúc, cache xóa trước mỗi nước."""
     s = GroundedPUCT(model, device, vl_batch=vl, rounds=rounds, syzygy_path=syzygy, backend="rust", wdl_mix=wdl_mix,
                      compile_model=compile_model)
+    s.pick_precision()
     s.warmup()
     s.search(positions[:1], nodes=512)
     n = t = 0.0

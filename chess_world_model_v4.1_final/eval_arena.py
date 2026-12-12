@@ -545,7 +545,10 @@ def run_workers(args) -> list:
     env = {**os.environ, "OMP_NUM_THREADS": "1"}
     procs, logs = [], []
     t0 = time.time()
+    n_gpu = torch.cuda.device_count()
     for i in range(n):
+        if n_gpu > 1:  # nhiều GPU (Kaggle T4 x2): chia đều tiến trình
+            env["CUDA_VISIBLE_DEVICES"] = str(i % n_gpu)
         log = open(os.path.join(tmp, f"log_{i}.txt"), "w", encoding="utf-8")
         cmd = [sys.executable, "-u", os.path.abspath(__file__), *argv, "--shard", f"{i}/{n}",
                "--pgn-out", os.path.join(tmp, f"g_{i}.pgn") if args.pgn_out else "",
@@ -726,6 +729,9 @@ def make_search(args, side: str, model, device):
                         policy_temp=args.policy_temp, syzygy_path=args.syzygy, leaf_logger=logger,
                         rounds=getattr(args, f"rounds_{side}"), wdl_mix=getattr(args, f"wdl_mix_{side}"),
                         backend=args.search_backend)
+    msg = srch.pick_precision()
+    if msg:
+        print(msg, flush=True)
     print(f"Search {side.upper()}: {'Rust' if srch.pool is not None else 'Python'} | Brain {srch.rounds} vòng | "
           f"WDL mix {srch.wdl_mix} | {f'{nodes} nodes' if nodes else f'{movetime}s'}/nước", flush=True)
     return srch, {"nodes": nodes, "movetime": movetime, "stats": PuctStats()}

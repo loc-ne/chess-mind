@@ -248,6 +248,33 @@ class GroundedPUCT:
             except Exception:
                 pass
 
+    def pick_precision(self) -> str:
+        """GPU không có bf16 thật (T4 của Kaggle) chỉ giả lập nên chậm: dùng fp16 nếu đầu ra gần trùng fp32, không thì fp32.
+        Trả câu thông báo, rỗng nếu GPU có bf16."""
+        if self.device.type != "cuda" or torch.cuda.get_device_capability(self.device)[0] >= 8:
+            return ""
+        import random
+        from .dataset import encode_board_v4
+        rng, enc = random.Random(0), []
+        while len(enc) < 64:
+            b = chess.Board()
+            for _ in range(rng.randint(0, 80)):
+                if b.is_game_over():
+                    break
+                b.push(rng.choice(list(b.legal_moves)))
+            if not b.is_game_over():
+                enc.append(encode_board_v4(b))
+        sq, ru = (torch.stack([torch.as_tensor(e[i]) for e in enc]).to(self.device) for i in (0, 1))
+        out = []
+        with torch.inference_mode():
+            for half in (False, True):
+                with torch.autocast("cuda", dtype=torch.float16, enabled=half):
+                    v, logits = self._forward(sq, ru, None)
+                out.append((v.float(), torch.softmax(logits.float(), -1)))
+        dv, dp = (float((out[0][i] - out[1][i]).abs().max()) for i in (0, 1))
+        self.amp, self.amp_dtype = dv < 0.02 and dp < 0.05, torch.float16  # NaN => fp32
+        return f"GPU không có bf16: dùng {'fp16' if self.amp else 'fp32'} (lệch value tối đa {dv:.4f}, policy {dp:.4f})"
+
     def warmup(self):
         """Chạy thử mọi kích thước batch mà một cây có thể gửi (torch.compile biên dịch xong trước khi bấm giờ)."""
         n = 16

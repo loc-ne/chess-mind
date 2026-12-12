@@ -115,40 +115,13 @@ class Engine:
         model.to(dev).eval()
         self.lock = threading.Lock()    # một bộ search, mỗi lúc chỉ một ván được dùng
         self.s = GroundedPUCT(model, dev, vl_batch=args.vl_batch, syzygy_path=args.syzygy, rounds=args.rounds, wdl_mix=args.wdl_mix)
-        if dev.type == "cuda":
-            self.pick_precision(torch)
+        msg = self.s.pick_precision()
+        if msg:
+            log(msg)
         self.search(chess.Board(), 1.0)  # làm nóng GPU
         r = self.search(chess.Board(), 1.0)
         log(f"Model sẵn sàng trên {dev} | search {'Rust' if self.s.pool is not None else 'Python'} | "
             f"{r.stats.nodes / max(r.stats.seconds, 1e-6):.0f} nodes/s")
-
-    def pick_precision(self, torch):
-        """T4 (Kaggle) chỉ giả lập bf16 nên chậm. Dùng fp16 nếu đầu ra gần trùng fp32, không thì chạy fp32."""
-        if torch.cuda.get_device_capability()[0] >= 8:
-            return
-        rng, boards = random.Random(0), []
-        while len(boards) < 64:
-            b = chess.Board()
-            for _ in range(rng.randint(0, 80)):
-                if b.is_game_over():
-                    break
-                b.push(rng.choice(list(b.legal_moves)))
-            if not b.is_game_over():
-                boards.append(b)
-        from chess_wm.dataset import encode_board_v4
-        enc = [encode_board_v4(b) for b in boards]
-        sq, ru = (torch.stack([torch.as_tensor(e[i]) for e in enc]).to(self.s.device) for i in (0, 1))
-        out = []
-        with torch.inference_mode():
-            for half in (False, True):
-                with torch.autocast("cuda", dtype=torch.float16, enabled=half):
-                    v, logits = self.s._forward(sq, ru, None)
-                out.append((v.float(), torch.softmax(logits.float(), -1)))
-        dv = float((out[0][0] - out[1][0]).abs().max())
-        dp = float((out[0][1] - out[1][1]).abs().max())
-        ok = dv < 0.02 and dp < 0.05  # NaN => False
-        self.s.amp, self.s.amp_dtype = ok, torch.float16
-        log(f"GPU không có bf16: dùng {'fp16' if ok else 'fp32'} (lệch value tối đa {dv:.4f}, policy {dp:.4f})")
 
     def search(self, board: chess.Board, seconds: float):
         """seconds tính cả lúc chờ ván khác dùng xong bộ search."""

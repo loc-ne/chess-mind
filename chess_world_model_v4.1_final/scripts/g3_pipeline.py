@@ -11,8 +11,10 @@ import glob
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 CODE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, CODE)
@@ -22,11 +24,23 @@ from g2_pipeline import elo_line, stage  # noqa: E402
 OOM_EXIT, COMPILE_EXIT = 3, 4  # mã thoát của train_g3.py khi hết VRAM / torch.compile hỏng
 
 
-def run(cmd: list) -> int:
+TIMEOUT = -999
+
+
+def run(cmd: list, timeout=None) -> int:
     print("\n$ " + " ".join(cmd), flush=True)
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8",
            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
-    return subprocess.run(cmd, cwd=CODE, env=env).returncode
+    p = subprocess.Popen(cmd, cwd=CODE, env=env, start_new_session=timeout is not None)
+    try:
+        return p.wait(timeout)
+    except subprocess.TimeoutExpired:  # dừng cả nhóm: arena con và Stockfish
+        if hasattr(os, "killpg"):
+            os.killpg(p.pid, signal.SIGKILL)
+        else:
+            p.kill()
+        p.wait()
+        return TIMEOUT
 
 
 def sh(cmd: list):
@@ -77,7 +91,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True, help="Checkpoint gốc (G2 vòng 1)")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--golden", required=True)
+    ap.add_argument("--golden", default="")
     ap.add_argument("--hot-dir", default="", help="Thư mục g2/round<N> chứa parquet_train, parquet_val")
     ap.add_argument("--local", default="/content/g3_local")
     ap.add_argument("--stockfish", default="/usr/games/stockfish", help="Ladder: bản apt, cùng thước với mốc 2965")
@@ -90,6 +104,10 @@ def main():
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--val-every", type=int, default=1000)
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--trained", default="", help="Bỏ qua train: dùng luôn checkpoint G3 này (đấu ở máy khác)")
+    ap.add_argument("--skip-offline", action="store_true", help="Bỏ phần đo trên tập val (máy không có dữ liệu golden)")
+    ap.add_argument("--workers", type=int, default=1, help="Số tiến trình mỗi trận (Kaggle T4 x2: 2, mỗi GPU một tiến trình)")
+    ap.add_argument("--hours", type=float, default=0, help="Tự dừng gọn sau ngần ấy giờ; chạy lại thì làm tiếp")
     ap.add_argument("--games-0search", type=int, default=2000)
     ap.add_argument("--games-config", type=int, default=400)
     ap.add_argument("--games-final", type=int, default=600)
@@ -102,7 +120,7 @@ def main():
     ap.add_argument("--sf-movetime", type=float, default=1.0)
     ap.add_argument("--sf-workers", type=int, default=0)
     args = ap.parse_args()
-    py, rd = sys.executable, args.out_dir
+    py, rd, t_start = sys.executable, args.out_dir, time.time()
     sf_workers = args.sf_workers or max(1, (os.cpu_count() or 2) - 2)
     os.makedirs(rd, exist_ok=True)
     os.makedirs(args.local, exist_ok=True)
@@ -129,7 +147,7 @@ def main():
         raise SystemExit(f"LỖI: không thấy dữ liệu nóng trong {args.hot_dir}")
 
     stage("1/6 Train G3")
-    final = f"{rd}/train/ckpt_g3_final.pt"
+    final = args.trained or f"{rd}/train/ckpt_g3_final.pt"
     if os.path.exists(final):
         print("Đã xong, bỏ qua")
     else:
@@ -141,19 +159,25 @@ def main():
         out = f"{rd}/{name}.json"
         if not os.path.exists(out):
             cmd = [py, "eval_arena.py", "--ckpt-a", a, "--mode-a", mode, "--games", str(games), "--pgn-out", f"{rd}/{name}.pgn",
-                   "--result-json", out + ".tmp", *map(str, extra)]
+                   "--result-json", out + ".tmp", "--workers", str(args.workers), *map(str, extra)]
             if b:
                 cmd += ["--ckpt-b", b, "--mode-b", mode, "--openings", "book"]
             if mode == "puct" and args.syzygy:
                 cmd += ["--syzygy", args.syzygy]
-            sh(cmd)
+            left = args.hours * 3600 - (time.time() - t_start) if args.hours else None
+            rc = run(cmd, left) if left is None or left > 60 else TIMEOUT
+            if rc == TIMEOUT:
+                print(f"\n>>> HẾT GIỜ khi đang ở trận {name}. Các trận đã xong được giữ; chạy lại để làm tiếp.", flush=True)
+                raise SystemExit(0)
+            if rc != 0:
+                raise SystemExit(f"LỖI (exit {rc}): trận {name}")
             os.replace(out + ".tmp", out)
         r = elo_line(out)
         print(f">>> {name}: Elo {r[0]:+.1f} ±{r[1]:.1f} (W{r[2]['w']} D{r[2]['d']} L{r[2]['l']})", flush=True)
         return r
 
     stage("2/6 Đo trên tập val và đo tốc độ")
-    if not os.path.exists(f"{rd}/eval_offline.json"):
+    if not args.skip_offline and not os.path.exists(f"{rd}/eval_offline.json"):
         sh([py, "scripts/eval_offline.py", base, f"{new}@1", f"{new}@2", "--data", f"golden={args.golden}/val_*.parquet",
             "--out", f"{rd}/eval_offline.json"] + (["--data", f"hot={hot}/val_*.parquet"] if hot else []))
     # Đo lại mỗi lần chạy cell: runtime mới có thể là GPU khác. Trận đã đấu xong thì giữ nguyên
@@ -206,7 +230,8 @@ def main():
         report.append((tag, nodes, rows, rating_from_ladder(rows)))
 
     print(f"\n{'=' * 90}\nKẾT QUẢ G3\n{'=' * 90}")
-    for k, r in load_json(f"{rd}/eval_offline.json").items():
+    off = f"{rd}/eval_offline.json"
+    for k, r in (load_json(off) if os.path.exists(off) else {}).items():
         name, i = k.split("/")
         d, c = r["delta"], r["ci"]
         print(f"  {name:<7} nghĩ {i} vòng so với gốc: regret {d[0]:+.4f} ±{c[0]:.4f} | MAE value {d[1]:+.4f} ±{c[1]:.4f}  (âm = tốt hơn)")
