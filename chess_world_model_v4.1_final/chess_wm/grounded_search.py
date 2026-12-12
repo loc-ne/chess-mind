@@ -27,6 +27,12 @@ import numpy as np
 import torch
 
 from .action_space import MOVE_TO_ACTION_ID, NUM_ACTIONS
+from .features import build_features
+
+try:
+    from chess_wm_loader import PuctPool  # search bằng Rust (G3); thiếu thì dùng bản Python bên dưới
+except ImportError:
+    PuctPool = None
 
 # --------------------------------------------------------------------------------------------------
 # Mã hóa đầu vào nhanh (khớp 1-1 với dataset.encode_board_v4 cho sq_feats (64,19) và rule_feats (16,))
@@ -197,7 +203,14 @@ class GroundedPUCT:
         amp: bool = True,
         use_history: bool = True,
         leaf_logger=None,
+        rounds: int = 1,
+        wdl_mix: float = 0.0,
+        backend: str = "auto",
+        compile_model: str = "",
     ):
+        """rounds: số vòng Brain ở mọi nút. wdl_mix: value = (1 - mix) * HL-Gauss + mix * (W + D/2) của head WDL.
+        backend: auto (Rust nếu có) | rust | python. compile_model: mode của torch.compile cho phần
+        chạy GPU ("default" | "reduce-overhead"; "" = không), batch làm tròn lên lũy thừa 2. Gọi warmup() trước khi bấm giờ."""
         self.model = model
         self.device = device
         self.c_puct = c_puct
@@ -208,6 +221,21 @@ class GroundedPUCT:
         self.use_history = use_history
         self.cache: Dict[tuple, Tuple[float, np.ndarray]] = {}
         self.cache_size = cache_size
+        self.rounds = rounds
+        self.wdl_mix = wdl_mix
+        if wdl_mix > 0 and not getattr(model.cfg, "use_wdl", False):
+            raise ValueError("wdl_mix > 0 nhưng model không có head WDL")
+        if backend == "rust" and PuctPool is None:
+            raise RuntimeError("Thiếu PuctPool: build lại rust/chess_wm_loader (>= 4.3.0)")
+        self.pool = None
+        if backend != "python" and PuctPool is not None and leaf_logger is None:
+            self.pool = PuctPool(c_puct, fpu_reduction, self.vl_batch, cache_size, syzygy_path or None)
+        self.max_gpu_batch = 2048
+        self.fixed_batch = bool(compile_model)
+        self._net = self._forward
+        if compile_model:
+            kw = {"backend": "aot_eager"} if compile_model == "aot_eager" else {"mode": compile_model}  # aot_eager: để test
+            self._net = torch.compile(self._forward, dynamic=False, **kw)
         self.leaf_logger = leaf_logger  # có .sample() -> bool và __call__((fen, quiet, moves), value) — đo MAE lá
         self.tb = None
         if syzygy_path:
@@ -219,7 +247,80 @@ class GroundedPUCT:
             except Exception:
                 pass
 
+    def warmup(self):
+        """Chạy thử mọi kích thước batch mà một cây có thể gửi (torch.compile biên dịch xong trước khi bấm giờ)."""
+        n = 16
+        while True:
+            for _ in range(3):
+                self._evaluate_chunk({
+                    "aids": np.zeros((n, 1), np.int16), "board": np.zeros((n, 64), np.uint8), "castling": np.zeros((n, 4), np.uint8),
+                    "hist": np.zeros((n, 3), np.float32), "ep": np.full(n, 8, np.uint8), "check": np.zeros(n, np.uint8)})
+            if n >= self.vl_batch:
+                return
+            n *= 2
+
+    def clear_cache(self):
+        self.cache.clear()
+        if self.pool is not None:
+            self.pool.clear_cache()
+
     # ------------------------------------------------------------------ GPU
+    def _forward(self, sq_t, rule_t, hist_t):
+        """(value [B] ∈ [0,1], policy logits [B, 1858]) — fp32."""
+        z = self.model.encode(sq_t, rule_t)
+        pred = self.model.predict(z, history_feats=hist_t, include_policy_value=True, include_voc=False,
+                                  include_aux=False, rounds=self.rounds, include_wdl=self.wdl_mix > 0)
+        v = self.model.heads.value_head.expected_win_prob(pred["value_logits"]).float()
+        if self.wdl_mix > 0:
+            v = (1.0 - self.wdl_mix) * v + self.wdl_mix * self.model.heads.wdl_head.expected_score(pred["wdl_logits"])
+        return v, pred["policy_logits"].float()
+
+    def _evaluate_compact(self, d: dict):
+        """Chia nhỏ lượt GPU: nhiều ván song song có thể gom hàng chục nghìn lá một lần."""
+        n = d["board"].shape[0]
+        if n <= self.max_gpu_batch:
+            return self._evaluate_chunk(d)
+        parts = [self._evaluate_chunk({k: v[i:i + self.max_gpu_batch] for k, v in d.items()})
+                 for i in range(0, n, self.max_gpu_batch)]
+        return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+
+    @torch.inference_mode()
+    def _evaluate_chunk(self, d: dict):
+        """Lá từ PuctPool: trạng thái gọn -> (values [N], priors [N, L]) numpy float32. Cột thừa của priors = 0."""
+        dev = self.device
+        up = lambda k: torch.from_numpy(d[k]).to(dev, non_blocking=True)
+        n = d["board"].shape[0]
+        sq_t, rule_t = build_features(up("board"), up("castling"), up("ep"), up("check"))
+        hist_t = up("hist") if self.use_history else None
+        if self.fixed_batch:  # đệm lên lũy thừa 2: torch.compile chỉ phải biên dịch vài kích thước
+            m = max(16, 1 << (n - 1).bit_length())
+            pad = lambda x: None if x is None else torch.nn.functional.pad(x, (0, 0) * (x.ndim - 1) + (0, m - n))
+            sq_t, rule_t, hist_t = pad(sq_t), pad(rule_t), pad(hist_t)
+        with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
+            v, logits = self._net(sq_t, rule_t, hist_t)
+        aids = up("aids").long()
+        ok = aids >= 0
+        pri = torch.softmax((logits[:n].gather(1, aids.clamp(min=0)) / self.policy_temp).masked_fill(~ok, -1e9), -1)
+        return v[:n].float().cpu().numpy(), (pri * ok).cpu().numpy()
+
+    def _search_rust(self, trees: List["_Tree"], idx: List[int], nodes, deadline, t0, results):
+        pos = [(trees[i].board.root().fen(), [m.uci() for m in trees[i].board.move_stack]) for i in idx]
+        self.pool.start(pos, nodes)
+        while True:
+            d = self.pool.collect()
+            if d is None:
+                break
+            if d["board"].shape[0]:
+                self.pool.apply(*self._evaluate_compact(d))
+            if deadline is not None and time.time() >= deadline:
+                break
+        sec = time.time() - t0
+        for i, r in zip(idx, self.pool.results()):
+            st = SearchStats(seconds=sec, **{k: r[k] for k in ("nodes", "gpu_evals", "cache_hits", "tb_hits",
+                                                               "terminal_hits", "collisions", "depth_sum", "max_depth")})
+            results[i] = SearchResult(chess.Move.from_uci(r["move"]), r["q"], r["v_raw"], r["visits"], r["pv"], st,
+                                      raw_move=chess.Move.from_uci(r["raw_move"]))
+
     @torch.no_grad()
     def _evaluate(self, sq: np.ndarray, rule: np.ndarray, hist: np.ndarray, aids: List[np.ndarray]):
         """Trả (values [B], priors list[np.ndarray]) — priors softmax trên các nước hợp lệ."""
@@ -236,11 +337,8 @@ class GroundedPUCT:
         idx_t = torch.from_numpy(idx).to(self.device, non_blocking=True)
         valid_t = torch.from_numpy(valid).to(self.device, non_blocking=True)
         with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.amp):
-            z = self.model.encode(sq_t, rule_t)
-            pred = self.model.predict(z, history_feats=hist_t, include_policy_value=True, include_voc=False,
-                                      include_aux=False)
-        vals = self.model.heads.value_head.expected_win_prob(pred["value_logits"])
-        logits = pred["policy_logits"].float().gather(1, idx_t) / self.policy_temp
+            vals, logits_all = self._forward(sq_t, rule_t, hist_t)
+        logits = logits_all.gather(1, idx_t) / self.policy_temp
         pri = torch.softmax(logits.masked_fill(~valid_t, -1e9), dim=-1)
         vals_np = vals.float().cpu().numpy()
         pri_np = pri.cpu().numpy()
@@ -329,7 +427,14 @@ class GroundedPUCT:
                 continue
             sq, rule = encode_inputs_fast(b)
             rep = 1 if b.is_repetition(2) else 0
+            if self.pool is not None:
+                continue
             root_jobs.append((ti, legal, sq, rule, self._hist(b, rep), np.array([move_to_aid(m, b.turn == chess.BLACK) for m in legal])))
+        if self.pool is not None:
+            idx = [i for i, tr in enumerate(trees) if not tr.done]
+            if idx:
+                self._search_rust(trees, idx, nodes, deadline, t0, results)
+            return results
         if root_jobs:
             vals, pris = self._evaluate(
                 np.stack([j[2] for j in root_jobs]), np.stack([j[3] for j in root_jobs]),
@@ -385,7 +490,7 @@ class GroundedPUCT:
                     leaf.v = v
                     leaf.set_children(legal, p)
                     leaf.pending = False
-                    if ck is not None:
+                    if ck is not None and self.cache_size > 0:
                         if len(self.cache) >= self.cache_size:
                             self.cache.clear()
                         self.cache[ck] = (v, p)

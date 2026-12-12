@@ -362,7 +362,8 @@ def select_moves_batch(model, boards, reps, mode: str, device: torch.device, mct
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
         if mode == "0-search":
             z_0 = model.encode(sq_t, rule_t)
-            pred = model.predict(z_0, history_feats=hist, include_policy_value=True, include_voc=False, include_aux=False)
+            pred = model.predict(z_0, history_feats=hist, include_policy_value=True, include_voc=False, include_aux=False,
+                                 rounds=getattr(model, "play_rounds", 1))
             aids = pred["policy_logits"].float().masked_fill(~legal, -1e9).argmax(dim=-1).tolist()
         elif mode == "voc":
             out = model.infer_voc(sq_t, rule_t, legal, history_feats=hist)
@@ -722,7 +723,11 @@ def make_search(args, side: str, model, device):
     if args.leaf_dump and side == "a":
         logger = LeafDump(args.leaf_dump, args.leaf_dump_rate)
     srch = GroundedPUCT(model, device, c_puct=args.c_puct, fpu_reduction=args.fpu, vl_batch=args.vl_batch,
-                        policy_temp=args.policy_temp, syzygy_path=args.syzygy, leaf_logger=logger)
+                        policy_temp=args.policy_temp, syzygy_path=args.syzygy, leaf_logger=logger,
+                        rounds=getattr(args, f"rounds_{side}"), wdl_mix=getattr(args, f"wdl_mix_{side}"),
+                        backend=args.search_backend)
+    print(f"Search {side.upper()}: {'Rust' if srch.pool is not None else 'Python'} | Brain {srch.rounds} vòng | "
+          f"WDL mix {srch.wdl_mix} | {f'{nodes} nodes' if nodes else f'{movetime}s'}/nước", flush=True)
     return srch, {"nodes": nodes, "movetime": movetime, "stats": PuctStats()}
 
 
@@ -803,6 +808,12 @@ def main():
     p.add_argument("--fpu", type=float, default=0.15, help="FPU reduction (đơn vị xác suất thắng)")
     p.add_argument("--vl-batch", type=int, default=32, help="Số lá mỗi cây gom (virtual loss) trước mỗi lượt GPU")
     p.add_argument("--policy-temp", type=float, default=1.0, help="Nhiệt độ softmax của prior policy")
+    p.add_argument("--rounds-a", type=int, default=1, help="G3: số vòng suy nghĩ của Brain (puct và 0-search)")
+    p.add_argument("--rounds-b", type=int, default=1)
+    p.add_argument("--wdl-mix-a", type=float, default=0.0, help="G3: phần value lấy từ head Thắng/Hòa/Thua (0..1)")
+    p.add_argument("--wdl-mix-b", type=float, default=0.0)
+    p.add_argument("--search-backend", default="auto", choices=["auto", "rust", "python"],
+                   help="auto = Rust nếu đã build chess_wm_loader >= 4.3.0 (không cần --workers)")
     p.add_argument("--syzygy", type=str, default=None, help="Thư mục Syzygy (≤5 quân, scripts/download_syzygy.py)")
     p.add_argument("--parallel-games", type=int, default=0, help="Số ván chạy cùng lúc (0 = tất cả)")
     p.add_argument("--leaf-dump", type=str, default=None, help="JSONL: mẫu lá + thế gốc của bên A (puct) để đo MAE value")
@@ -841,6 +852,7 @@ def main():
         torch.set_num_threads(1)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model_a, arch_a = load_player(args.ckpt_a, args.arch_a, device, voc_json=args.voc_config_a)
+    model_a.play_rounds = args.rounds_a
     if args.stockfish_elo:
         import shutil
         args.stockfish_path = args.stockfish_path or shutil.which("stockfish") or "/usr/games/stockfish"
@@ -850,6 +862,7 @@ def main():
         _write_results(args)
         return
     model_b, arch_b = load_player(args.ckpt_b, args.arch_b, device, voc_json=args.voc_config_b)
+    model_b.play_rounds = args.rounds_b
     for arch, side in ((arch_a, "a"), (arch_b, "b")):
         if arch == "v3" and getattr(args, f"mode_{side}") != "0-search":
             print(f"Note: v3 model on side {side.upper()} supports only 0-search; using --mode-{side} 0-search")

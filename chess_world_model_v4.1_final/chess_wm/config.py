@@ -97,6 +97,10 @@ class WorldModelConfig:
     voc_max_depth: int = 6
     voc_prior_blend: float = 0.10
 
+    # G3: Brain lặp chung trọng số (1 = kiến trúc Phase 1) và head Thắng/Hòa/Thua
+    brain_rounds: int = 1
+    use_wdl: bool = False
+
     # Phase 2 RL Anchor Settings
     phase2_kl_coef: float = 0.05
     phase2_kl_target: float = 0.04     # Strict target window [0.02, 0.08]

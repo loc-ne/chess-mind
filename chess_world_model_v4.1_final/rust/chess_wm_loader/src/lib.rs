@@ -23,6 +23,8 @@ use std::collections::HashMap;
 use std::fs::File as StdFile;
 use std::sync::OnceLock;
 
+mod search;
+
 const NUM_ACTIONS: usize = 1858;
 const LEGAL_PACKED_BYTES: usize = 233;
 
@@ -117,6 +119,11 @@ fn uci_to_action_id(uci: &str, is_black: bool) -> Option<usize> {
     } else {
         0
     };
+    action_id(u, v, promo)
+}
+
+/// u, v đã ở góc nhìn bên đi; promo: 0 = thường/Hậu, 1 Mã, 2 Tượng, 3 Xe.
+fn action_id(u: u8, v: u8, promo: u8) -> Option<usize> {
     action_table().get(&(u, v, promo)).copied()
 }
 
@@ -724,5 +731,6 @@ fn load_row_group_v4<'py>(
 #[pymodule]
 fn chess_wm_loader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_row_group_v4, m)?)?;
+    m.add_class::<search::PuctPool>()?;
     Ok(())
 }

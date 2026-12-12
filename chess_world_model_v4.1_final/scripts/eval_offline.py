@@ -24,13 +24,13 @@ from chess_wm.dataset import ChessWorldModelParquetDataset  # noqa: E402
 
 
 @torch.no_grad()
-def score(model, batch, device) -> torch.Tensor:
+def score(model, batch, device, rounds: int = 1) -> torch.Tensor:
     """(B, 3): regret, |sai số value|, trùng PV1."""
     b = {k: batch[k].to(device) for k in ("legal_masks_packed", "soft_q_actions", "soft_q_win_probs", "soft_q_mask",
                                           "pv_actions", "eval_cp", "is_mate")}
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
         z = model.encode(batch["sq_feats_all"][:, 0].to(device), batch["rule_feats_all"][:, 0].to(device))
-        pred = model.predict(z, include_policy_value=True, include_voc=False, include_aux=False)
+        pred = model.predict(z, include_policy_value=True, include_voc=False, include_aux=False, rounds=rounds)
     legal = unpack_legal_mask_torch(b["legal_masks_packed"][:, 0]) > 0
     a = pred["policy_logits"].float().masked_fill(~legal, -1e9).argmax(-1)
     mask, p = b["soft_q_mask"].bool(), b["soft_q_win_probs"].float()
@@ -53,8 +53,10 @@ def main():
     ap.add_argument("--out", default=None, help="Ghi kết quả JSON")
     args = ap.parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    models = []
-    for c in args.ckpts:
+    models, rounds = [], []
+    for c in args.ckpts:  # "đường/dẫn.pt@2" = chạy Brain 2 vòng
+        c, _, r = c.partition("@")
+        rounds.append(int(r or 1))
         ck = torch.load(c, map_location="cpu", weights_only=False, mmap=True)
         m = ChessWorldModelV4(WorldModelConfig(**ck["cfg"]))
         m.load_state_dict(ck["model"])
@@ -67,7 +69,7 @@ def main():
         rows = [[] for _ in models]
         for batch in ds:
             for i, m in enumerate(models):
-                rows[i].append(score(m, batch, device))
+                rows[i].append(score(m, batch, device, rounds[i]))
         if not rows[0]:
             print(f"\n{name}: không đủ 1 batch, bỏ qua")
             continue

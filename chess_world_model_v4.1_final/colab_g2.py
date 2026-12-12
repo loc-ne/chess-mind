@@ -1,6 +1,6 @@
 # Colab cell: chạy TRỌN một vòng G2 (thu thế cờ -> Stockfish chấm -> tinh chỉnh -> đo) trên A100.
 #   %run /content/chess-mind/chess_world_model_v4.1_final/colab_g2.py
-# Chạy NỀN, log ở /content/g2.log: bấm dừng cell chỉ dừng việc xem log. Muốn dừng hẳn: !pkill -f g2_pipeline.py
+# Chạy NỀN, log ở /content/g2.log: bấm dừng cell chỉ dừng việc xem log. Muốn dừng hẳn: !pkill -f "[g]2_pipeline.py"
 # Runtime ngắt => chạy lại đúng cell này, mỗi giai đoạn tự tiếp tục từ dữ liệu đã lưu trên Drive.
 import os, shutil, subprocess, sys, time
 

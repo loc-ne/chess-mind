@@ -40,15 +40,33 @@ class ReasoningBrain(nn.Module):
         self.zero_gate = ZeroInitResidualGate(D, zero_init=cfg.zero_init_reasoning)
         self.out_norm = RMSNorm(D)
 
+        # G3 (spec §6.2): vòng r >= 2 chạy lại CÙNG các lớp trên, H <- H + tanh(alpha_r) * proj(norm(blocks(H + e_r))).
+        # alpha_r = 0 lúc đầu nên mọi vòng trùng khít model cũ ở bước 0.
+        extra = max(0, cfg.brain_rounds - 1)
+        if extra:
+            self.round_emb = nn.Parameter(torch.randn(extra, 1, 1, D) * 0.02)
+            self.round_alpha = nn.Parameter(torch.zeros(extra, 1, 1, D))
+
+    def _think(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.in_norm(x)
+        attn_bias = self.gab(h)
+        for blk in self.blocks:
+            h = blk(h, attn_bias)
+        return h
+
     def forward(
         self,
         z: torch.Tensor,
         history_feats: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        rounds: int = 1,
+        all_rounds: bool = False,
+    ):
         """
         Args:
             z:             (B, 72, D) physical latent state
             history_feats: optional (B, 3) [halfmove_clock/100, rep_1, rep_2] used in Phase 2 RL
+            rounds:        số vòng suy nghĩ (1..cfg.brain_rounds)
+            all_rounds:    True -> trả list trạng thái sau từng vòng (giám sát sâu)
         """
         if history_feats is not None:
             h_in = z.clone()
@@ -56,8 +74,12 @@ class ReasoningBrain(nn.Module):
         else:
             h_in = z
 
-        h = self.in_norm(h_in)
-        attn_bias = self.gab(h)
-        for blk in self.blocks:
-            h = blk(h, attn_bias)
-        return self.out_norm(self.zero_gate(z, h))
+        if not 1 <= rounds <= max(1, self.cfg.brain_rounds):
+            raise ValueError(f"rounds={rounds} ngoài 1..{self.cfg.brain_rounds}")
+        out = self.out_norm(self.zero_gate(z, self._think(h_in)))
+        states = [out]
+        for r in range(rounds - 1):
+            h = self._think(out + self.round_emb[r])
+            out = out + torch.tanh(self.round_alpha[r]) * self.zero_gate.proj(self.zero_gate.norm(h))
+            states.append(out)
+        return states if all_rounds else out

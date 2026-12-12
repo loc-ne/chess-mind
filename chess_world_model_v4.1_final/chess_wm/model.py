@@ -195,6 +195,27 @@ class HLGaussValueHead(nn.Module):
         return mean, torch.sqrt(var.clamp(min=1e-8))
 
 
+class WDLHead(nn.Module):
+    """G3 (spec §6.4): logit [thắng, hòa, thua] của bên đi. Phân biệt 'hòa chắc' với 'căng hai bên' ở cùng p = 0.5."""
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.attn_score = nn.Linear(d_model, 1, bias=False)
+        self.mlp = nn.Sequential(
+            nn.Linear(2 * d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, 3),
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        pooled = (z * F.softmax(self.attn_score(z), dim=1)).sum(dim=1)
+        return self.mlp(torch.cat([pooled, z[:, 64, :]], dim=-1))
+
+    @staticmethod
+    def expected_score(logits: torch.Tensor) -> torch.Tensor:
+        p = F.softmax(logits.float(), dim=-1)
+        return p[..., 0] + 0.5 * p[..., 1]
+
+
 class VoCVolatilityHead(nn.Module):
     """Learned VoC Risk/Cliff Predictor supervised purely by Multi-PV |V_PV1 - V_PV2|."""
     def __init__(self, d_model: int):
@@ -221,6 +242,8 @@ class PredictionHeads(nn.Module):
         self.policy_head = BilinearActionHead(D, d_proj=128)
         self.value_head = HLGaussValueHead(D, cfg.num_value_bins)
         self.voc_head = VoCVolatilityHead(D)
+        if cfg.use_wdl:
+            self.wdl_head = WDLHead(D)
 
         # Physical Grounding Heads (fed directly by Tier 1/2 physical latent Z)
         self.legal_head = BilinearActionHead(D, d_proj=64)
@@ -238,6 +261,7 @@ class PredictionHeads(nn.Module):
         include_policy_value: bool = True,
         include_voc: bool = False,
         include_aux: bool = True,
+        include_wdl: bool = False,
     ) -> Dict[str, torch.Tensor]:
         out: Dict[str, torch.Tensor] = {}
 
@@ -246,6 +270,8 @@ class PredictionHeads(nn.Module):
             if include_policy_value:
                 out["policy_logits"] = self.policy_head(zr[:, :64, :])
                 out["value_logits"] = self.value_head(zr)
+            if include_wdl:
+                out["wdl_logits"] = self.wdl_head(zr)
             if include_voc:
                 out["voc_vol_logit"] = self.voc_head(zr)
 
@@ -310,8 +336,9 @@ class ChessWorldModelV4(nn.Module):
         self,
         z_phys: torch.Tensor,
         history_feats: Optional[torch.Tensor] = None,
+        rounds: int = 1,
     ) -> torch.Tensor:
-        return self.reasoning(z_phys, history_feats=history_feats)
+        return self.reasoning(z_phys, history_feats=history_feats, rounds=rounds)
 
     def predict(
         self,
@@ -320,15 +347,28 @@ class ChessWorldModelV4(nn.Module):
         include_policy_value: bool = True,
         include_voc: bool = False,
         include_aux: bool = True,
+        rounds: int = 1,
+        include_wdl: bool = False,
     ) -> Dict[str, torch.Tensor]:
-        z_reason = self.reason(z_phys, history_feats=history_feats) if (include_policy_value or include_voc) else None
+        z_reason = (self.reason(z_phys, history_feats=history_feats, rounds=rounds)
+                    if (include_policy_value or include_voc) else None)
         return self.heads(
             z_phys,
             z_reason=z_reason,
             include_policy_value=include_policy_value,
             include_voc=include_voc,
             include_aux=include_aux,
+            include_wdl=include_wdl,
         )
+
+    def forward_play(self, sq_feats: torch.Tensor, rule_feats: torch.Tensor, rounds: int) -> Dict[str, torch.Tensor]:
+        """G3: policy/value/WDL trên bàn cờ THẬT sau từng vòng Brain (đúng đường mà search dùng, không qua Dynamics).
+        Mọi đầu ra có dạng (rounds, B, ...)."""
+        states = self.reasoning(self.encode(sq_feats, rule_feats), rounds=rounds, all_rounds=True)
+        z = torch.cat(states, 0)
+        out = self.heads(z, z_reason=z, include_policy_value=True, include_voc=False, include_aux=False,
+                         include_wdl=self.cfg.use_wdl)
+        return {k: v.view(rounds, sq_feats.shape[0], -1) for k, v in out.items()}
 
     def forward_phase1(
         self,

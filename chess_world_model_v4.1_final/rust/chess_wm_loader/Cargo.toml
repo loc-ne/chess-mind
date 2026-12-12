@@ -1,6 +1,6 @@
 [package]
 name = "chess_wm_loader"
-version = "4.1.1"
+version = "4.3.0"
 edition = "2021"
 description = "High-speed Rust PyO3 + Rayon Parquet DataLoader for Chess World Model v4.1 Final"
 
@@ -16,6 +16,7 @@ pyo3 = { version = "0.22", features = ["extension-module"] }
 rand = { version = "0.8", features = ["small_rng"] }
 rayon = "1.10"
 shakmaty = "0.27"
+shakmaty-syzygy = "0.25"
 
 [profile.release]
 opt-level = 3

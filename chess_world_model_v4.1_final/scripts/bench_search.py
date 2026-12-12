@@ -108,14 +108,14 @@ def main():
             for nodes in [int(x) for x in args.nodes.split(",") if x]:
                 srch = GroundedPUCT(model, device, vl_batch=vl, syzygy_path=args.syzygy)
                 srch.search(positions[:1], nodes=64)  # warmup
-                srch.cache.clear()
+                srch.clear_cache()
                 tot = SearchStats()
                 n_moves = 0
                 sync()
                 t = time.perf_counter()
                 for i in range(0, len(positions), n_trees):
                     group = positions[i:i + n_trees]
-                    srch.cache.clear()  # mỗi nhóm là thế cờ "mới" (không ăn cache của lần đo trước)
+                    srch.clear_cache()  # mỗi nhóm là thế cờ "mới" (không ăn cache của lần đo trước)
                     for rr in srch.search(group, nodes=nodes):
                         tot.merge(rr.stats)
                         n_moves += 1
