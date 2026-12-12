@@ -480,15 +480,19 @@ class GroundedPUCT:
         best = None
         try:
             for m in legal:
+                zeroing = board.is_zeroing(m)
                 board.push(m)
                 try:
                     if board.is_checkmate():
-                        key = (3, 0)
+                        key = (3, 0, 0)
                     else:
                         wdl = -self.tb.probe_wdl(board)
                         dtz = abs(self.tb.probe_dtz(board))
-                        # thắng: DTZ nhỏ nhất (chắc chắn thắng trong luật 50 nước); thua: kéo dài nhất
-                        key = (wdl, -dtz if wdl > 0 else dtz)
+                        # DTZ tính TẠI GỐC. Nước đẩy tốt/ăn quân chính là lần "về 0" nên = 1; DTZ của thế sau nó thuộc giai
+                        # đoạn kế và thường lớn. So thẳng DTZ thế con thì Vua đi qua lại mãi thay vì phong hậu => hòa lặp.
+                        d = 1 if zeroing else dtz + 1
+                        # thắng: DTZ giảm đều nên không thể lặp thế; thua: kéo dài nhất
+                        key = (wdl, -d, -dtz) if wdl > 0 else (wdl, d, dtz)
                 finally:
                     board.pop()
                 if best is None or key > best[0]:
