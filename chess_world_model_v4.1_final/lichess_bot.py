@@ -38,8 +38,11 @@ def speed_of(limit: int, inc: int) -> str:
     return "bullet" if t < 180 else "blitz" if t < 480 else "rapid" if t < 1500 else "classical"
 
 
-def think_time(clock: float, inc: float, ply: int, max_think: float) -> float:
+def think_time(clock: float, inc: float, ply: int, max_think: float, lag: float = 0.3) -> float:
     """Số giây nghĩ cho một nước: chia đồng hồ cho số nước còn lại dự kiến, cộng phần lớn giây cộng thêm, chừa độ trễ mạng."""
+    if inc < 1:  # không có giây cộng: mọi nước đều mất thêm độ trễ, phải để dành cho cả ván dài
+        left = max(35.0, 65.0 - ply / 4.0)
+        return max(0.03, min(clock / left - lag, max_think))
     left = max(18.0, 42.0 - ply / 4.0)
     t = clock / left + 0.75 * inc
     return max(0.05, min(t, max_think, 0.2 * clock, clock - 1.5))
@@ -165,6 +168,7 @@ class Bot:
         self.next_challenge = 0.0
         self.stop = False
         self.t0 = time.time()
+        self.lag = 0.3                  # giây mất thêm mỗi nước (mạng), đo từ lệnh gửi nước
         self.score = [0, 0, 0]
 
     # ---------------------------------------------------------------- tài khoản
@@ -248,7 +252,7 @@ class Bot:
             reason = "standard"
         elif tc.get("type") != "clock":
             reason = "timeControl"
-        elif tc["limit"] < 60 or (tc["limit"] < 180 and tc["increment"] == 0):  # không có giây cộng thì thua vì độ trễ mạng
+        elif tc["limit"] < 60:
             reason = "tooFast"
         elif tc["limit"] > 1800:
             reason = "tooSlow"
@@ -362,13 +366,15 @@ class Bot:
             return
         ms = lambda k: state[k] / 1000.0
         me, inc = (ms("wtime"), ms("winc")) if white else (ms("btime"), ms("binc"))
-        r = self.engine.search(board, think_time(me, inc, board.ply(), self.args.max_think))
+        r = self.engine.search(board, think_time(me, inc, board.ply(), self.args.max_think, self.lag))
         if state.get("bdraw" if white else "wdraw") and r.root_q <= 0.5:
             code, _ = self.api.call("POST", f"/api/bot/game/{gid}/draw/yes", tries=1, wait=False)
             if code == 200:
                 log(f"[{gid}] nhận hòa")
                 return
+        t = time.time()
         code, res = self.api.call("POST", f"/api/bot/game/{gid}/move/{r.move.uci()}")
+        self.lag = 0.8 * self.lag + 0.2 * min(1.0, time.time() - t + 0.05)
         log(f"[{gid}] {board.fullmove_number}{'.' if white else '...'}{board.san(r.move)} | điểm {r.root_q:.2f} | "
             f"{r.stats.nodes} nodes | đồng hồ {me:.0f}s" + ("" if code == 200 else f" | LỖI gửi nước {code} {res}"))
 
