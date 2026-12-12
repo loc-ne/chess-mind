@@ -1,0 +1,385 @@
+"""
+Bot Lichess cho v4.1 / G3: tự thách đấu các BOT khác (ván tính điểm) và nhận lời thách đấu, mỗi lúc một ván.
+
+Chuẩn bị (một lần):
+  1. Token tại https://lichess.org/account/oauth/token/create với 2 quyền: "Play games with the bot API" (bot:play)
+     và "Create, accept, decline challenges" (challenge:write).
+  2. Token để trong biến môi trường, KHÔNG ghi vào file hay gửi cho ai:
+       PowerShell:  $env:LICHESS_TOKEN = Read-Host "Token" -MaskInput
+       Colab:       import os, getpass; os.environ["LICHESS_TOKEN"] = getpass.getpass("Token: ")
+  3. Nâng tài khoản lên BOT nếu chưa (không đảo ngược được):  python lichess_bot.py --upgrade
+
+Chạy:  python lichess_bot.py --ckpt model.pt [--tc 300+3] [--syzygy DIR] [--rounds 2 --wdl-mix 0.5]
+Ctrl+C một lần: chơi nốt ván đang dở rồi thoát. Hai lần: thoát ngay (ván dở sẽ thua vì hết giờ nếu không chạy lại).
+"""
+from __future__ import annotations
+import argparse
+import json
+import os
+import random
+import sys
+import threading
+import time
+
+import chess
+import requests
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def speed_of(limit: int, inc: int) -> str:
+    """Nhóm điểm của Lichess theo thời lượng ước tính (giây) = limit + 40 * inc."""
+    t = limit + 40 * inc
+    return "bullet" if t < 180 else "blitz" if t < 480 else "rapid" if t < 1500 else "classical"
+
+
+def think_time(clock: float, inc: float, ply: int, max_think: float) -> float:
+    """Số giây nghĩ cho một nước: chia đồng hồ cho số nước còn lại dự kiến, cộng phần lớn giây cộng thêm, chừa độ trễ mạng."""
+    left = max(18.0, 42.0 - ply / 4.0)
+    t = clock / left + 0.75 * inc
+    return max(0.05, min(t, max_think, 0.2 * clock, clock - 1.5))
+
+
+class Lichess:
+    """Gọi API. Bị 429 thì mọi lệnh cùng chờ, đúng quy định của Lichess."""
+
+    def __init__(self, token: str, base: str):
+        self.base, self.local = base.rstrip("/"), threading.local()
+        self.headers = {"Authorization": f"Bearer {token}", "User-Agent": "chess-bot"}
+        self.blocked_until = 0.0
+
+    def _s(self):
+        if not hasattr(self.local, "s"):
+            self.local.s = requests.Session()
+            self.local.s.headers.update(self.headers)
+        return self.local.s
+
+    def call(self, method: str, path: str, data=None, tries: int = 4, wait: bool = True):
+        """(status, dữ liệu JSON). status 0 = lỗi mạng sau mọi lần thử. wait=False: không chờ khi đang bị 429."""
+        for k in range(tries):
+            pause = self.blocked_until - time.time()
+            if pause > 0:
+                if not wait:
+                    return 429, {}
+                time.sleep(pause)
+            try:
+                r = self._s().request(method, self.base + path, data=data, timeout=15)
+            except requests.RequestException:
+                time.sleep(0.5 * 2 ** k)
+                continue
+            try:
+                body = r.json()
+            except ValueError:
+                body = {}
+            if r.status_code == 429:
+                rl = body.get("ratelimit") if isinstance(body, dict) else None
+                sec = max(60, int((rl or {}).get("seconds", 60)))
+                if path.startswith("/api/challenge"):  # hạn mức riêng của việc thách đấu: không chặn việc đi quân
+                    return 429, {"seconds": sec}
+                self.blocked_until = time.time() + 60
+                log("Lichess báo gọi quá nhanh, chờ 60 giây")
+                continue
+            if r.status_code >= 500:
+                time.sleep(0.5 * 2 ** k)
+                continue
+            return r.status_code, body
+        return 0, {}
+
+    def stream(self, path: str):
+        """Luồng ndjson. Dòng trống (Lichess gửi mỗi vài giây) => None. Quá 30 giây im lặng => lỗi để nối lại."""
+        with requests.get(self.base + path, headers=self.headers, stream=True, timeout=(15, 30)) as r:
+            if r.status_code == 429:
+                self.blocked_until = time.time() + 60
+            r.raise_for_status()
+            for line in r.iter_lines(chunk_size=1):
+                yield json.loads(line) if line else None
+
+
+class Engine:
+    def __init__(self, args):
+        import torch
+        from chess_wm import ChessWorldModelV4, WorldModelConfig
+        from chess_wm.grounded_search import GroundedPUCT
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        ck = torch.load(args.ckpt, map_location="cpu", weights_only=False, mmap=True)
+        model = ChessWorldModelV4(WorldModelConfig(**ck["cfg"]))
+        model.load_state_dict(ck["model"])
+        model.to(dev).eval()
+        self.s = GroundedPUCT(model, dev, vl_batch=args.vl_batch, syzygy_path=args.syzygy, rounds=args.rounds, wdl_mix=args.wdl_mix)
+        self.search(chess.Board(), 1.0)  # làm nóng GPU
+        r = self.search(chess.Board(), 1.0)
+        log(f"Model sẵn sàng trên {dev} | search {'Rust' if self.s.pool is not None else 'Python'} | "
+            f"{r.stats.nodes / max(r.stats.seconds, 1e-6):.0f} nodes/s")
+
+    def search(self, board: chess.Board, seconds: float):
+        return self.s.search([board], movetime=seconds)[0]
+
+
+class Bot:
+    def __init__(self, api: Lichess, engine, args):
+        self.api, self.engine, self.args = api, engine, args
+        self.limit, self.inc = (int(x) for x in args.tc.split("+"))
+        self.speed = speed_of(self.limit, self.inc)
+        self.me = ""
+        self.lock = threading.Lock()
+        self.games = {}                 # game_id -> thread
+        self.avoid = {}                 # bot -> thời điểm được thách lại
+        self.pending = None             # (challenge_id, tên, hạn chờ)
+        self.declined = set()
+        self.answered = set()           # lời thách đã thành ván / bị từ chối (sự kiện có thể tới trước phản hồi của lệnh thách)
+        self.next_challenge = 0.0
+        self.stop = False
+        self.score = [0, 0, 0]
+
+    # ---------------------------------------------------------------- tài khoản
+    def account(self) -> dict:
+        code, me = self.api.call("GET", "/api/account")
+        if code != 200:
+            raise SystemExit(f"LỖI: không đăng nhập được (mã {code}). Token sai, đã bị thu hồi hoặc thiếu quyền.")
+        return me
+
+    def rating(self) -> int:
+        return int(self.account().get("perfs", {}).get(self.speed, {}).get("rating", 1500))
+
+    # ---------------------------------------------------------------- vòng chính
+    def run(self):
+        me = self.account()
+        self.me = me["id"]
+        if me.get("title") != "BOT":
+            raise SystemExit(f"LỖI: {self.me} chưa phải tài khoản BOT. Chạy: python lichess_bot.py --upgrade")
+        log(f"Đăng nhập: {self.me} | {self.speed} {self.args.tc} | điểm hiện tại {self.rating()}")
+        threading.Thread(target=self.events, daemon=True).start()
+        while True:
+            try:
+                time.sleep(1)
+                done = self.args.max_games and sum(self.score) >= self.args.max_games
+                with self.lock:
+                    self.games = {g: t for g, t in self.games.items() if t.is_alive()}
+                    busy = bool(self.games)
+                if (self.stop or done) and not busy:
+                    break
+                if not busy and not self.stop and not done and not self.args.no_challenge:
+                    self.matchmake()
+            except KeyboardInterrupt:
+                if self.stop:
+                    raise SystemExit("Thoát ngay.")
+                self.stop = True
+                log("Sẽ thoát sau khi xong ván đang chơi (Ctrl+C lần nữa để thoát ngay)")
+        self.cancel_pending()
+        log(f"Nghỉ. Thắng {self.score[0]}, hòa {self.score[1]}, thua {self.score[2]}")
+
+    def events(self):
+        while True:
+            try:
+                for ev in self.api.stream("/api/stream/event"):
+                    if ev:
+                        self.on_event(ev)
+            except (requests.RequestException, ValueError) as e:
+                log(f"Mất luồng sự kiện ({type(e).__name__}), nối lại")
+            time.sleep(max(3.0, self.api.blocked_until - time.time()))
+
+    def on_event(self, ev: dict):
+        kind = ev.get("type")
+        if kind == "challenge":
+            self.on_challenge(ev["challenge"])
+        elif kind == "challengeDeclined":
+            ch = ev["challenge"]
+            self.declined.add(ch["id"])
+            self.answered.add(ch["id"])
+            if self.pending and ch["id"] == self.pending[0]:
+                log(f"{self.pending[1]} từ chối: {ch.get('declineReason', '')}")
+                self.avoid[self.pending[1].lower()] = time.time() + 6 * 3600
+                self.pending = None
+        elif kind == "gameStart":
+            gid = ev["game"].get("gameId") or ev["game"]["id"]
+            self.answered.add(gid)
+            with self.lock:
+                if gid not in self.games:
+                    t = threading.Thread(target=self.play, args=(gid,), daemon=True)
+                    self.games[gid] = t
+                    self.pending = None
+                    t.start()
+
+    # ---------------------------------------------------------------- thách đấu
+    def on_challenge(self, ch: dict):
+        who = ch.get("challenger") or {}
+        if who.get("id") == self.me:
+            return
+        tc = ch.get("timeControl") or {}
+        reason = None
+        if ch["variant"]["key"] != "standard":
+            reason = "standard"
+        elif tc.get("type") != "clock":
+            reason = "timeControl"
+        elif tc["limit"] < 60:
+            reason = "tooFast"
+        elif tc["limit"] > 1800:
+            reason = "tooSlow"
+        elif who.get("title") != "BOT" and self.args.bots_only:
+            reason = "onlyBot"
+        elif self.games or self.stop:
+            reason = "later"
+        if reason:
+            self.api.call("POST", f"/api/challenge/{ch['id']}/decline", {"reason": reason})
+            return
+        self.cancel_pending()
+        log(f"Nhận lời {who.get('name')} ({who.get('rating')}) {tc.get('show')}")
+        self.api.call("POST", f"/api/challenge/{ch['id']}/accept")
+
+    def cancel_pending(self):
+        p, self.pending = self.pending, None
+        if p:
+            self.api.call("POST", f"/api/challenge/{p[0]}/cancel", tries=1)
+
+    def matchmake(self):
+        now = time.time()
+        if self.pending:
+            if now > self.pending[2]:
+                log(f"{self.pending[1]} không trả lời")
+                self.avoid[self.pending[1].lower()] = now + 2 * 3600
+                self.cancel_pending()
+            return
+        if now < self.next_challenge:
+            return
+        self.next_challenge = now + self.args.challenge_every
+        mine = self.rating()
+        bots = []
+        try:
+            for b in self.api.stream("/api/bot/online?nb=300"):
+                if not b or b["id"] == self.me or b.get("tosViolation") or b.get("disabled"):
+                    continue
+                perf = b.get("perfs", {}).get(self.speed, {})
+                r = perf.get("rating", 0)
+                if perf.get("games", 0) >= 20 and abs(r - mine) <= self.args.range and self.avoid.get(b["id"], 0) < now:
+                    bots.append((b["username"], r))
+        except (requests.RequestException, ValueError) as e:
+            log(f"Không lấy được danh sách bot ({type(e).__name__})")
+            return
+        if not bots:
+            log(f"Không có bot nào quanh {mine} ± {self.args.range} đang rảnh, thử lại sau 5 phút")
+            self.next_challenge = now + 300
+            return
+        name, r = random.choice(bots)
+        code, res = self.api.call("POST", f"/api/challenge/{name}", {
+            "rated": "false" if self.args.casual else "true", "clock.limit": self.limit, "clock.increment": self.inc,
+            "color": "random", "variant": "standard"}, tries=1)
+        if code == 200:
+            log(f"Thách đấu {name} ({r}); mình {mine}")
+            self.pending = ((res.get("challenge") or res)["id"], name, now + 40)
+            if self.pending[0] in self.declined:
+                self.avoid[name.lower()] = now + 6 * 3600
+            if self.pending[0] in self.answered:
+                self.pending = None
+        elif code == 429:
+            self.next_challenge = now + res["seconds"]
+            log(f"Hết lượt thách đấu tạm thời, chờ {res['seconds'] // 60} phút (vẫn nhận lời thách đấu)")
+        else:
+            self.avoid[name.lower()] = now + 24 * 3600
+            log(f"Không thách được {name} (mã {code}): {str(res.get('error', ''))[:150]}")
+            if code in (401, 403):
+                raise SystemExit("LỖI: token thiếu quyền challenge:write. Tạo token mới có cả 2 quyền (xem đầu file).")
+
+    # ---------------------------------------------------------------- chơi
+    def play(self, gid: str):
+        white, opp, finished, failed = True, "?", False, 0
+        while not finished:
+            try:
+                for ev in self.api.stream(f"/api/bot/game/stream/{gid}"):
+                    if not ev or ev["type"] not in ("gameFull", "gameState"):
+                        continue
+                    failed = 0
+                    if ev["type"] == "gameFull":
+                        white = ev["white"].get("id") == self.me
+                        o = ev["black" if white else "white"]
+                        if opp == "?":
+                            opp = f"{o.get('name', o.get('aiLevel', '?'))} ({o.get('rating', '?')})"
+                            log(f"[{gid}] {'Trắng' if white else 'Đen'} gặp {opp}  https://lichess.org/{gid}")
+                        state = ev["state"]
+                    else:
+                        state = ev
+                    if state["status"] not in ("created", "started"):
+                        finished = True
+                        self.finish(gid, opp, white, state)
+                        break
+                    self.move(gid, white, state)
+            except (requests.RequestException, ValueError) as e:
+                failed += 1
+                log(f"[{gid}] mất kết nối ({type(e).__name__}), nối lại")
+                if failed > 30:
+                    log(f"[{gid}] bỏ ván sau 30 lần nối hỏng")
+                    return
+            except Exception as e:  # lỗi lạ trong search không được làm chết ván: nối lại sẽ nhận lại thế cờ
+                failed += 1
+                log(f"[{gid}] lỗi {type(e).__name__}: {e}")
+                if failed > 5:
+                    self.api.call("POST", f"/api/bot/game/{gid}/resign")
+                    return
+            if not finished:
+                time.sleep(1)
+
+    def move(self, gid: str, white: bool, state: dict):
+        board = chess.Board()
+        for u in state["moves"].split():
+            board.push_uci(u)
+        if (board.turn == chess.WHITE) != white or board.is_game_over():
+            return
+        ms = lambda k: state[k] / 1000.0
+        me, inc = (ms("wtime"), ms("winc")) if white else (ms("btime"), ms("binc"))
+        r = self.engine.search(board, think_time(me, inc, board.ply(), self.args.max_think))
+        if state.get("bdraw" if white else "wdraw") and r.root_q <= 0.5:
+            code, _ = self.api.call("POST", f"/api/bot/game/{gid}/draw/yes", tries=1, wait=False)
+            if code == 200:
+                log(f"[{gid}] nhận hòa")
+                return
+        code, res = self.api.call("POST", f"/api/bot/game/{gid}/move/{r.move.uci()}")
+        log(f"[{gid}] {board.fullmove_number}{'.' if white else '...'}{board.san(r.move)} | điểm {r.root_q:.2f} | "
+            f"{r.stats.nodes} nodes | đồng hồ {me:.0f}s" + ("" if code == 200 else f" | LỖI gửi nước {code} {res}"))
+
+    def finish(self, gid: str, opp: str, white: bool, state: dict):
+        w = state.get("winner")
+        if state["status"] == "aborted":
+            log(f"[{gid}] ván bị hủy")
+        else:
+            k = 1 if w is None else 0 if (w == "white") == white else 2
+            self.score[k] += 1
+            log(f"[{gid}] {('THẮNG', 'HÒA', 'THUA')[k]} {opp} ({state['status']}) | tổng {self.score[0]}-{self.score[1]}-{self.score[2]}")
+        self.next_challenge = max(self.next_challenge, time.time() + 5)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt")
+    ap.add_argument("--upgrade", action="store_true", help="Nâng tài khoản lên BOT (không đảo ngược được)")
+    ap.add_argument("--tc", default="300+3", help="Đồng hồ khi đi thách đấu: giây+giây cộng")
+    ap.add_argument("--range", type=int, default=250, help="Chỉ thách bot có điểm trong khoảng này quanh mình")
+    ap.add_argument("--challenge-every", type=float, default=60, help="Giây tối thiểu giữa hai lần thách đấu")
+    ap.add_argument("--no-challenge", action="store_true", help="Chỉ ngồi chờ người khác thách")
+    ap.add_argument("--bots-only", action="store_true", help="Từ chối người thật")
+    ap.add_argument("--casual", action="store_true", help="Ván không tính điểm")
+    ap.add_argument("--max-games", type=int, default=0, help="0 = chơi tới khi bấm Ctrl+C")
+    ap.add_argument("--max-think", type=float, default=30.0)
+    ap.add_argument("--rounds", type=int, default=1)
+    ap.add_argument("--wdl-mix", type=float, default=0.0)
+    ap.add_argument("--vl-batch", type=int, default=32)
+    ap.add_argument("--syzygy", default=None)
+    ap.add_argument("--api", default="https://lichess.org", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+    token = os.environ.get("LICHESS_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("Thiếu biến môi trường LICHESS_TOKEN (xem hướng dẫn đầu file)")
+    api = Lichess(token, args.api)
+    if args.upgrade:
+        print(*api.call("POST", "/api/bot/account/upgrade", tries=1))
+        return
+    if not args.ckpt:
+        raise SystemExit("Cần --ckpt")
+    Bot(api, Engine(args), args).run()
+
+
+if __name__ == "__main__":
+    main()
