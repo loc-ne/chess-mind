@@ -128,7 +128,7 @@ def main():
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     p = subprocess.Popen([sys.executable, "-u", "lichess_bot.py", "--ckpt", sys.argv[1], "--api", f"http://127.0.0.1:{srv.server_port}",
-                          "--max-games", "2", "--challenge-every", "1", "--range", "300"], cwd=CODE, text=True, encoding="utf-8",
+                          "--max-games", "2", "--tc", "300+3,180+2", "--challenge-every", "1", "--range", "300"], cwd=CODE, text=True, encoding="utf-8",
                          env={**os.environ, "LICHESS_TOKEN": "test"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     threading.Timer(240, p.kill).start()
     lines = []
@@ -142,7 +142,7 @@ def main():
     assert S["cut"] == 1 and "LỖI gửi" not in text
     assert "/api/challenge/TooStrong" not in posts and "/api/challenge/me" not in posts
     assert ("/api/challenge/hum/decline", "reason=later") in S["log"]
-    assert any("rated=true" in b and "clock.limit=300" in b for _, b in S["log"])
+    assert any("rated=true" in b and ("clock.limit=300" in b or "clock.limit=180" in b) for _, b in S["log"])
     print("PASS", flush=True)
     os._exit(0)
 

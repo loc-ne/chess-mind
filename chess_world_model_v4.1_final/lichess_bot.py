@@ -156,8 +156,8 @@ class Engine:
 class Bot:
     def __init__(self, api: Lichess, engine, args):
         self.api, self.engine, self.args = api, engine, args
-        self.limit, self.inc = (int(x) for x in args.tc.split("+"))
-        self.speed = speed_of(self.limit, self.inc)
+        self.tcs = [tuple(int(x) for x in tc.split("+")) for tc in args.tc.split(",")]
+        self.pick_tc()
         self.me = ""
         self.lock = threading.Lock()
         self.games = {}                 # game_id -> thread
@@ -170,6 +170,10 @@ class Bot:
         self.t0 = time.time()
         self.lag = 0.3                  # giây mất thêm mỗi nước (mạng), đo từ lệnh gửi nước
         self.score = [0, 0, 0]
+
+    def pick_tc(self):
+        self.limit, self.inc = random.choice(self.tcs)
+        self.speed = speed_of(self.limit, self.inc)
 
     # ---------------------------------------------------------------- tài khoản
     def account(self) -> dict:
@@ -283,6 +287,7 @@ class Bot:
         if now < self.next_challenge:
             return
         self.next_challenge = now + self.args.challenge_every
+        self.pick_tc()
         mine = self.rating()
         bots = []
         try:
@@ -305,7 +310,7 @@ class Bot:
             "rated": "false" if self.args.casual else "true", "clock.limit": self.limit, "clock.increment": self.inc,
             "color": "random", "variant": "standard"}, tries=1)
         if code == 200:
-            log(f"Thách đấu {name} ({r}); mình {mine}")
+            log(f"Thách đấu {name} ({r}) {self.speed} {self.limit}+{self.inc}; mình {mine}")
             self.pending = ((res.get("challenge") or res)["id"], name, now + 40)
             if self.pending[0] in self.declined:
                 self.avoid[name.lower()] = now + 6 * 3600
@@ -393,7 +398,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt")
     ap.add_argument("--upgrade", action="store_true", help="Nâng tài khoản lên BOT (không đảo ngược được)")
-    ap.add_argument("--tc", default="300+3", help="Đồng hồ khi đi thách đấu: giây+giây cộng")
+    ap.add_argument("--tc", default="300+3", help="Đồng hồ khi đi thách đấu: giây+giây cộng; nhiều loại cách nhau dấu phẩy => bốc ngẫu nhiên")
     ap.add_argument("--range", type=int, default=250, help="Chỉ thách bot có điểm trong khoảng này quanh mình")
     ap.add_argument("--challenge-every", type=float, default=60, help="Giây tối thiểu giữa hai lần thách đấu")
     ap.add_argument("--no-challenge", action="store_true", help="Chỉ ngồi chờ người khác thách")
