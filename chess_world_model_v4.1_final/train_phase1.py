@@ -30,10 +30,11 @@ from chess_wm import (
     ChessWorldModelV4,
     EMAEncoder,
     Phase1LossV4,
+    WorldModelConfig,
     cp_to_win_prob,
     get_config,
 )
-from chess_wm.dataset import ChessWorldModelParquetDataset, HAS_RUST_LOADER
+from chess_wm.dataset import ChessWorldModelParquetDataset, HAS_RUST_LOADER, MixedParquetDataset
 from chess_wm.losses import sample_brain_picks, regret_target
 
 
@@ -48,6 +49,14 @@ def parse_args():
     p.add_argument("--out-dir", type=str, default="./checkpoints_v4.1")
     p.add_argument("--resume", type=str, default=None, help="Đường dẫn ckpt, hoặc 'auto' = <out-dir>/ckpt_latest.pt nếu có")
     p.add_argument("--reset-optim", action="store_true")
+    # --- G2: tinh chỉnh từ một checkpoint với dữ liệu nóng trộn vào golden ---
+    p.add_argument("--init-from", type=str, default=None,
+                   help="Bắt đầu lượt train MỚI (step 0, lịch LR mới) từ trọng số + EMA + moment Adam của checkpoint này. "
+                        "Bị bỏ qua nếu --resume đã nạp được checkpoint của chính lượt này")
+    p.add_argument("--hot-parquet", type=str, default=None, help="Parquet dữ liệu nóng (glob), trộn vào mỗi batch")
+    p.add_argument("--hot-frac", type=float, default=0.25, help="Tỉ lệ mẫu nóng trong mỗi batch")
+    p.add_argument("--hot-val-parquet", type=str, default=None, help="Val riêng từ các ván nóng không train")
+    p.add_argument("--val-at-start", action="store_true", help="Đo val trước step đầu tiên (mốc so sánh)")
     p.add_argument("--rewarm-steps", type=int, default=500,
                    help="Sau resume, nếu LR theo lịch cao hơn hẳn LR lúc lưu (vd train thêm epoch sau khi cosine đã "
                         "về min), tăng dần LR trong N step thay vì nhảy vọt")
@@ -329,13 +338,19 @@ def main():
 
     eff_world = world_size if is_ddp else 1
     n_train_rows = count_rows(args.train_parquet)
-    steps_per_epoch = max(1, n_train_rows // (args.batch_size * args.grad_accum * eff_world))
+    hot_bs = 0
+    if args.hot_parquet:
+        hot_bs = max(1, min(args.batch_size - 1, round(args.batch_size * args.hot_frac)))
+    golden_bs = args.batch_size - hot_bs  # epoch tính theo golden; tập nóng lặp lại vô hạn
+    steps_per_epoch = max(1, n_train_rows // (golden_bs * args.grad_accum * eff_world))
     if args.total_steps is None:
         args.total_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
     if is_main:
         print(f"Train rows: {n_train_rows:,} | steps/epoch: {steps_per_epoch:,} | total_steps (lịch LR): {args.total_steps:,}")
 
     cfg = get_config(args.preset)
+    if args.init_from:  # kiến trúc theo đúng checkpoint gốc, không theo --preset
+        cfg = WorldModelConfig(**torch.load(args.init_from, map_location="cpu", mmap=True, weights_only=False)["cfg"])
     cfg.rollout_k = args.rollout_k
     cfg.offpv_k = args.offpv_k
 
@@ -387,6 +402,19 @@ def main():
             start_epoch = int(ckpt["epoch"])
         if is_main:
             print(f"Resume từ {args.resume} @ step {global_step} (epoch {start_epoch})")
+    elif args.init_from:
+        ckpt = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        ema_enc.load_state_dict(ckpt["ema_encoder"])
+        if not args.reset_optim and "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])  # giữ moment Adam: không cần warmup dài
+        if is_main:
+            print(f"Khởi tạo từ {args.init_from} (step gốc {ckpt.get('step', '?')}); lượt train mới từ step 0")
+        del ckpt
+    if args.max_steps > 0 and global_step >= args.max_steps:
+        if is_main:
+            print(f"Checkpoint đã ở step {global_step} >= --max-steps {args.max_steps}: không còn gì để train.")
+        return
     resume_step = global_step
     lr_at_resume = optimizer.param_groups[0]["lr"] if global_step > 0 else None
     if args.skip_steps < 0:
@@ -411,7 +439,7 @@ def main():
 
     train_ds = ChessWorldModelParquetDataset(
         args.train_parquet,
-        batch_size=args.batch_size,
+        batch_size=golden_bs,
         rollout_k=cfg.rollout_k,
         offpv_k=cfg.offpv_k,
         max_soft_q=cfg.max_soft_q_moves,
@@ -422,9 +450,27 @@ def main():
         world_size=world_size if is_ddp else 1,
         skip_batches=skip_batches_per_rank,
     )
+    if hot_bs > 0:
+        hot_ds = ChessWorldModelParquetDataset(
+            args.hot_parquet, batch_size=hot_bs, rollout_k=cfg.rollout_k, offpv_k=cfg.offpv_k,
+            max_soft_q=cfg.max_soft_q_moves, shuffle_row_groups=True, seed=args.seed + 1, use_rust=use_rust,
+            shard_by_worker=False,
+        )
+        train_ds = MixedParquetDataset(train_ds, hot_ds, hot_seed=global_step)  # resume: thứ tự nóng mới
+        if is_main:
+            n_hot = count_rows(args.hot_parquet)
+            passes = args.total_steps * args.grad_accum * eff_world * hot_bs / max(1, n_hot)
+            print(f"Dữ liệu nóng: {n_hot:,} mẫu | mỗi batch {golden_bs} golden + {hot_bs} nóng | ~{passes:.1f} lượt nóng")
     train_loader = DataLoader(train_ds, batch_size=None, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
 
     val_loader = None
+    hot_val_loader = None
+    if is_main and args.hot_val_parquet:
+        hot_val_ds = ChessWorldModelParquetDataset(
+            args.hot_val_parquet, batch_size=args.batch_size, rollout_k=cfg.rollout_k, offpv_k=cfg.offpv_k,
+            max_soft_q=cfg.max_soft_q_moves, shuffle_row_groups=False, use_rust=use_rust, max_batches=args.val_batches,
+        )
+        hot_val_loader = DataLoader(hot_val_ds, batch_size=None, num_workers=1, pin_memory=(device.type == "cuda"))
     if is_main:
         val_ds = ChessWorldModelParquetDataset(
             args.val_parquet,
@@ -442,6 +488,30 @@ def main():
     log_path = os.path.join(args.out_dir, "train_log.jsonl")
     model.train()
     optimizer.zero_grad(set_to_none=True)
+
+    def run_val(step: int):
+        for tag, loader in (("VAL", val_loader), ("VAL-NÓNG", hot_val_loader)):
+            if loader is None:
+                continue
+            vm = evaluate(
+                unwrap_model(model), ema_enc, criterion, loader,
+                device, amp_dtype, use_amp, cfg.rollout_k, args.val_batches,
+            )
+            k_key = f"val_exact_board_t{cfg.rollout_k}"
+            print(
+                f"  >>> {tag} @ Step {step}: tot={vm.get('val_total',0):.3f} | "
+                f"pol_top1={vm.get('val_policy_top1_t0',0)*100:.2f}% | "
+                f"exact_t1={vm.get('val_exact_board_t1',0)*100:.2f}% | "
+                f"exact_t{cfg.rollout_k}={vm.get(k_key,0)*100:.2f}% | "
+                f"regret_mae={vm.get('val_regret_mae',0):.4f} | "
+                f"voc_mae={vm.get('val_voc_mae',0):.4f}",
+                flush=True,
+            )
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"step": step, "set": tag, **vm}) + "\n")
+
+    if args.val_at_start and is_main and global_step == 0:
+        run_val(0)
 
     micro_step = 0
     t_start = time.time()
@@ -462,7 +532,8 @@ def main():
                 batch = move_batch(batch, device)
                 t_star = random.randint(1, cfg.rollout_k)
                 # Lịch giảm loss chiến thuật chạy trong epoch ĐẦU; các epoch sau giữ ở mức min (không reset về ~1)
-                tac_scale = get_tactical_scale(global_step, min(args.total_steps, steps_per_epoch), cfg.tactical_min_scale)
+                tac_scale = (cfg.tactical_min_scale if args.init_from else
+                             get_tactical_scale(global_step, min(args.total_steps, steps_per_epoch), cfg.tactical_min_scale))
 
                 is_accum_step = ((micro_step + 1) % args.grad_accum != 0)
                 sync_ctx = model.no_sync() if (is_ddp and is_accum_step) else nullcontext()
@@ -545,22 +616,7 @@ def main():
                         if is_ddp:
                             dist.barrier()
                         if is_main:
-                            vm = evaluate(
-                                unwrap_model(model), ema_enc, criterion, val_loader,
-                                device, amp_dtype, use_amp, cfg.rollout_k, args.val_batches,
-                            )
-                            k_key = f"val_exact_board_t{cfg.rollout_k}"
-                            print(
-                                f"  >>> VAL @ Step {global_step}: tot={vm.get('val_total',0):.3f} | "
-                                f"pol_top1={vm.get('val_policy_top1_t0',0)*100:.2f}% | "
-                                f"exact_t1={vm.get('val_exact_board_t1',0)*100:.2f}% | "
-                                f"exact_t{cfg.rollout_k}={vm.get(k_key,0)*100:.2f}% | "
-                                f"regret_mae={vm.get('val_regret_mae',0):.4f} | "
-                                f"voc_mae={vm.get('val_voc_mae',0):.4f}",
-                                flush=True,
-                            )
-                            with open(log_path, "a", encoding="utf-8") as f:
-                                f.write(json.dumps({"step": global_step, **vm}) + "\n")
+                            run_val(global_step)
                         if is_ddp:
                             dist.barrier()
                         t_start = time.time()

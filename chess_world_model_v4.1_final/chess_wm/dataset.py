@@ -190,6 +190,7 @@ class ChessWorldModelParquetDataset(IterableDataset):
         skip_batches: int = 0,
         max_batches: int = 0,
         rows_per_call: int = 4096,
+        shard_by_worker: bool = True,
     ):
         super().__init__()
         self.parquet_path = parquet_path
@@ -205,6 +206,7 @@ class ChessWorldModelParquetDataset(IterableDataset):
         self.skip_batches = skip_batches
         self.max_batches = max_batches
         self.rows_per_call = max(batch_size, rows_per_call)
+        self.shard_by_worker = shard_by_worker  # False: mỗi worker đọc TOÀN BỘ dữ liệu (tập nhỏ, xem MixedParquetDataset)
         self.epoch = 0
 
         if os.path.isdir(parquet_path):
@@ -401,6 +403,8 @@ class ChessWorldModelParquetDataset(IterableDataset):
 
         global_worker_id = self.rank * num_workers + worker_id
         total_workers = self.world_size * num_workers
+        if not self.shard_by_worker:
+            worker_id, num_workers, global_worker_id, total_workers = 0, 1, 0, 1
         # Thứ tự task PHẢI giống nhau ở mọi worker/rank (rồi mỗi worker lấy theo bước nhảy), nếu không các worker
         # sẽ lấy trùng/bỏ sót task. Vì vậy seed KHÔNG chứa worker id.
         rng = random.Random(self.seed + self.epoch * 10007)
@@ -483,3 +487,51 @@ class ChessWorldModelParquetDataset(IterableDataset):
                     batches_yielded += 1
                     if self.max_batches > 0 and batches_yielded >= self.max_batches:
                         return
+
+
+class MixedParquetDataset(IterableDataset):
+    """G2: mỗi batch = (batch_size - hot_per_batch) mẫu golden + hot_per_batch mẫu dữ liệu nóng (kích thước cố định,
+    nên torch.compile không phải biên dịch lại).
+
+    Golden được chia cho các worker như thường. Tập nóng nhỏ hơn hàng trăm lần (có thể ít row group hơn số worker), nên
+    mỗi worker duyệt toàn bộ tập nóng theo thứ tự xáo trộn riêng và lặp lại vô hạn; tính trên cả lượt train mọi mẫu nóng
+    được thấy số lần gần bằng nhau. Dừng khi golden hết epoch."""
+
+    def __init__(self, golden: ChessWorldModelParquetDataset, hot: ChessWorldModelParquetDataset, hot_seed: int = 0):
+        super().__init__()
+        assert not hot.shard_by_worker, "tập nóng phải dùng shard_by_worker=False"
+        self.golden = golden
+        self.hot = hot
+        self.hot_seed = hot_seed
+
+    @property
+    def skip_batches(self) -> int:
+        return self.golden.skip_batches
+
+    @skip_batches.setter
+    def skip_batches(self, n: int):
+        self.golden.skip_batches = n
+
+    def set_epoch(self, epoch: int):
+        self.golden.set_epoch(epoch)
+
+    def _hot_forever(self):
+        info = torch.utils.data.get_worker_info()
+        wid = info.id if info is not None else 0
+        pass_idx = 0
+        while True:
+            # (seed, rank, worker, lượt) khác nhau => thứ tự khác nhau
+            self.hot.set_epoch(self.hot_seed * 1_000_003 + self.golden.rank * 10_007 + wid * 101 + pass_idx * 7_919)
+            n = 0
+            for b in self.hot:
+                n += 1
+                yield b
+            if n == 0:
+                raise RuntimeError(f"Tập nóng không đủ 1 batch ({self.hot.batch_size} mẫu): {self.hot.parquet_path}")
+            pass_idx += 1
+
+    def __iter__(self):
+        hot = self._hot_forever()
+        for g in self.golden:
+            h = next(hot)
+            yield {k: torch.cat([g[k], h[k].to(g[k].dtype)], 0) for k in g}

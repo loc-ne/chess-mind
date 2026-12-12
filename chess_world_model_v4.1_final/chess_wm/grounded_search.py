@@ -168,6 +168,7 @@ class SearchResult:
     pv: List[str]
     stats: SearchStats = field(default_factory=SearchStats)
     source: str = "search"        # search | tablebase | only_move
+    raw_move: Optional[chess.Move] = None  # nước trực giác: argmax prior ở gốc (chỉ có khi source == "search")
 
 
 class _Tree:
@@ -510,4 +511,5 @@ class GroundedPUCT:
             i = int(np.argmax(node.N))
             pv.append(node.moves[i].uci())
             node = node.children[i]
-        return SearchResult(root.moves[best], q, tr.root_v_raw, visits, pv, tr.stats)
+        return SearchResult(root.moves[best], q, tr.root_v_raw, visits, pv, tr.stats,
+                            raw_move=root.moves[int(np.argmax(root.P))])

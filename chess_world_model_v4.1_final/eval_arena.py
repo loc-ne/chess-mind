@@ -109,7 +109,7 @@ def load_model(
     ckpt: Optional[dict] = None,
 ) -> ChessWorldModelV4:
     if ckpt is None:
-        ckpt = torch.load(path, map_location=device, weights_only=False)
+        ckpt = torch.load(path, map_location="cpu", weights_only=False)
     cfg = WorldModelConfig(**ckpt["cfg"])
     if voc_json is not None:
         with open(voc_json, "r", encoding="utf-8") as f:
@@ -125,7 +125,7 @@ def load_model(
 
 def load_player(path: str, arch: str, device: torch.device, voc_json: Optional[str] = None):
     """Load a v3 or v4 checkpoint. Returns (player, resolved_arch)."""
-    ckpt = torch.load(path, map_location=device, weights_only=False)
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)  # không đưa moment Adam lên GPU
     if arch == "auto":
         arch = detect_arch(ckpt)
     step = ckpt.get("step", "?") if isinstance(ckpt, dict) else "?"
@@ -317,6 +317,18 @@ def elo_diff(w: int, d: int, l: int) -> Tuple[float, float]:
     return elo, 0.5 * (elo_hi - elo_lo)
 
 
+def pair_ci(pair_scores) -> float:
+    """±95% Elo tính trên CẶP ván (cùng khai cuộc, đổi màu): hai ván của một cặp không độc lập, và cặp khử phần lớn
+    nhiễu do khai cuộc lệch. pair_scores: điểm TB (0..1) của từng cặp."""
+    n = len(pair_scores)
+    if n < 2:
+        return float("inf")
+    mean = sum(pair_scores) / n
+    se = math.sqrt(sum((x - mean) ** 2 for x in pair_scores) / (n - 1) / n)
+    to_elo = lambda x: -400.0 * math.log10(1.0 / min(max(x, 1e-4), 1.0 - 1e-4) - 1.0)
+    return 0.5 * (to_elo(mean + 1.96 * se) - to_elo(mean - 1.96 * se))
+
+
 def _aid_to_move(board: chess.Board, aid: int) -> chess.Move:
     uci = action_id_to_uci(aid, is_black_turn=not board.turn, is_pawn_promotion=False)
     mv = chess.Move.from_uci(uci)
@@ -380,21 +392,31 @@ def play_match(
     search_a=None,
     search_b=None,
     parallel_games: int = 0,
+    openings=None,
+    shard: Tuple[int, int] = (0, 1),
 ):
     """Mọi ván chạy SONG SONG: mỗi lượt gom mọi thế cờ cần đi của cùng một bên vào 1 batch GPU.
     search_a/search_b: (GroundedPUCT, budget dict) cho mode 'puct'. parallel_games > 0: chỉ chạy tối đa ngần ấy ván
-    cùng lúc (=1 để mỗi nước được trọn GPU/CPU trong --movetime, tức thời gian công bằng thật)."""
+    cùng lúc (=1 để mỗi nước được trọn GPU/CPU trong --movetime, tức thời gian công bằng thật).
+    openings: danh sách FEN, cặp ván (2k, 2k+1) chơi cùng khai cuộc k đổi màu (None = 4 nửa nước ngẫu nhiên).
+    shard=(i, N): chỉ chơi các cặp k với k % N == i (--workers)."""
     mcts_a = LatentMCTS(model_a, num_simulations=sims_a) if mode_a == "mcts" else search_a
     mcts_b = LatentMCTS(model_b, num_simulations=sims_b) if mode_b == "mcts" else search_b
 
     states = []
-    for g in range(games):
-        board = chess.Board()
-        rng = random.Random(1000 + (g // 2))
-        for _ in range(4):
-            if board.is_game_over():
-                break
-            board.push(rng.choice(list(board.legal_moves)))
+    total_games = games
+    game_ids = [g for g in range(games) if (g // 2) % shard[1] == shard[0]]
+    games = len(game_ids)
+    for g in game_ids:
+        if openings:
+            board = chess.Board(openings[(g // 2) % len(openings)])
+        else:
+            board = chess.Board()
+            rng = random.Random(1000 + (g // 2))
+            for _ in range(4):
+                if board.is_game_over():
+                    break
+                board.push(rng.choice(list(board.legal_moves)))
         states.append({"g": g, "board": board, "a_white": (g % 2 == 0), "pos": {}, "plies": 0, "done": False})
 
     voc_depths = []
@@ -440,15 +462,19 @@ def play_match(
     w = d = l = 0
     reasons: Dict[str, int] = {}
     pgn_games = []
+    scores: Dict[int, float] = {}
     for st in states:
         g, board, a_is_white = st["g"], st["board"], st["a_white"]
         outcome = board.outcome(claim_draw=True)
         if outcome is None or outcome.winner is None:
             d += 1
+            scores[g] = 0.5
         elif (outcome.winner == chess.WHITE) == a_is_white:
             w += 1
+            scores[g] = 1.0
         else:
             l += 1
+            scores[g] = 0.0
         result = outcome.result() if outcome is not None else "*(ply cap)"
         reason = outcome.termination.name if outcome is not None else "PLY_CAP"
         if outcome is not None and outcome.winner is not None:
@@ -462,9 +488,10 @@ def play_match(
             game.headers["Black"] = f"{name_b} ({mode_b})" if a_is_white else f"{name_a} ({mode_a})"
             game.headers["Result"] = outcome.result() if outcome is not None else "1/2-1/2"
             game.headers["Termination"] = reason if outcome is not None else "Adjudicated draw (ply cap)"
-            game.comment = "First 4 plies are random opening moves"
+            if not openings:
+                game.comment = "First 4 plies are random opening moves"
             pgn_games.append(game)
-        print(f"  game {g + 1}/{games}: A plays {'White' if a_is_white else 'Black'} | {result} "
+        print(f"  game {g + 1}/{total_games}: A plays {'White' if a_is_white else 'Black'} | {result} "
               f"({board.ply()} plies) | {reason}", flush=True)
 
     if pgn_out:
@@ -477,12 +504,125 @@ def play_match(
         if mode == "puct" and srch is not None:
             print(f"Search {side} (puct): {srch[1]['stats'].summary(spent[side])}", flush=True)
 
+    MATCHES.append({
+        "name_a": name_a, "name_b": name_b, "mode_a": mode_a, "mode_b": mode_b, "w": w, "d": d, "l": l,
+        "reasons": reasons, "scores": scores, "seconds": time.time() - t0, "pgn": pgn_out,
+        "search": {side: {**vars(srch[1]["stats"].s), "moves": srch[1]["stats"].moves, "spent": spent[side]}
+                   for side, mode, srch in (("A", mode_a, search_a), ("B", mode_b, search_b))
+                   if mode == "puct" and srch is not None},
+    })
     elo, ci = elo_diff(w, d, l)
     extra = f" | avg_voc_depth={sum(voc_depths)/max(1,len(voc_depths)):.2f}" if voc_depths else ""
     print(f"[{mode_a} vs {mode_b}] {name_a} vs {name_b}: W={w} D={d} L={l} | Elo = {elo:+.1f} +/- {ci:.1f}{extra}"
           f" | {time.time() - t0:.0f}s")
     print("Lý do kết thúc: " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items(), key=lambda x: -x[1])))
     return w, d, l
+
+
+MATCHES: list = []  # kết quả từng trận của tiến trình này (ghi ra --result-json để tiến trình cha gộp)
+
+
+def run_workers(args) -> list:
+    """Chia các cặp ván cho --workers tiến trình (mỗi tiến trình một lõi CPU cho search, chung GPU) rồi gộp kết quả."""
+    import shutil
+    import subprocess
+    import tempfile
+    n = min(args.workers, max(1, (args.games + 1) // 2))
+    tmp = tempfile.mkdtemp(prefix="arena_")
+    argv, skip = [], False
+    for a in sys.argv[1:]:  # bỏ các cờ mà tiến trình cha tự quản
+        if skip:
+            skip = False
+            continue
+        name = a.split("=")[0]
+        if name in ("--workers", "--pgn-out", "--result-json", "--sf-workers"):
+            skip = "=" not in a
+            continue
+        argv.append(a)
+    ncpu = os.cpu_count() or 2
+    sf_total = args.sf_workers or max(1, ncpu - n)  # chừa lõi cho search: Stockfish tính theo giây, thiếu CPU là yếu đi
+    env = {**os.environ, "OMP_NUM_THREADS": "1"}
+    procs, logs = [], []
+    t0 = time.time()
+    for i in range(n):
+        log = open(os.path.join(tmp, f"log_{i}.txt"), "w", encoding="utf-8")
+        cmd = [sys.executable, "-u", os.path.abspath(__file__), *argv, "--shard", f"{i}/{n}",
+               "--pgn-out", os.path.join(tmp, f"g_{i}.pgn") if args.pgn_out else "",
+               "--result-json", os.path.join(tmp, f"r_{i}.json"), "--sf-workers", str(max(1, sf_total // n))]
+        procs.append(subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env={**env, "PYTHONIOENCODING": "utf-8"}))
+        logs.append(log)
+    print(f"Arena: {args.games} ván chia cho {n} tiến trình (log: {tmp})", flush=True)
+    try:
+        last = t0
+        while any(p.poll() is None for p in procs):
+            time.sleep(1)
+            for i, p in enumerate(procs):
+                if p.poll() not in (None, 0):
+                    with open(logs[i].name, encoding="utf-8", errors="replace") as f:
+                        raise SystemExit(f"LỖI: tiến trình arena {i} (exit {p.returncode}):\n{f.read()[-3000:]}")
+            if time.time() - last >= 120:
+                last = time.time()
+                with open(logs[0].name, encoding="utf-8", errors="replace") as f:
+                    lines = f.read().strip().splitlines()
+                print(f"  {last - t0:.0f}s | tiến trình 0: {lines[-1].strip() if lines else '...'}", flush=True)
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+        for f in logs:
+            f.close()
+    parts = []
+    for i in range(n):
+        with open(os.path.join(tmp, f"r_{i}.json"), encoding="utf-8") as f:
+            parts.append(json.load(f))
+    merged = []
+    for ms in zip(*parts):
+        m = {k: ms[0][k] for k in ("name_a", "name_b", "mode_a", "mode_b")}
+        for k in ("w", "d", "l"):
+            m[k] = sum(x[k] for x in ms)
+        m["scores"] = {int(g): v for x in ms for g, v in x["scores"].items()}
+        m["seconds"] = max(x["seconds"] for x in ms)
+        m["reasons"] = {}
+        for x in ms:
+            for k, v in x["reasons"].items():
+                m["reasons"][k] = m["reasons"].get(k, 0) + v
+        m["search"] = {}
+        for side in ms[0]["search"]:
+            ss = [x["search"][side] for x in ms]
+            m["search"][side] = {k: (max if k in ("max_depth", "spent") else sum)(s[k] for s in ss) for k in ss[0]}
+        if args.pgn_out:
+            level = ms[0]["pgn"].rsplit("_sf", 1)
+            out = args.pgn_out
+            if args.stockfish_elo:
+                root, ext = os.path.splitext(out)
+                out = f"{root}_sf{level[1].split('.')[0]}{ext or '.pgn'}"
+            with open(out, "w", encoding="utf-8") as f:
+                for x in ms:
+                    with open(x["pgn"], encoding="utf-8") as g:
+                        f.write(g.read())
+            m["pgn"] = out
+        merged.append(m)
+        print_merged(m)
+    shutil.rmtree(tmp, ignore_errors=True)
+    if args.stockfish_elo:
+        print_ladder([(int(m["name_b"].split("=")[1].rstrip("]")), m["w"], m["d"], m["l"]) for m in merged],
+                     args.mode_a, args.sf_movetime)
+    return merged
+
+
+def match_pairs(scores: Dict[int, float]) -> list:
+    return [0.5 * (scores[g] + scores[g + 1]) for g in scores if g % 2 == 0 and g + 1 in scores]
+
+
+def print_merged(m: dict):
+    elo, ci = elo_diff(m["w"], m["d"], m["l"])
+    for side, s in m["search"].items():
+        n = max(1, s["nodes"])
+        print(f"Search {side} (puct): {s['moves']} nước | {s['nodes'] / max(s['spent'], 1e-9):.0f} nodes/s (tổng) | độ sâu TB "
+              f"{s['depth_sum'] / n:.1f}, max {s['max_depth']} | GPU {s['gpu_evals'] / n:.0%}, cache {s['cache_hits'] / n:.0%}")
+    print(f"[{m['mode_a']} vs {m['mode_b']}] {m['name_a']} vs {m['name_b']}: W={m['w']} D={m['d']} L={m['l']} | "
+          f"Elo = {elo:+.1f} +/- {pair_ci(match_pairs(m['scores'])):.1f} (theo cặp; theo ván ±{ci:.1f}) | {m['seconds']:.0f}s")
+    print("Lý do kết thúc: " + ", ".join(f"{k}={v}" for k, v in sorted(m["reasons"].items(), key=lambda x: -x[1])), flush=True)
 
 
 def rating_from_ladder(results) -> Tuple[float, float]:
@@ -586,7 +726,7 @@ def make_search(args, side: str, model, device):
     return srch, {"nodes": nodes, "movetime": movetime, "stats": PuctStats()}
 
 
-def run_stockfish_ladder(args, model_a, arch_a, device):
+def run_stockfish_ladder(args, model_a, arch_a, device, openings=None, shard=(0, 1)):
     elos = [int(x) for x in str(args.stockfish_elo).split(",") if x.strip()]
     workers = args.sf_workers or max(1, min(16, (os.cpu_count() or 2) - 1))
     name_a = f"A[{arch_a}:{os.path.basename(args.ckpt_a)}]"
@@ -606,7 +746,7 @@ def run_stockfish_ladder(args, model_a, arch_a, device):
         try:
             w, d, l = play_match(model_a, sf, args.mode_a, "stockfish", args.games, args.sims_a, 0, device,
                                  name_a=name_a, name_b=name_b, pgn_out=pgn, max_plies=args.max_plies,
-                                 search_a=search_a, parallel_games=args.parallel_games)
+                                 search_a=search_a, parallel_games=args.parallel_games, openings=openings, shard=shard)
         finally:
             sf.close()
         diff, ci = elo_diff(w, d, l)
@@ -615,13 +755,23 @@ def run_stockfish_ladder(args, model_a, arch_a, device):
         results.append((sf.elo, w, d, l))
     if search_a is not None and search_a[0].leaf_logger is not None:
         search_a[0].leaf_logger.close()
+    print_ladder(results, args.mode_a, args.sf_movetime)
+
+
+def print_ladder(results, mode_a: str, sf_movetime: float):
     r, ci = rating_from_ladder(results)
     print("\n==================== ELO ƯỚC LƯỢNG ====================")
     for e, w, d, l in results:
         print(f"  vs Stockfish {e}: W={w} D={d} L={l}")
-    print(f"  => Model ({args.mode_a}) ≈ {r:.0f} ± {ci:.0f} Elo (thang UCI_Elo của Stockfish, movetime {args.sf_movetime}s)")
+    print(f"  => Model ({mode_a}) ≈ {r:.0f} ± {ci:.0f} Elo (thang UCI_Elo của Stockfish, movetime {sf_movetime}s)")
     if all(w + 0.5 * d >= (w + d + l) - 0.5 for _, w, d, l in results) or all(w + 0.5 * d <= 0.5 for _, w, d, l in results):
         print("  Cảnh báo: thắng/thua gần trắng mọi mức => ước lượng không tin cậy, hãy thêm mức Elo cao/thấp hơn.")
+
+
+def _write_results(args):
+    if args.result_json:
+        with open(args.result_json, "w", encoding="utf-8") as f:
+            json.dump(MATCHES, f)
 
 
 def main():
@@ -659,10 +809,36 @@ def main():
     p.add_argument("--leaf-dump-rate", type=float, default=0.02, help="Tỉ lệ lá được ghi")
     p.add_argument("--no-contempt", action="store_true",
                    help="Tắt luật né lặp/50 nước khi đang thắng (đo model 'trần', như các trận trước)")
+    p.add_argument("--openings", type=str, default="random",
+                   help="random = 4 nửa nước ngẫu nhiên (các mốc cũ) | book = 1000 khai cuộc cân bằng | file .epd")
+    p.add_argument("--workers", type=int, default=1,
+                   help="Chia ván cho N tiến trình: đo nhanh hơn nhiều vì search bị giới hạn bởi một lõi CPU. "
+                        "Chỉ dùng với ngân sách theo --nodes, không dùng với --movetime")
+    p.add_argument("--result-json", type=str, default=None, help="Ghi kết quả trận ra JSON")
+    p.add_argument("--shard", type=str, default="0/1", help=argparse.SUPPRESS)
     args = p.parse_args()
 
     global CONTEMPT
     CONTEMPT = not args.no_contempt
+    openings = None
+    if args.openings != "random":
+        from chess_wm.openings import load_openings
+        openings = load_openings(args.openings)
+        if args.games > 2 * len(openings):
+            p.error(f"--games {args.games} > 2 x {len(openings)} khai cuộc: model tất định nên ván sẽ lặp lại y hệt")
+    if args.workers > 1:
+        if args.movetime_a or args.movetime_b:
+            p.error("--workers không dùng với --movetime (các tiến trình tranh CPU/GPU); dùng --nodes-a/--nodes-b")
+        if args.leaf_dump:
+            p.error("--workers không dùng với --leaf-dump")
+        res = run_workers(args)
+        if args.result_json:
+            with open(args.result_json, "w", encoding="utf-8") as f:
+                json.dump(res, f)
+        return
+    shard = tuple(int(x) for x in args.shard.split("/"))
+    if shard[1] > 1:
+        torch.set_num_threads(1)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model_a, arch_a = load_player(args.ckpt_a, args.arch_a, device, voc_json=args.voc_config_a)
     if args.stockfish_elo:
@@ -670,7 +846,8 @@ def main():
         args.stockfish_path = args.stockfish_path or shutil.which("stockfish") or "/usr/games/stockfish"
         if arch_a == "v3" and args.mode_a != "0-search":
             args.mode_a = "0-search"
-        run_stockfish_ladder(args, model_a, arch_a, device)
+        run_stockfish_ladder(args, model_a, arch_a, device, openings, shard)
+        _write_results(args)
         return
     model_b, arch_b = load_player(args.ckpt_b, args.arch_b, device, voc_json=args.voc_config_b)
     for arch, side in ((arch_a, "a"), (arch_b, "b")):
@@ -686,8 +863,9 @@ def main():
     play_match(
         model_a, model_b, args.mode_a, args.mode_b, args.games, args.sims_a, args.sims_b, device,
         name_a=name_a, name_b=name_b, pgn_out=args.pgn_out or None, max_plies=args.max_plies,
-        search_a=search_a, search_b=search_b, parallel_games=args.parallel_games,
+        search_a=search_a, search_b=search_b, parallel_games=args.parallel_games, openings=openings, shard=shard,
     )
+    _write_results(args)
     if search_a is not None and search_a[0].leaf_logger is not None:
         search_a[0].leaf_logger.close()
 
