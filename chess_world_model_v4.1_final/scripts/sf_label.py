@@ -15,6 +15,11 @@ Nhãn (labels.jsonl, cùng định dạng lichess_db_eval + thông tin của mod
   * Nước của trực giác (a0) và của search (aM) nếu ngoài top 4 được chấm riêng bằng `searchmoves` rồi thêm vào MultiPV.
     Nhờ đó mẫu luôn cho biết nước MODEL ĐỊNH ĐI tệ hơn bao nhiêu, và Off-PV là đòn trừng phạt chính lỗi đó.
 Chạy lại cùng lệnh => bỏ qua các thế đã chấm.
+
+Chấm phụ trên máy khác (không cần builder): máy chính chấm từ đầu selected.jsonl, máy phụ chấm từ cuối lên:
+  python scripts/sf_label.py --label-only --selected selected.jsonl --out DIR --labels-name labels_laptop.jsonl \\
+      --stockfish SF [--max-new 50000]
+Rồi chép labels_laptop.jsonl vào thư mục vòng: máy chính đọc mọi labels*.jsonl nên bỏ qua các thế đó.
 """
 from __future__ import annotations
 import argparse
@@ -167,21 +172,29 @@ def _label(r: dict):
         return None
 
 
-def label(args, recs: list) -> str:
+def read_labels(out_dir: str) -> dict:
+    """Gộp nhãn của mọi máy (labels.jsonl, labels_*.jsonl) theo id."""
+    return {l["id"]: l for p in sorted(glob.glob(os.path.join(out_dir, "labels*.jsonl"))) for l in read_jsonl(p)}
+
+
+def label(args, recs: list):
     import multiprocessing as mp
-    path = os.path.join(args.out, "labels.jsonl")
-    done = set()
+    path = os.path.join(args.out, args.labels_name)
+    done = set(read_labels(args.out))
     if os.path.exists(path):
-        done = {l["id"] for l in read_jsonl(path)}
         with open(path, "rb+") as f:  # dòng cuối bị cắt: xuống dòng để không dính vào dòng mới
             if f.seek(0, 2) > 0:
                 f.seek(-1, 2)
                 if f.read(1) != b"\n":
                     f.write(b"\n")
     todo = [r for r in recs if r["id"] not in done]
+    if args.label_only:
+        todo.reverse()
+    if args.max_new:
+        todo = todo[:args.max_new]
     print(f"Đã chấm {len(done):,}, còn {len(todo):,} thế", flush=True)
     if not todo:
-        return path
+        return
     n = args.workers or (os.cpu_count() or 1)
     cfg = {"stockfish": args.stockfish, "nodes": args.sf_nodes, "hash": 64}
     t0 = last = time.time()
@@ -202,7 +215,6 @@ def label(args, recs: list) -> str:
     print(f"Chấm xong: +{ok:,} (lỗi/bỏ {fail}) trong {time.time() - t0:.0f}s", flush=True)
     if ok == 0:
         raise SystemExit("LỖI: không chấm được thế nào")
-    return path
 
 
 # ------------------------------------------------------------------ báo cáo + parquet
@@ -261,10 +273,11 @@ def build(args, labels: list):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # console Windows cp1252
     ap = argparse.ArgumentParser()
-    ap.add_argument("--games", required=True)
+    ap.add_argument("--games")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--builder", required=True)
+    ap.add_argument("--builder")
     ap.add_argument("--stockfish", required=True)
     ap.add_argument("--labels", type=int, default=100_000)
     ap.add_argument("--random-frac", type=float, default=0.4)
@@ -272,10 +285,21 @@ def main():
     ap.add_argument("--val-permille", type=int, default=60)
     ap.add_argument("--workers", type=int, default=0, help="0 = số CPU")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--label-only", action="store_true", help="máy phụ: chỉ chấm, từ cuối danh sách lên")
+    ap.add_argument("--selected", help="selected.jsonl cho --label-only")
+    ap.add_argument("--labels-name", default="labels.jsonl")
+    ap.add_argument("--max-new", type=int, default=0, help="chấm tối đa bấy nhiêu thế mới (0 = hết)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    if args.label_only:
+        if not args.selected:
+            ap.error("--label-only cần --selected")
+        label(args, list(read_jsonl(args.selected)))
+        return
+    if not args.games or not args.builder:
+        ap.error("cần --games và --builder")
     label(args, select(args))
-    labels = list({l["id"]: l for l in read_jsonl(os.path.join(args.out, "labels.jsonl"))}.values())
+    labels = list(read_labels(args.out).values())
     report(labels)
     build(args, labels)
 
