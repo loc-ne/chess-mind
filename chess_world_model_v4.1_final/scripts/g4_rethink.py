@@ -59,6 +59,7 @@ def cmd_data(args):
         recs = [json.loads(line) for line in f][:args.limit or None][k::n]
     size, t0, last = args.trees * 32, time.time(), time.time()
     _, s, _ = load_search(args)
+    snaps = [int(x) for x in args.snaps.split(",")] if args.snaps else SNAPS
     made = new = 0
     for c in range(0, len(recs), size):
         path = f"{args.out}/data_{k}_{c // size:04d}.npz"
@@ -67,12 +68,12 @@ def cmd_data(args):
             continue
         if args.hours and time.time() - t0 > args.hours * 3600:
             break
-        rows = {x: [] for x in (*KEYS, "p", "known", "best", "g")}
+        rows = {x: [] for x in (*KEYS, "p", "known", "best", "g", "snap")}
         for i in range(c, min(c + size, len(recs)), args.trees):
             part = recs[i:min(i + args.trees, c + size)]
             s.clear_cache()
-            s.pool.start([(r["f"], r["m"].split()) for r in part], SNAPS[0])
-            for j, snap in enumerate(SNAPS):
+            s.pool.start([(r["f"], r["m"].split()) for r in part], snaps[0])
+            for j, snap in enumerate(snaps):
                 if j:
                     s.pool.extend(snap)
                 s._run_pool()
@@ -88,6 +89,7 @@ def cmd_data(args):
                 rows["known"].append(kn)
                 rows["best"].append(np.array([max(r["p"].values()) for r in part], np.float32))
                 rows["g"].append(np.array([r["g"] for r in part], np.int16))
+                rows["snap"].append(np.full(len(part), snap, np.int32))
         np.savez(path + ".tmp.npz", **{x: np.concatenate(v) for x, v in rows.items()})
         os.replace(path + ".tmp.npz", path)
         new += min(size, len(recs) - c)
@@ -99,7 +101,7 @@ def cmd_data(args):
             if args.hours:
                 left = min(left, args.hours * 3600 - (last - t0))
             print(f"[{args.shard}] {made}/{len(recs)} thế | {rate:.1f} thế/s | còn ~{left / 60:.0f} phút", flush=True)
-    print(f"[{args.shard}] Dữ liệu: {made} thế, mỗi thế {len(SNAPS)} lần chụp", flush=True)
+    print(f"[{args.shard}] Dữ liệu: {made} thế, mỗi thế {len(snaps)} lần chụp", flush=True)
 
 
 # ------------------------------------------------------------------ train
@@ -341,6 +343,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--shard", default="0/1")
     ap.add_argument("--hours", type=float, default=0, help="data: dừng tạo thêm sau ngần ấy giờ")
+    ap.add_argument("--snaps", default="", help="data: chụp cây ở ngần này nodes, vd 400 (mặc định 400,1350)")
     ap.add_argument("--trees", type=int, default=32)
     ap.add_argument("--wdl-mix", type=float, default=0.5)
     ap.add_argument("--syzygy", default="")
