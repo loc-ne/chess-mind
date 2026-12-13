@@ -3,6 +3,7 @@
 import glob, json, os, shutil, signal, subprocess, sys, time
 
 T0 = time.time()
+globals().update(json.loads(os.environ.get("G4_PARAMS", "{}")))   # colab_g4_1.py truyền tham số qua đây
 CODE = globals().get("CODE", "/tmp/chess-mind/chess_world_model_v4.1_final")
 WDL = globals().get("WDL", 0.5)                # mức WDL mix dùng chung cho mọi bước
 HOURS = globals().get("HOURS", 11)             # phiên Kaggle tối đa 12 giờ
@@ -10,6 +11,8 @@ DATA_HOURS = globals().get("DATA_HOURS", 2.5)
 GAMES = globals().get("GAMES", 600)
 NODES = globals().get("NODES", 800)            # nodes/nước của G3 thường trong trận đấu
 LIMIT = globals().get("LIMIT", 0)              # thử nhanh: số thế train và thi
+PROCS = globals().get("PROCS", 0)              # số tiến trình search (0 = mỗi GPU một; A100: 3)
+MATCH = globals().get("MATCH", True)           # False: thi xong thì dừng, đấu ở máy khác
 EPOCHS = globals().get("EPOCHS", 6)
 INPUT = globals().get("INPUT", "/kaggle/input")
 OUT = globals().get("OUT", "/kaggle/working/g4_1")
@@ -68,6 +71,7 @@ import torch
 n_gpu = torch.cuda.device_count()
 if not n_gpu:
     raise SystemExit("LỖI: chưa bật GPU. Chọn Accelerator = GPU T4 x2")
+PROCS = PROCS or n_gpu
 os.chdir(CODE)
 sys.path[:0] = [CODE, f"{CODE}/scripts"]
 from g2_pipeline import elo_line
@@ -83,7 +87,7 @@ if os.path.exists(f"{OUT}/mod_latent.pt") and os.path.exists(f"{OUT}/mod_scalar.
     print("Đã train xong từ trước, bỏ qua")
 else:
     if not os.path.exists(f"{OUT}/data_done"):
-        both("tạo dữ liệu", [[G4, "data", *common, "--shard", f"{k}/{n_gpu}", "--hours", DATA_HOURS] for k in range(n_gpu)])
+        both("tạo dữ liệu", [[G4, "data", *common, "--shard", f"{k}/{PROCS}", "--hours", DATA_HOURS] for k in range(PROCS)])
         open(f"{OUT}/data_done", "w").close()
     stage("3/6 Train module (bản đủ và bản chỉ thấy các con số), G3 đóng băng")
     todo = [[G4, "train", *common, "--name", x, "--epochs", e] for x, e in (("latent", EPOCHS), ("scalar", 4 * EPOCHS))
@@ -92,7 +96,7 @@ else:
 
 stage("4/6 Thi: chọn nước ở các thế G3 chưa học, cùng thời gian với search thường")
 if not os.path.exists(f"{OUT}/pick.json"):
-    both("thi", [[G4, "exam", *common, "--shard", f"{k}/{n_gpu}"] for k in range(n_gpu)])
+    both("thi", [[G4, "exam", *common, "--shard", f"{k}/{PROCS}"] for k in range(PROCS)])
     sh(f'{PY} scripts/g4_probe.py grade --out "{OUT}" --stockfish "{sf}"')
 sh(f'{PY} {G4} pick --out "{OUT}"')
 with open(f"{OUT}/pick.json", encoding="utf-8") as f:
@@ -100,11 +104,13 @@ with open(f"{OUT}/pick.json", encoding="utf-8") as f:
 
 if not pick["pick"]:
     print("\nKẾT QUẢ CHẶNG 4.1: TRƯỢT ở bài thi, dừng ở đây.", flush=True)
+elif not MATCH:
+    print(f"\nThi xong. Trận đấu chưa chạy (MATCH = False). Module: {OUT}/g4_module.pt", flush=True)
 else:
     costs = []
     for p in glob.glob(f"{OUT}/cost_*.json"):
         with open(p) as f:
-            costs.append(json.load(f)["ms"] / 1000)
+            costs.append(json.load(f)["frac"])
     frac = 0.0 if pick["pick"] == "mid_visits" else min(0.3, max(costs))
     mine = round(NODES * (1 - frac))   # phần thời gian module chiếm trong nước 1 giây
     stage(f"5/6 Đấu: G3 + nghĩ lại ({mine} nodes) với G3 thường ({NODES} nodes), {GAMES} ván")
@@ -113,7 +119,7 @@ else:
         cmd = [sys.executable, "eval_arena.py", "--ckpt-a", ckpt, "--ckpt-b", ckpt, "--mode-a", "puct", "--mode-b", "puct",
                "--nodes-a", str(mine), "--nodes-b", str(NODES), "--wdl-mix-a", str(WDL), "--wdl-mix-b", str(WDL),
                "--rethink-a", f"{OUT}/g4_module.pt", "--games", str(GAMES), "--openings", "book", "--syzygy", f"{TMP}/syzygy",
-               "--workers", str(n_gpu), "--pgn-out", f"{OUT}/match.pgn", "--result-json", out + ".tmp"]
+               "--workers", str(PROCS), "--pgn-out", f"{OUT}/match.pgn", "--result-json", out + ".tmp"]
         left = HOURS * 3600 - (time.time() - T0)
         p = subprocess.Popen(cmd, cwd=CODE, start_new_session=True)
         try:

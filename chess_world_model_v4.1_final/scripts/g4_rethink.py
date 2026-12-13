@@ -251,9 +251,11 @@ def cmd_exam(args):
     for _ in range(10):
         s.rethink_logits(s.pool.read(K), mods["latent"][0])
     cost = (time.time() - t) / 10
-    play = max(SNAPS[1], round(PLAY * (1 - min(0.3, cost))))
+    # Phần ngân sách mất cho module. Sàn 3%: máy chơi thật là T4, chậm hơn A100
+    frac = min(0.3, max(0.03, cost * nps / PLAY))
+    play = max(SNAPS[1], round(PLAY * (1 - frac)))
     with open(f"{args.out}/cost_{k}.json", "w") as f:
-        json.dump({"ms": cost * 1000, "nps": nps, "nodes": play}, f)
+        json.dump({"ms": cost * 1000, "nps": nps, "frac": frac, "nodes": play}, f)
     print(f"[{args.shard}] {len(recs)} thế | một lần nghĩ lại {cost * 1000:.0f} ms, search {nps:.0f} nodes/s "
           f"=> bên có module chỉ được {play} nodes, search thường {PLAY}", flush=True)
     t0 = last = time.time()
