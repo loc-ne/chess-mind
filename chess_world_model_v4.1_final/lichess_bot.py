@@ -115,7 +115,7 @@ class Engine:
         model.to(dev).eval()
         self.lock = threading.Lock()    # một bộ search, mỗi lúc chỉ một ván được dùng
         self.s = GroundedPUCT(model, dev, vl_batch=args.vl_batch, syzygy_path=args.syzygy, rounds=args.rounds, wdl_mix=args.wdl_mix,
-                              rethink=args.rethink)
+                              rethink=args.rethink, c_puct=args.c_puct, fpu_reduction=args.fpu, policy_temp=args.policy_temp)
         msg = self.s.pick_precision()
         if msg:
             log(msg)
@@ -402,6 +402,9 @@ def main():
     ap.add_argument("--max-think", type=float, default=30.0)
     ap.add_argument("--rounds", type=int, default=1)
     ap.add_argument("--wdl-mix", type=float, default=0.0)
+    ap.add_argument("--c-puct", type=float, default=1.75)
+    ap.add_argument("--fpu", type=float, default=0.15)
+    ap.add_argument("--policy-temp", type=float, default=1.0)
     ap.add_argument("--rethink", default="", help="G4: checkpoint module nghĩ lại sau khi tính")
     ap.add_argument("--vl-batch", type=int, default=32)
     ap.add_argument("--syzygy", default=None)

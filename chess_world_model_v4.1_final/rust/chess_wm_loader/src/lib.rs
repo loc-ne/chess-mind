@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::fs::File as StdFile;
 use std::sync::OnceLock;
 
+mod compare;
 mod search;
 
 const NUM_ACTIONS: usize = 1858;
@@ -731,6 +732,7 @@ fn load_row_group_v4<'py>(
 #[pymodule]
 fn chess_wm_loader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_row_group_v4, m)?)?;
+    m.add_function(wrap_pyfunction!(compare::load_compare, m)?)?;
     m.add_class::<search::PuctPool>()?;
     Ok(())
 }

@@ -136,7 +136,15 @@ fn zhash(pos: &Chess) -> u64 {
     pos.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0
 }
 
-fn make_job(pos: &Chess, moves: MoveList, node: u32, path: Vec<(u32, u32)>, key: Option<(u64, u32)>, rep: u8) -> Job {
+/// Bàn cờ dạng gọn, góc nhìn bên đi.
+pub struct Compact {
+    pub board: [u8; 64],
+    pub castling: [u8; 4],
+    pub ep: u8,
+    pub check: u8,
+}
+
+pub fn compact(pos: &Chess) -> Compact {
     let turn = pos.turn();
     let black = turn == Color::Black;
     let mut board = [0u8; 64];
@@ -152,6 +160,12 @@ fn make_job(pos: &Chess, moves: MoveList, node: u32, path: Vec<(u32, u32)>, key:
         cs.has(!turn, CastlingSide::KingSide) as u8,
         cs.has(!turn, CastlingSide::QueenSide) as u8,
     ];
+    Compact { board, castling, ep: pos.ep_square(EnPassantMode::Legal).map_or(8, |s| s.file() as u8), check: pos.is_check() as u8 }
+}
+
+fn make_job(pos: &Chess, moves: MoveList, node: u32, path: Vec<(u32, u32)>, key: Option<(u64, u32)>, rep: u8) -> Job {
+    let black = pos.turn() == Color::Black;
+    let Compact { board, castling, ep, check } = compact(pos);
     let aids = moves.iter().map(|m| move_aid(m, black)).collect();
     Job {
         node,
@@ -161,8 +175,8 @@ fn make_job(pos: &Chess, moves: MoveList, node: u32, path: Vec<(u32, u32)>, key:
         moves,
         board,
         castling,
-        ep: pos.ep_square(EnPassantMode::Legal).map_or(8, |s| s.file() as u8),
-        check: pos.is_check() as u8,
+        ep,
+        check,
         hmc: pos.halfmoves().min(100) as f32 / 100.0,
         rep,
     }
