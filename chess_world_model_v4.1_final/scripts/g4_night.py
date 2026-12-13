@@ -28,6 +28,8 @@ from scripts.g4_tune import DEF, GRID, load  # noqa: E402
 
 SNAPS = (400, 800, 1600, 3200)
 AT = 1600            # mức so các cấu hình
+NETS = [("leela", {}), ("leela c3", {"c_puct": 3.0, "policy_temp": 1.36}), ("leela-policy", {}), ("leela-value", {})]      # đo ở NET_AT nodes; c3: gần thông số gốc của Leela
+NET_AT = 800
 
 
 def mod_name(args: dict) -> str:
@@ -54,9 +56,16 @@ def cmd_search(args):
         s = GroundedPUCT(model, dev, vl_batch=32, syzygy_path=args.syzygy or None, wdl_mix=mix, backend="rust", **{**DEF, **prm})
         msg = s.pick_precision()
         ss.append((name, s))
+    if os.environ.get("LEELA_ONNX"):
+        from chess_wm.leela import LeelaNet
+        for name, prm in NETS:
+            s = GroundedPUCT(model, dev, vl_batch=32, syzygy_path=args.syzygy or None, wdl_mix=0.5, backend="rust", **{**DEF, **prm})
+            s.pick_precision()
+            LeelaNet.from_env().plug(s, name.split()[0])
+            ss.append((f"@{name}", s))
     print(f"[{args.shard}] {len(recs)} thế x {len(ss)} cấu hình, module: {', '.join(mods) or 'không có'}. {msg}", flush=True)
     t0 = last = time.time()
-    nodes = 0
+    nodes, spent = 0, 0.0             # tốc độ: chỉ tính các cấu hình của G3
     with open_append(f"{args.out}/search_{k}.jsonl") as f:
         for i in range(0, len(recs), args.trees):
             if args.hours and time.time() - t0 > args.hours * 3600:
@@ -66,8 +75,9 @@ def cmd_search(args):
             pos = [pool_pos(board_of(r)) for r in part]
             rows = [{**r, "by": {}} for r in part]
             for name, s in ss:
+                t1 = time.time()
                 s.clear_cache()
-                for j, at in enumerate(SNAPS if name == "goc" else (AT,)):
+                for j, at in enumerate(SNAPS if name == "goc" else (NET_AT,) if name[0] == "@" else (AT,)):
                     if j:
                         s.pool.extend(at)
                     else:
@@ -77,23 +87,26 @@ def cmd_search(args):
                     for row, r in zip(rows, res):
                         row["by"][f"{name}||{at}"] = {"move": r["move"]}
                         row.setdefault("raw", r["raw_move"])
-                    if mods:
+                        if name == "@leela":
+                            row["by"]["@leela||0"] = {"move": r["raw_move"]}
+                    if mods and name[0] != "@":
                         d = s.pool.read(K, 6)
                         for m, (net, margin) in mods.items():
                             ch = s.final_choice(d, s.rethink_logits(d, net), margin)
                             for t, (row, r) in enumerate(zip(rows, res)):
                                 row["by"][f"{name}|{m}|{at}"] = {"move": ch.get(t, (r["move"],))[0]}
-                nodes += sum(r["nodes"] for r in res)
+                if name[0] != "@":
+                    nodes, spent = nodes + sum(r["nodes"] for r in res), spent + time.time() - t1
                 s.clear_cache()
             for row in rows:
                 f.write(json.dumps(row) + "\n")
             f.flush()
             with open(f"{args.out}/speed_{k}.json", "w") as g:
-                json.dump({"nps": nodes / (time.time() - t0)}, g)
+                json.dump({"nps": nodes / spent}, g)
             if time.time() - last > 180:
                 last = time.time()
                 m = i + len(part)
-                print(f"[{args.shard}] {m}/{len(recs)} thế | {nodes / (last - t0):.0f} nodes/s | còn tối đa ~{(last - t0) / m * (len(recs) - m) / 60:.0f} phút", flush=True)
+                print(f"[{args.shard}] {m}/{len(recs)} thế | G3 {nodes / spent:.0f} nodes/s | còn tối đa ~{(last - t0) / m * (len(recs) - m) / 60:.0f} phút", flush=True)
 
 
 def cmd_pick(args):
@@ -101,7 +114,7 @@ def cmd_pick(args):
     rows = []
     for i, g in grades.items():
         best = max(g["p"].values())
-        rows.append({a: best - g["p"][b["move"]] for a, b in recs[i]["by"].items()})
+        rows.append({"goc||0": best - g["p"][recs[i]["raw"]], **{a: best - g["p"][b["move"]] for a, b in recs[i]["by"].items()}})
     if not rows:
         raise SystemExit("LỖI: chưa có thế nào được chấm")
     names = list(rows[0])
@@ -118,6 +131,14 @@ def cmd_pick(args):
     for at in SNAPS:
         ref = f"goc||{at}"
         print(f"  {at:>6}{reg[ref]:>16.4f}" + "".join(f"{pct(f'goc|{m}|{at}', ref):>18}" for m in mods))
+    leela = None
+    if f"@leela||{NET_AT}" in names:
+        ref = f"goc||{NET_AT}"
+        print(f"\n=== L. Mạng Leela 20 triệu tham số trong CÙNG bộ search, so với G3 (38,75 triệu) ===")
+        print(f"  {'trực giác, không search':<42}{pct('@leela||0', 'goc||0'):>18}")
+        for k, what in (("leela", "cả mạng Leela"), ("leela c3", "cả mạng Leela, thông số search của Leela"), ("leela-policy", "policy Leela + value G3"), ("leela-value", "policy G3 + value Leela")):
+            print(f"  {f'{what}, {NET_AT} nodes':<52}{pct(f'@{k}||{NET_AT}', ref):>18}")
+        leela = min(("leela", "leela c3"), key=lambda k: reg[f"@{k}||{NET_AT}"])
     ref = f"goc||{AT}"
     print(f"\n=== B. Thông số search ở {AT} nodes, so với cấu hình mặc định không module ===")
     print(f"  {'cấu hình':<14}" + "".join(f"{m or 'không module':>18}" for m in ("", *mods)))
@@ -138,7 +159,7 @@ def cmd_pick(args):
     cands.sort(key=lambda c: c["diff"])
     print("\n  => Đem đi đấu: " + (", ".join(f"{c['name']} ({c['diff']:+.1%})" for c in cands) or "không bản nào tốt hơn mặc định"))
     with open(f"{args.out}/pick.json", "w", encoding="utf-8") as f:
-        json.dump({"cands": cands, "regret": reg, "n": len(rows)}, f, indent=1)
+        json.dump({"cands": cands, "leela": leela and ",".join(f"{k}={v}" for k, v in dict(NETS)[leela].items()), "regret": reg, "n": len(rows)}, f, indent=1)
 
 
 def main():

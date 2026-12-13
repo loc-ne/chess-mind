@@ -733,6 +733,12 @@ def make_search(args, side: str, model, device):
                         rounds=getattr(args, f"rounds_{side}"), wdl_mix=getattr(args, f"wdl_mix_{side}"),
                         backend=args.search_backend, rethink=getattr(args, f"rethink_{side}"))
     msg = srch.pick_precision()
+    if getattr(args, f"net_{side}"):
+        from chess_wm.leela import LeelaNet
+        if srch.pool is None:
+            raise SystemExit("--net-a/b cần search Rust")
+        LeelaNet.from_env().plug(srch, getattr(args, f"net_{side}"))
+        print(f"Search {side.upper()} dùng {getattr(args, f'net_{side}')}", flush=True)
     if msg:
         print(msg, flush=True)
     print(f"Search {side.upper()}: {'Rust' if srch.pool is not None else 'Python'} | Brain {srch.rounds} vòng | "
@@ -823,6 +829,9 @@ def main():
     p.add_argument("--wdl-mix-b", type=float, default=0.0)
     p.add_argument("--rethink-a", type=str, default="", help="G4: checkpoint module nghĩ lại sau khi tính (chess_wm/rethink.py)")
     p.add_argument("--rethink-b", type=str, default="")
+    p.add_argument("--net-a", default="", choices=["", "leela", "leela-policy", "leela-value"],
+                   help="Nghiên cứu: thay cả mạng / chỉ policy / chỉ value bằng mạng Leela (chess_wm/leela.py, biến LEELA_ONNX, LEELA_INDEX)")
+    p.add_argument("--net-b", default="", choices=["", "leela", "leela-policy", "leela-value"])
     p.add_argument("--search-a", type=str, default="", help="Thông số search riêng của một bên, vd c_puct=1.2,fpu_reduction=0.3,policy_temp=1.4")
     p.add_argument("--search-b", type=str, default="")
     p.add_argument("--search-backend", default="auto", choices=["auto", "rust", "python"],
