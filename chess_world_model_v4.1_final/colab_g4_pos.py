@@ -45,7 +45,7 @@ def main():
                 if k in seen or k in ban:
                     continue
                 seen.add(k)
-                rows.append({"f": fen if len(fen.split()) == 6 else k + " 0 1", "m": "", "p": dict(zip(mv, wp)), "g": zlib.crc32(k.encode()) % 1000, "r": 0})
+                rows.append({"f": fen if len(fen.split()) == 6 else k + " 0 1", "m": "", "p": dict(zip(mv, wp)), "n": len(mv), "g": zlib.crc32(k.encode()) % 1000, "r": 0})
                 if len(rows) >= COUNT:
                     break
         if len(rows) >= COUNT:

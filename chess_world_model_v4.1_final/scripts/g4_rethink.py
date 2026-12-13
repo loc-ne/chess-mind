@@ -84,7 +84,8 @@ def cmd_data(args):
                     rows[x].append(d[x])
                 p, kn = np.zeros((len(part), K), np.float32), np.zeros((len(part), K), bool)
                 for t, (r, mv) in enumerate(zip(part, d["moves"])):
-                    floor = max(0.0, min(r["p"].values()) - 0.01)
+                    # n nước đầu là MultiPV; sau đó (thế nóng) là nước G2 chọn được chấm riêng, có thể rất tệ: không dùng làm sàn
+                    floor = max(0.0, min(list(r["p"].values())[:r.get("n", 4)]) - 0.01)
                     for a, u in enumerate(mv):
                         p[t, a], kn[t, a] = r["p"].get(u, floor), u in r["p"]
                 rows["p"].append(p)
