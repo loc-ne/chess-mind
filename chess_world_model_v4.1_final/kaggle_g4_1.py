@@ -1,4 +1,4 @@
-# Kaggle: G4 chặng 4.1 trọn gói — module "nghĩ lại sau khi tính": tạo dữ liệu -> train -> thi -> đấu G3. Save Version -> Save & Run All.
+# Kaggle: G4 chặng 4.1 + 4.2b trọn gói — module "nghĩ lại sau khi tính": tạo dữ liệu -> train -> thi -> đấu G3. Save Version -> Save & Run All.
 # Cần: Internet On, GPU T4 x2, Input có ckpt_g3_final.pt. Dừng giữa chừng: thêm output vào Input rồi chạy lại, phần xong được giữ.
 import glob, json, os, shutil, signal, subprocess, sys, time
 
@@ -50,7 +50,7 @@ for p in glob.glob(f"{INPUT}/**/g4_1/*", recursive=True):  # kết quả của l
     if os.path.isfile(p) and not os.path.exists(f"{OUT}/{os.path.basename(p)}"):
         shutil.copyfile(p, f"{OUT}/{os.path.basename(p)}")
         print("Lấy lại kết quả cũ:", os.path.basename(p), flush=True)
-cfg = {"wdl": WDL, "limit": LIMIT, "model": os.path.getsize(ckpt)}
+cfg = {"v": 2, "wdl": WDL, "limit": LIMIT, "model": os.path.getsize(ckpt)}
 if os.path.exists(f"{OUT}/run.json"):
     with open(f"{OUT}/run.json") as f:
         if json.load(f) != cfg:
@@ -83,14 +83,14 @@ common = ["--ckpt", ckpt, "--out", OUT, "--wdl-mix", WDL, "--syzygy", f"{TMP}/sy
 G4 = "scripts/g4_rethink.py"
 
 stage("2/6 Tạo dữ liệu: G3 search các thế train, chụp cây giữa chừng")
-if os.path.exists(f"{OUT}/mod_latent.pt") and os.path.exists(f"{OUT}/mod_scalar.pt"):
-    print("Đã train xong từ trước, bỏ qua")
+if all(os.path.exists(f"{OUT}/mod_{x}.pt") for x in ("latent", "scalar", "brain")):
+    pass
 else:
     if not os.path.exists(f"{OUT}/data_done"):
         both("tạo dữ liệu", [[G4, "data", *common, "--depth", 6, "--shard", f"{k}/{PROCS}", "--hours", DATA_HOURS] for k in range(PROCS)])
         open(f"{OUT}/data_done", "w").close()
-    stage("3/6 Train module (bản đủ và bản chỉ thấy các con số), G3 đóng băng")
-    todo = [[G4, "train", *common, "--name", x, "--epochs", e] for x, e in (("latent", EPOCHS), ("scalar", 4 * EPOCHS))
+    stage("3/6 Train 3 module (4.1 xem thế cờ, 4.1 chỉ con số, 4.2b Brain nghĩ lại), G3 đóng băng")
+    todo = [[G4, "train", *common, "--name", x, "--epochs", e] for x, e in (("brain", max(1, EPOCHS * 2 // 3)), ("latent", EPOCHS), ("scalar", 4 * EPOCHS))
             if not os.path.exists(f"{OUT}/mod_{x}.pt")]
     both("train", todo)
 
@@ -110,7 +110,7 @@ else:
     costs = []
     for p in glob.glob(f"{OUT}/cost_*.json"):
         with open(p) as f:
-            costs.append(json.load(f)["frac"])
+            costs.append(json.load(f)["by"].get(pick["pick"].split("_")[1], 0.0))
     frac = 0.0 if pick["pick"] == "mid_visits" else min(0.3, max(costs))
     mine = round(NODES * (1 - frac))   # phần thời gian module chiếm trong nước 1 giây
     stage(f"5/6 Đấu: G3 + nghĩ lại ({mine} nodes) với G3 thường ({NODES} nodes), {GAMES} ván")

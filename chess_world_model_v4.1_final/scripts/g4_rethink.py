@@ -232,7 +232,8 @@ def cmd_train(args):
 
 
 # ------------------------------------------------------------------ thi
-VARIANTS = ("base", "final_latent", "final_scalar", "mid_latent", "mid_scalar", "mid_visits")
+EXAM = ("latent", "scalar", "brain")
+VARIANTS = ("base", *(f"final_{x}" for x in EXAM), *(f"mid_{x}" for x in EXAM), "mid_visits")
 
 
 def cmd_exam(args):
@@ -243,25 +244,28 @@ def cmd_exam(args):
     done = read_jsonl(f"{args.out}/search_*.jsonl")
     recs = [r for r in recs if r["id"] not in done]
     _, s, dev = load_search(args)
-    mods = {x: load_rethinker(f"{args.out}/mod_{x}.pt", dev) for x in ("latent", "scalar")}
+    mods = {x: load_rethinker(f"{args.out}/mod_{x}.pt", dev) for x in EXAM}
     # Giá của một lần nghĩ lại, tính ra nodes trên máy này khi đánh MỘT ván
     b0 = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3")
     s.search([b0], movetime=1.0)
     s.clear_cache()
     r = s.search([b0], movetime=1.0)[0]
     nps = r.stats.nodes / r.stats.seconds
-    d = s.pool.read(K)
-    for _ in range(3):
-        s.rethink_logits(d, mods["latent"][0])
-    t = time.time()
-    for _ in range(10):
-        s.rethink_logits(s.pool.read(K), mods["latent"][0])
-    cost = (time.time() - t) / 10
+    read = lambda x: s.pool.read(K, mods[x][0].depth if x in mods else 2)
+    costs = {}
+    for x in EXAM:
+        for j in range(13):
+            if j == 3:
+                t = time.time()
+            s.rethink_logits(read(x), mods[x][0])
+        costs[x] = (time.time() - t) / 10
+    cost = max(costs.values())      # bài thi: mọi bản chịu giá của bản đắt nhất
     # Phần ngân sách mất cho module. Sàn 3%: máy chơi thật là T4, chậm hơn A100
     frac = min(0.3, max(0.03, cost * nps / PLAY))
     play = max(SNAPS[1], round(PLAY * (1 - frac)))
     with open(f"{args.out}/cost_{k}.json", "w") as f:
-        json.dump({"ms": cost * 1000, "nps": nps, "frac": frac, "nodes": play}, f)
+        json.dump({"ms": cost * 1000, "nps": nps, "frac": frac, "nodes": play,
+                   "by": {x: min(0.3, max(0.03, c * nps / PLAY)) for x, c in costs.items()}}, f)
     print(f"[{args.shard}] {len(recs)} thế | một lần nghĩ lại {cost * 1000:.0f} ms, search {nps:.0f} nodes/s "
           f"=> bên có module chỉ được {play} nodes, search thường {PLAY}", flush=True)
     t0 = last = time.time()
@@ -278,16 +282,16 @@ def cmd_exam(args):
                     row["raw"] = res["raw_move"]
             s.pool.start(pos, play)
             s._run_pool()
-            d = s.pool.read(K)
-            for x in ("latent", "scalar"):
+            for x in EXAM:
+                d = read(x)
                 put(f"final_{x}", s.final_choice(d, s.rethink_logits(d, mods[x][0]), mods[x][1]["margin"]))
             s.pool.extend(PLAY)
             s._run_pool()
             put("base")
-            for x in ("latent", "scalar", "visits"):
+            for x in (*EXAM, "visits"):
                 s.pool.start(pos, play // 2)
                 s._run_pool()
-                d = s.pool.read(K)
+                d = read(x)
                 lg = s.rethink_logits(d, mods[x][0] if x in mods else None)
                 s.pool.set_root_prior(s.new_prior(d, lg, args.mix))
                 s.pool.extend(play if x != "visits" else PLAY)
@@ -311,7 +315,7 @@ def cmd_pick(args):
     if not rows:
         raise SystemExit("LỖI: chưa có thế nào được chấm")
     name = {"base": "search thường (mốc)", "final_latent": "cuối, đủ", "final_scalar": "cuối, chỉ số", "mid_latent": "giữa, đủ",
-            "mid_scalar": "giữa, chỉ số", "mid_visits": "giữa, không module"}
+            "mid_scalar": "giữa, chỉ số", "final_brain": "cuối, 4.2b Brain", "mid_brain": "giữa, 4.2b Brain", "mid_visits": "giữa, không module"}
     print(f"\n=== {len(rows)} thế G3 chưa học, cùng thời gian, Stockfish 19 chấm ===")
     print(f"  {'cách':<22}{'regret':>9}{'so với mốc (95%)':>30}{'sai ≥5%':>10}{'tốt hơn':>10}{'kém hơn':>10}")
     out = {}
