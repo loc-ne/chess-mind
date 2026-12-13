@@ -27,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from chess_wm import ChessWorldModelV4, WorldModelConfig  # noqa: E402
 from chess_wm.grounded_search import GroundedPUCT  # noqa: E402
-from chess_wm.rethink import Rethinker, base_logits, run_module  # noqa: E402
+from chess_wm.rethink import Rethinker, base_logits, module_latents, run_module  # noqa: E402
 from scripts.g4_probe import board_of, boot, mean, open_append, read_jsonl  # noqa: E402
 
 K = 4
@@ -59,7 +59,7 @@ def cmd_data(args):
     src = args.positions or f"{ROOT}/positions/g4_train.jsonl.gz"
     with (gzip.open if src.endswith(".gz") else open)(src, "rt", encoding="utf-8") as f:
         recs = [json.loads(line) for line in f][:args.limit or None][k::n]
-    size, t0, last = args.trees * 32, time.time(), time.time()
+    size, t0, last = args.trees * -(-1024 // args.trees), time.time(), time.time()     # ~1024 thế một file, không đổi theo --trees
     _, s, _ = load_search(args)
     snaps = [int(x) for x in args.snaps.split(",")] if args.snaps else SNAPS
     made = new = 0
@@ -92,7 +92,7 @@ def cmd_data(args):
                 rows["best"].append(np.array([max(r["p"].values()) for r in part], np.float32))
                 rows["g"].append(np.array([r["g"] for r in part], np.int16))
                 rows["snap"].append(np.full(len(part), snap, np.int32))
-        np.savez(path + ".tmp.npz", **{x: np.concatenate(v) for x, v in rows.items()})
+        np.savez_compressed(path + ".tmp.npz", **{x: np.concatenate(v) for x, v in rows.items()})
         os.replace(path + ".tmp.npz", path)
         new += min(size, len(recs) - c)
         made += min(size, len(recs) - c)
@@ -133,8 +133,9 @@ def cmd_train(args):
     files = sorted(x for x in glob.glob(f"{args.out}/data_*.npz") if ".tmp" not in x)
     if not files:
         raise SystemExit("LỖI: không có dữ liệu để train")
-    spec = MODS[args.name]
-    depth = spec.get("depth", 2)
+    names = args.name.split(",")        # nhiều module học chung từng lô: latent của G3 chỉ phải tính một lần
+    specs = {n: MODS[n] for n in names}
+    depth = max(x.get("depth", 2) for x in specs.values())
     cols = {x: [] for x in (*KEYS, *(("line",) if depth > 2 else ()), "p", "known", "best", "g")}
     for x in files:
         with np.load(x) as z:
@@ -154,18 +155,22 @@ def cmd_train(args):
     print(f"[{args.name}] {len(i_tr)} mẫu train, {len(i_tu)} mẫu chỉnh | {known:.0%} nước có điểm Stockfish trực tiếp", flush=True)
     if not len(i_tr) or not len(i_tu):
         raise SystemExit("LỖI: thiếu dữ liệu")
-    latent = args.name != "scalar"
+    latent = any(n != "scalar" for n in names)
     model = None
     cfg_d = 8
     amp, amp_dtype = False, torch.float16
     if latent:
         model, s, _ = load_search(args)
         amp, amp_dtype, cfg_d = s.amp, s.amp_dtype, model.cfg.d_model
-    net = Rethinker(d_model=cfg_d, k=K, **{"d": 256, **spec}).to(dev)
     use_hist = s.use_history if latent else True
-    ema = copy.deepcopy(net).eval().requires_grad_(False)
-    print(f"[{args.name}] {sum(x.numel() for x in net.parameters()) / 1e6:.2f}M tham số", flush=True)
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.05)
+    nets, emas, opts = {}, {}, {}
+    for n in names:
+        torch.manual_seed(0)
+        nets[n] = Rethinker(d_model=cfg_d if n != "scalar" else 8, k=K, **{"d": 256, **specs[n]}).to(dev)
+        emas[n] = copy.deepcopy(nets[n]).eval().requires_grad_(False)
+        opts[n] = torch.optim.AdamW(nets[n].parameters(), lr=args.lr, weight_decay=0.05)
+        print(f"[{n}] {sum(x.numel() for x in nets[n].parameters()) / 1e6:.2f}M tham số", flush=True)
+    share = lambda b: module_latents(model, b, 1 + depth * K, use_hist, amp_dtype if amp else None) if latent else None
     bs = args.batch
     per = max(1, len(i_tr) // bs)
     total, step, t0 = per * args.epochs, 0, time.time()
@@ -174,16 +179,20 @@ def cmd_train(args):
         b = {c: data[c][idx].to(dev, non_blocking=True) for c in cols if c not in ("g", "known")}
         return b
 
-    def evaluate(net_):
-        out = {x: [] for x in ("l", "b", "p", "best")}
+    def evaluate():
+        outs = {n: {x: [] for x in ("l", "b", "p", "best")} for n in names}
         with torch.no_grad():
             for i in range(0, len(i_tu), 64):
                 b = batch(i_tu[i:i + 64])
-                out["l"].append(run_module(net_, model, b, use_hist, amp_dtype if amp else None))
-                out["b"].append(base_logits(b["stat"], b["aid"]))
-                out["p"].append(b["p"])
-                out["best"].append(b["best"])
-        o = {x: torch.cat(v) for x, v in out.items()}
+                z = share(b)
+                for n, out in outs.items():
+                    out["l"].append(run_module(emas[n], model, b, use_hist, amp_dtype if amp else None, z))
+                    out["b"].append(base_logits(b["stat"], b["aid"]))
+                    out["p"].append(b["p"])
+                    out["best"].append(b["best"])
+        return {n: best_margin({x: torch.cat(v) for x, v in out.items()}) for n, out in outs.items()}
+
+    def best_margin(o):
         best = None
         for m in (0.0, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 1.5):
             r, r0, ch = regret_at(o["l"], o["b"], o["p"], o["best"], m)
@@ -193,43 +202,47 @@ def cmd_train(args):
                 best = x
         return best
 
-    pick, ep, last = None, 0, t0
+    pick, ep, last = {}, 0, t0
     gen = torch.Generator().manual_seed(0)
     while step < total:
-        net.train()
+        [x.train() for x in nets.values()]
         perm = i_tr[torch.randperm(len(i_tr), generator=gen)]
-        run = nb = 0.0
+        run, nb = dict.fromkeys(names, 0.0), 0
         for i in range(per):
             frac = step / total
             lr = args.lr * min(1.0, (step + 1) / min(300, max(1, total // 10))) * (0.02 + 0.98 * 0.5 * (1 + np.cos(np.pi * frac)))
-            for pg in opt.param_groups:
-                pg["lr"] = lr
             b = batch(perm[i * bs:(i + 1) * bs])
-            loss, er = target_loss(run_module(net, model, b, use_hist, amp_dtype if amp else None), b["p"], b["best"], b["aid"])
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-            if not torch.isfinite(gn):
-                raise SystemExit("LỖI: gradient không hữu hạn")
-            opt.step()
-            with torch.no_grad():
-                w = min(0.998, (step + 1) / (step + 10))
-                for a, c in zip(ema.parameters(), net.parameters()):
-                    a.lerp_(c, 1 - w)
-            step += 1
-            run, nb = run + float(loss.detach()), nb + 1
+            z = share(b)
+            for n, net in nets.items():
+                opt = opts[n]
+                for pg in opt.param_groups:
+                    pg["lr"] = lr
+                loss, er = target_loss(run_module(net, model, b, use_hist, amp_dtype if amp else None, z), b["p"], b["best"], b["aid"])
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                if not torch.isfinite(gn):
+                    raise SystemExit("LỖI: gradient không hữu hạn")
+                opt.step()
+                with torch.no_grad():
+                    w = min(0.998, (step + 1) / (step + 10))
+                    for a, c in zip(emas[n].parameters(), net.parameters()):
+                        a.lerp_(c, 1 - w)
+                run[n] += float(loss.detach())
+            step, nb = step + 1, nb + 1
             if time.time() - last > 120:
                 last = time.time()
-                print(f"[{args.name}] bước {step}/{total} | loss {run / nb:.4f} | còn ~{(last - t0) / step * (total - step) / 60:.0f} phút", flush=True)
+                print(f"[{args.name}] bước {step}/{total} | loss {' '.join(f'{v / nb:.4f}' for v in run.values())} | còn ~{(last - t0) / step * (total - step) / 60:.0f} phút", flush=True)
         ep += 1
-        e = evaluate(ema)
-        print(f"[{args.name}] epoch {ep}/{args.epochs} | loss {run / nb:.4f} | tập chỉnh: regret {e['base']:.4f} -> {e['regret']:.4f} "
-              f"(margin {e['margin']}, đổi {e['changed']:.1%}: tốt hơn {e['better']:.1%}, kém hơn {e['worse']:.1%})", flush=True)
-        if pick is None or e["regret"] < pick["regret"]:
-            pick = {**e, "epoch": ep}
-            torch.save({"args": ema.args, "model": ema.state_dict(), "tune": pick, "play": {"margin": e["margin"]}}, f"{args.out}/mod_{args.name}.tmp")
-    os.replace(f"{args.out}/mod_{args.name}.tmp", f"{args.out}/mod_{args.name}.pt")
-    print(f"[{args.name}] Xong sau {(time.time() - t0) / 60:.0f} phút, giữ epoch {pick['epoch']}", flush=True)
+        for n, e in evaluate().items():
+            print(f"[{n}] epoch {ep}/{args.epochs} | loss {run[n] / nb:.4f} | tập chỉnh: regret {e['base']:.4f} -> {e['regret']:.4f} "
+                  f"(margin {e['margin']}, đổi {e['changed']:.1%}: tốt hơn {e['better']:.1%}, kém hơn {e['worse']:.1%})", flush=True)
+            if n not in pick or e["regret"] < pick[n]["regret"]:
+                pick[n] = {**e, "epoch": ep}
+                torch.save({"args": emas[n].args, "model": emas[n].state_dict(), "tune": pick[n], "play": {"margin": e["margin"]}}, f"{args.out}/mod_{n}.tmp")
+    for n in names:
+        os.replace(f"{args.out}/mod_{n}.tmp", f"{args.out}/mod_{n}.pt")
+        print(f"[{n}] Xong sau {(time.time() - t0) / 60:.0f} phút, giữ epoch {pick[n]['epoch']}", flush=True)
 
 
 # ------------------------------------------------------------------ thi
@@ -356,7 +369,7 @@ def main():
     ap.add_argument("--trees", type=int, default=32)
     ap.add_argument("--wdl-mix", type=float, default=0.5)
     ap.add_argument("--syzygy", default="")
-    ap.add_argument("--name", choices=list(MODS), default="latent")
+    ap.add_argument("--name", default="latent", help=f"module cần train, nhiều cái thì cách nhau dấu phẩy: {', '.join(MODS)}")
     ap.add_argument("--depth", type=int, default=2, help="data: đọc mỗi biến bao nhiêu nước (4.2 cần 6)")
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--batch", type=int, default=128)

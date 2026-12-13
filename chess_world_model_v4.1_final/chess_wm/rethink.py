@@ -177,19 +177,23 @@ def brain_rerun(model, b: Dict[str, torch.Tensor], use_history: bool = True, amp
     return rerun
 
 
-def run_module(net, model, b: Dict[str, torch.Tensor], use_history: bool, amp_dtype) -> torch.Tensor:
-    """Chạy module trên một lô đọc từ PuctPool.read (tensor trên GPU). amp_dtype None = không autocast."""
-    z = rr = None
+def module_latents(model, b: Dict[str, torch.Tensor], n: int, use_history: bool, amp_dtype) -> torch.Tensor:
+    """Latent fp32 của n bàn cờ đầu. Bàn cờ xếp theo độ sâu nên module nông dùng được phần đầu của latent tính cho module sâu."""
+    x = {k: v[:, :n] if k in ("board", "castling", "hist", "ep", "check", "mask") else v for k, v in b.items()}
+    with torch.no_grad(), torch.autocast(b["mask"].device.type, dtype=amp_dtype or torch.bfloat16, enabled=amp_dtype is not None):
+        return board_latents(model, x, use_history).float()
+
+
+def run_module(net, model, b: Dict[str, torch.Tensor], use_history: bool, amp_dtype, z: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Chạy module trên một lô đọc từ PuctPool.read (tensor trên GPU). amp_dtype None = không autocast. z: latent tính sẵn (module_latents)."""
+    rr = None
     if net.latent:
         n = 1 + net.depth * net.k
-        x = {k: v[:, :n] if k in ("board", "castling", "hist", "ep", "check", "mask") else v for k, v in b.items()}
-        with torch.no_grad(), torch.autocast(b["mask"].device.type, dtype=amp_dtype or torch.bfloat16, enabled=amp_dtype is not None):
-            z = board_latents(model, x, use_history)
-        z = z.float()
+        z = module_latents(model, b, n, use_history, amp_dtype) if z is None else z[:, :n]
         if net.brain:
             # Có gradient thì chỉ dùng bf16 (fp16 không có loss scaling)
             rr = brain_rerun(model, b, use_history, amp_dtype if amp_dtype == torch.bfloat16 or not torch.is_grad_enabled() else None)
-    return net(z, b["mask"], b["aid"], b["stat"], b["root_v"], b.get("line"), rr)
+    return net(z if net.latent else None, b["mask"], b["aid"], b["stat"], b["root_v"], b.get("line"), rr)
 
 
 def load_rethinker(path: str, device) -> tuple:
