@@ -143,7 +143,13 @@ def board_latents(model, d: Dict[str, torch.Tensor], use_history: bool = True, r
     sel = d["mask"].bool().view(-1).nonzero().squeeze(1)
     g = lambda k: d[k].reshape(B * M, *d[k].shape[2:])[sel]
     sq, rule = build_features(g("board"), g("castling"), g("ep"), g("check"))
-    z = model.reason(model.encode(sq, rule), history_feats=g("hist") if use_history else None, rounds=rounds)
+    h = g("hist") if use_history else None
+    fast = model.__dict__.get("_half_copy")     # bản fp16 trọn vẹn do pick_precision() tạo: nhanh hơn autocast
+    if fast is not None:
+        with torch.autocast(sq.device.type, enabled=False):
+            z = fast.reason(fast.encode(sq.half(), rule.half()), history_feats=None if h is None else h.half(), rounds=rounds)
+    else:
+        z = model.reason(model.encode(sq, rule), history_feats=h, rounds=rounds)
     out = z.new_zeros((B * M, *z.shape[1:]))
     return out.index_copy_(0, sel, z).view(B, M, *z.shape[1:])
 

@@ -56,7 +56,8 @@ def pool_pos(b: chess.Board):
 # ------------------------------------------------------------------ dữ liệu
 def cmd_data(args):
     k, n = map(int, args.shard.split("/"))
-    with gzip.open(args.positions or f"{ROOT}/positions/g4_train.jsonl.gz", "rt", encoding="utf-8") as f:
+    src = args.positions or f"{ROOT}/positions/g4_train.jsonl.gz"
+    with (gzip.open if src.endswith(".gz") else open)(src, "rt", encoding="utf-8") as f:
         recs = [json.loads(line) for line in f][:args.limit or None][k::n]
     size, t0, last = args.trees * 32, time.time(), time.time()
     _, s, _ = load_search(args)
