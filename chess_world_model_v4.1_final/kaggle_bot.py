@@ -3,7 +3,7 @@
 # Cần: Internet On, Accelerator GPU T4, Secret LICHESS_TOKEN, và dataset chứa file .pt của model.
 import glob, os, shutil, subprocess, sys
 
-TC = globals().get("TC", "180+2")
+TC = globals().get("TC", "60+1,180+0,180+2")
 HOURS = globals().get("HOURS", 11)       # phiên Kaggle tối đa 12 giờ
 EXTRA = globals().get("EXTRA", [])       # vd ["--bots-only", "--range", "400"]
 CODE = globals().get("CODE", "/tmp/chess-mind/chess_world_model_v4.1_final")
