@@ -1,5 +1,6 @@
 # Kaggle: G4 chặng 4.0, KHÔNG train. Chạy bằng Save Version -> Save & Run All.
 #   1) G3 đấu chính nó để chọn mức WDL mix (0.25 / 0.75 / 1.0 với 0.5)   2) đo search còn chọn sai bao nhiêu, có gì để sửa không
+# Bản nhanh (~1 giờ): đặt MIXES = [] và LIMIT = 500 trước %run -i => bỏ phần chọn WDL, chỉ đo 500 thế ngẫu nhiên.
 # Cần: Internet On, GPU T4 x2, Input có ckpt_g3_final.pt. Hết giờ giữa chừng: thêm output vào Input rồi chạy lại, phần xong được giữ.
 import glob, os, shutil, subprocess, sys
 

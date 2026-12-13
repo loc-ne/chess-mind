@@ -68,7 +68,10 @@ def cmd_search(args):
     from chess_wm.grounded_search import GroundedPUCT
     k, n = map(int, args.shard.split("/"))
     with gzip.open(args.positions, "rt", encoding="utf-8") as f:
-        recs = [json.loads(line) for line in f][:args.limit or None][k::n]
+        recs = [json.loads(line) for line in f]
+    if args.limit:  # bản nhanh: lấy nhóm ngẫu nhiên trước vì kết luận dựa trên nhóm này
+        recs = sorted(recs, key=lambda r: r["part"] != "rand")[:args.limit]
+    recs = recs[k::n]
     done = read_jsonl(f"{args.out}/search_*.jsonl")
     recs = [r for r in recs if r["id"] not in done]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
