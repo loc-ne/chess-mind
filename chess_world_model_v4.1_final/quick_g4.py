@@ -1,5 +1,5 @@
 # G4 gọn: tạo dữ liệu, train 4.1 và 4.2b, thi, rồi bản tốt nhất đấu G3.
-# Kaggle (T4 x2, Internet On): Input có ckpt_g3_final.pt. Input có thêm g4_module.pt => chỉ đấu. Colab (A100/L4, có Drive): tự tắt máy khi xong, không đấu nếu
+# Kaggle (T4 x2, Internet On): Input có ckpt_g3_final.pt. Input có thêm g4_module.pt / mod_*.pt => chỉ đấu. Colab (A100/L4, có Drive): tự tắt máy khi xong, không đấu nếu
 # không đặt GAMES (đem g4_module.pt sang Kaggle đấu miễn phí); dữ liệu chép dần lên Drive, đứt thì chạy lại là làm tiếp.
 # Các bản học cùng dữ liệu, thi cùng thế. Trận đấu ngắn ở 400 nodes nên Elo chỉ là sơ bộ. Module: OUT/g4_module.pt (dùng với --rethink).
 import glob, json, os, shutil, subprocess, sys, threading, time
@@ -15,6 +15,7 @@ POS = globals().get("POS", "")              # file thế cờ riêng; "" = tự 
 TEST = globals().get("TEST", 2500)
 GAMES = globals().get("GAMES", 0 if COLAB else 300)         # 0 = không đấu
 NODES = 400
+BIG = globals().get("BIG", 1600)             # chỉ đấu: số nodes của trận cuối (0 = bỏ)
 SYZ = globals().get("SYZ", "")
 AUTO_OFF = globals().get("AUTO_OFF", COLAB)
 DRIVE = "/content/drive/MyDrive/ckpt_v4_1_pro"
@@ -53,18 +54,44 @@ def sync(src, dst, stop):
             return
 
 
-def play(ck, pick, games):
-    mine = NODES - {"scalar": 0, "latent": 9, "brain": 30}[pick]      # trừ số bàn cờ module phải chạy qua G3
-    stage(f"Đấu: G3 + module '{pick}' ({mine} nodes) với G3 thường ({NODES} nodes), {games} ván")
-    both([[sys.executable, "eval_arena.py", "--ckpt-a", ck, "--ckpt-b", ck, "--mode-a", "puct", "--mode-b", "puct", "--nodes-a", mine, "--nodes-b", NODES,
-           "--wdl-mix-a", 0.5, "--wdl-mix-b", 0.5, "--rethink-a", f"{OUT}/g4_module.pt", "--games", games, "--openings", "book", "--workers", n_gpu,
-           "--pgn-out", f"{OUT}/match.pgn", "--result-json", f"{OUT}/match.json", *(["--syzygy", SYZ] if SYZ else [])]], gpu=False)
-    sys.path[:0] = [CODE, f"{CODE}/scripts"]
+def play(ck, path, pick, games, nodes=NODES):
+    """Trả (Elo, sai số) của G3 + module so với G3 thường, cùng thời gian."""
+    mine = nodes - {"scalar": 0, "latent": 9, "brain": 30}[pick]      # trừ số bàn cờ module phải chạy qua G3
+    stage(f"Đấu: G3 + module '{pick}' ({mine} nodes) với G3 thường ({nodes} nodes), {games} ván")
+    res = f"{OUT}/match_{pick}_{nodes}"
+    both([[sys.executable, "eval_arena.py", "--ckpt-a", ck, "--ckpt-b", ck, "--mode-a", "puct", "--mode-b", "puct", "--nodes-a", mine, "--nodes-b", nodes,
+           "--wdl-mix-a", 0.5, "--wdl-mix-b", 0.5, "--rethink-a", path, "--games", games, "--openings", "book", "--workers", n_gpu,
+           "--pgn-out", f"{res}.pgn", "--result-json", f"{res}.json", *(["--syzygy", SYZ] if SYZ else [])]], gpu=False)
+    if CODE not in sys.path:
+        sys.path[:0] = [CODE, f"{CODE}/scripts"]
     from g2_pipeline import elo_line
-    e, err, r = elo_line(f"{OUT}/match.json")
-    stage("ELO SƠ BỘ")
-    print(f"G3 + nghĩ lại ({pick}) với G3: {e:+.1f} ±{err:.1f}  (W{r['w']} D{r['d']} L{r['l']})")
-    print("=> " + ("THẮNG vượt sai số" if e > err else "THUA vượt sai số" if e < -err else "chưa phân thắng bại, cần nhiều ván hơn"))
+    e, err, r = elo_line(f"{res}.json")
+    stage("ELO")
+    print(f"G3 + nghĩ lại ({pick}, {nodes} nodes) với G3: {e:+.1f} ±{err:.1f}  (W{r['w']} D{r['d']} L{r['l']})")
+    print("=> " + ("THẮNG vượt sai số" if e > err else "THUA vượt sai số" if e < -err else "chưa phân thắng bại, cần nhiều ván hơn"), flush=True)
+    return e, err
+
+
+def match_only(ck, files):
+    """Kaggle: đấu từng module ở 400 nodes, rồi bản thắng đấu ở số nodes gần lúc bot chơi thật (module chỉ học từ cây 200-400 nodes)."""
+    import torch
+    mods, out = {}, []
+    for f in files:
+        c = torch.load(f, map_location="cpu", weights_only=False)
+        if not c.get("model"):
+            continue
+        n = "brain" if c["args"]["brain"] else "latent" if c["args"]["latent"] else "scalar"
+        if n not in mods:
+            mods[n] = f"{OUT}/play_{n}.pt"
+            torch.save({**c, "play": {**c["play"], "mode": "final"}}, mods[n])
+    for n, f in mods.items():
+        out.append((n, NODES, *play(ck, f, n, globals().get("GAMES_ONLY", 600))))
+    best = max(out, key=lambda x: x[2])
+    if best[2] > 0 and BIG:
+        out.append((best[0], BIG, *play(ck, mods[best[0]], best[0], globals().get("GAMES_BIG", 400), BIG)))
+    stage("TỔNG KẾT")
+    for n, k, e, err in out:
+        print(f"  {n:<8} {k:>5} nodes: {e:+.1f} ±{err:.1f} Elo", flush=True)
 
 
 def stage(s):
@@ -110,7 +137,7 @@ def main():
         raise SystemExit("LỖI: Drive chưa có g4/g4_pos.jsonl.gz. Chạy colab_g4_pos.py trên máy CPU trước (miễn phí), rồi mới mở GPU.")
     minutes = given or (300 if pos else 14)
     vram = int(subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout.split()[0])
-    mod = [] if COLAB else glob.glob(globals().get("INPUT", "/kaggle/input") + "/**/g4_module.pt", recursive=True)
+    mod = [] if COLAB else [p for n in ("g4_module", "mod_*") for p in sorted(glob.glob(globals().get("INPUT", "/kaggle/input") + f"/**/{n}.pt", recursive=True))]
     print("Thế để học:", pos or "68k thế sẵn có", f"| VRAM {vram / 1024:.0f} GB", flush=True)
     install()
     os.environ.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
@@ -119,10 +146,7 @@ def main():
     os.makedirs(f"{OUT}/train")
     shutil.copyfile(hits[0], ck)
     if mod:
-        import torch
-        shutil.copyfile(mod[0], f"{OUT}/g4_module.pt")
-        a = torch.load(mod[0], map_location="cpu", weights_only=False)["args"]
-        play(ck, "brain" if a["brain"] else "latent" if a["latent"] else "scalar", globals().get("GAMES_ONLY", 600))
+        match_only(ck, mod)
         os.remove(ck)
         return
     for sub in ("test", "train"):     # dữ liệu của lần chạy trước bị ngắt: dùng lại, chỉ làm phần thiếu
@@ -172,9 +196,9 @@ def main():
         c["play"] = {**c["play"], "mode": "final"}
         torch.save(c, f"{OUT}/g4_module.pt")
     if pick and GAMES:
-        play(ck, pick, GAMES)
+        play(ck, f"{OUT}/g4_module.pt", pick, GAMES)
     if keep:
-        for p in ("g4_module.pt", "quick.json", "match.json", "match.pgn", "train/mod_brain.pt", "train/mod_latent.pt", "train/mod_scalar.pt"):
+        for p in ("g4_module.pt", "quick.json", "train/mod_brain.pt", "train/mod_latent.pt", "train/mod_scalar.pt"):
             if os.path.exists(f"{OUT}/{p}"):
                 shutil.copyfile(f"{OUT}/{p}", f"{keep}/{os.path.basename(p)}")
         print(f"Đã lưu vào {keep}", flush=True)
