@@ -115,7 +115,7 @@ def main():
     h = []
     for _ in range(60):
         out = {k: x[0] for k, x in model.forward_play(*inputs(b), 1).items()}
-        loss, log = compare_loss(model, out, b, cfg)
+        loss, log = compare_loss(model, out, b, cfg, kind="kl")
         opt.zero_grad()
         loss.backward()
         opt.step()

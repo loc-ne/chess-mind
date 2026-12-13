@@ -6,7 +6,12 @@ import glob, os, random, shutil, subprocess, sys, time
 
 HOURS = globals().get("HOURS", 1.2)            # giờ train thật (chưa kể ~15 phút cài đặt)
 AUTO_OFF = globals().get("AUTO_OFF", True)
-NAME = globals().get("NAME", "run1")
+KIND = globals().get("KIND", "diff")            # loss so nước: diff | ce | kl (chess_wm/compare.py)
+TRIAL = globals().get("TRIAL", "")             # vd "diff,ce": thi nhanh từng bản TRIAL_MIN phút rồi tắt máy, không train thật
+TRIAL_MIN = globals().get("TRIAL_MIN", 10)
+NAME = globals().get("NAME", "trial" if TRIAL else "run2")
+if TRIAL:
+    HOURS = TRIAL_MIN / 60
 CODE = "/content/chess-mind/chess_world_model_v4.1_final"
 DRIVE = "/content/drive/MyDrive"
 CKPT = f"{DRIVE}/ckpt_v4_1_pro"
@@ -83,10 +88,17 @@ def setup():
 def start():
     boards = setup()
     os.makedirs(OUT, exist_ok=True)
-    base = (f'"{sys.executable}" -u train_g4.py --init-from {LOC}/g3.pt --golden {LOC}/gold --hot-dir {LOC}/hot --out-dir "{OUT}" --hours {HOURS}')
+    base = (f'"{sys.executable}" -u train_g4.py --init-from {LOC}/g3.pt --golden {LOC}/gold --hot-dir {LOC}/hot --out-dir "{OUT}" --hours {HOURS} --kind {KIND} --guard 0.45')
     # Hết VRAM (mã 3) thì hạ nửa batch, gấp đôi tích lũy
-    cmd = (f"cd {CODE}; B={boards}; A={3 * 1024 // boards}; for i in 1 2 3; do {base} --boards $B --accum $A; rc=$?; "
-           f"[ $rc -ne 3 ] && break; B=$((B/2)); A=$((A*2)); echo \"=> hạ xuống $B bàn cờ\"; done; echo $rc > {RC}")
+    if TRIAL:
+        from shlex import quote
+        one = [f'{sys.executable} -u train_g4.py --init-from {LOC}/g3.pt --golden {LOC}/gold --hot-dir {LOC}/hot --out-dir /content/trial/{k} --hours {HOURS} '
+               f'--kind {k} --val-batches 60 --val-at 0.5 --boards {boards} --accum {3 * 1024 // boards}' for k in TRIAL.split(",")]
+        show = f"{sys.executable} scripts/g4_trial.py /content/trial"
+        cmd = f"rm -rf /content/trial; cd {CODE}; " + "; ".join(f"echo; echo '##### BẢN {k}'; {c}" for k, c in zip(TRIAL.split(","), one)) + (
+            f"; {show}; rc=$?; mkdir -p {quote(OUT)}; for k in {TRIAL.replace(',', ' ')}; do cp /content/trial/$k/train_log.jsonl {quote(OUT)}/$k.jsonl; done; echo $rc > {RC}")
+    else:
+        cmd = full(base, boards)
     if os.path.exists(RC):
         os.remove(RC)
     with open(LOG, "w") as f:
@@ -95,6 +107,11 @@ def start():
     with open(PID, "w") as f:
         f.write(str(p.pid))
     print(f"Train chạy nền. Muốn dừng hẳn:  !kill -TERM -- -{p.pid}", flush=True)
+
+
+def full(base, boards):
+    return (f"cd {CODE}; B={boards}; A={3 * 1024 // boards}; for i in 1 2 3; do {base} --boards $B --accum $A; rc=$?; "
+           f"[ $rc -ne 3 ] && break; B=$((B/2)); A=$((A*2)); echo \"=> hạ xuống $B bàn cờ\"; done; echo $rc > {RC}")
 
 
 try:
@@ -118,6 +135,6 @@ except SystemExit as e:
     off()
 else:
     shutil.copyfile(LOG, f"{OUT}/colab_{time.strftime('%m%d_%H%M')}.log")
-    ok = os.path.exists(RC) and open(RC).read().strip() == "0" and os.path.exists(f"{OUT}/ckpt_g4_final.pt")
+    ok = os.path.exists(RC) and open(RC).read().strip() == "0" and (TRIAL or os.path.exists(f"{OUT}/ckpt_g4_final.pt"))
     print(f"\n{'XONG' if ok else 'DỪNG VÌ LỖI (log đã lưu lên Drive)'}: {OUT}", flush=True)
     off()

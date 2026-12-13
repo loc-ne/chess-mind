@@ -37,9 +37,12 @@ def main():
     ap.add_argument("--boards", type=int, default=1024, help="số bàn cờ mỗi micro-batch")
     ap.add_argument("--accum", type=int, default=3)
     ap.add_argument("--hot-frac", type=float, default=0.08)
-    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--min-lr", type=float, default=2e-6)
     ap.add_argument("--rank", type=float, default=1.0, help="trọng số loss so nước")
+    ap.add_argument("--kind", default="diff", choices=["diff", "diff200", "kl", "ce"], help="loss so nước, xem chess_wm/compare.py")
+    ap.add_argument("--val-at", default="0.25,0.5,0.75")
+    ap.add_argument("--guard", type=float, default=0.0, help=">0: từ phần thời gian này, VAL và VAL-NÓNG cùng kém G3 rõ thì dừng (mã 4)")
     ap.add_argument("--mix", type=float, default=0.5, help="WDL mix mà search sẽ dùng")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--workers", type=int, default=0)
@@ -91,21 +94,29 @@ def main():
     vals = [(t, DataLoader(CompareDataset(f, args.boards, shuffle=False, max_batches=args.val_batches), num_workers=1, **kw))
             for t, f in (("VAL", gval), ("VAL-NÓNG", hval)) if f]
     total = args.hours * 3600
-    print(f"G4 so nước: {sum(p.numel() for p in raw_p) / 1e6:.2f}M tham số học | {args.hours} giờ | {args.accum} x {args.boards} bàn cờ mỗi bước | "
+    print(f"G4 so nước ({args.kind}): {sum(p.numel() for p in raw_p) / 1e6:.2f}M tham số học | {args.hours} giờ | {args.accum} x {args.boards} bàn cờ mỗi bước | "
           f"{len(gold)} file golden, {len(hot)} file nóng ({args.hot_frac:.0%}) | {workers} worker", flush=True)
 
     first = {}
 
     def run_val():
+        worse = []
         for tag, vl in vals:
             m = evaluate(avg, vl, dev, amp, args.mix)
             if not m:
                 continue
             b = first.setdefault(tag, m)
-            print(f"  >>> {tag} @ {step} | SO NƯỚC bằng value: regret {m['regret_v']:.4f} ({m['regret_v'] / b['regret_v'] - 1:+.0%} so với G3), xếp đúng "
+            d = m["each"] - b["each"]          # cùng các thế: so từng thế một nên ít nhiễu
+            ci = 1.96 * float(d.std()) / len(d) ** 0.5
+            worse.append(float(d.mean()) > ci)
+            print(f"  >>> {tag} @ {step} | SO NƯỚC bằng value: regret {m['regret_v']:.4f} (so với G3 {float(d.mean()) / b['regret_v']:+.1%} ±{ci / b['regret_v']:.1%}), xếp đúng "
                   f"{m['pair']:.2%} | policy: đúng nước 1 {m['top1']:.2%}, regret {m['regret_p']:.4f} | sai số value {m['mae']:.4f}", flush=True)
             with open(f"{args.out_dir}/train_log.jsonl", "a", encoding="utf-8") as f:
-                f.write(json.dumps({"step": step, "set": tag, **m}) + "\n")
+                f.write(json.dumps({"step": step, "set": tag, "kind": args.kind, "diff": float(d.mean()), "ci": ci, **{k: v for k, v in m.items() if k != "each"}}) + "\n")
+
+        if worse and all(worse) and args.guard and used >= args.guard * total:
+            print("DỪNG SỚM: kém G3 rõ ở mọi bộ VAL, train tiếp chỉ tốn đơn vị.", flush=True)
+            os._exit(4)
 
     def save(path, final=False):
         d = {"version": "g4", "step": step, "epoch": 0, "cfg": cfg.__dict__, "model": avg.state_dict(), "used": used, "first": first}
@@ -125,7 +136,7 @@ def main():
         fwd = torch.compile(model.forward_play, dynamic=False)
     model.train()
     run, n_run, micro, bad, rows = {}, 0, 0, 0, 0
-    val_at = [f * total for f in (0.25, 0.5, 0.75)]
+    val_at = [f * total for f in map(float, args.val_at.split(","))]
     val_at = [x for x in val_at if x > used]
     t_last = t_log = t_save = time.time()
     u_log = used
@@ -143,7 +154,7 @@ def main():
             print(f"torch.compile không chạy được ({type(e).__name__}) => train không compile", flush=True)
             fwd = model.forward_play
             continue
-        loss, log = compare_loss(model, out, b, cfg, args.mix, w_rank=args.rank)
+        loss, log = compare_loss(model, out, b, cfg, args.mix, w_rank=args.rank, kind=args.kind)
         (loss / args.accum).backward()
         for k, v in log.items():
             run[k] = run.get(k, 0.0) + v

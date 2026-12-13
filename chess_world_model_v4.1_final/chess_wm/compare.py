@@ -3,8 +3,11 @@ G4 — dạy value SO các nước với nhau, không chỉ chấm từng thế.
 
 Search chọn nước bằng HIỆU điểm giữa các thế anh em (thế sau từng nước ứng viên). Phase 1-G3 chấm từng thế riêng lẻ nên sai số
 của hai anh em được phép lệch nhau. Ở đây mỗi mẫu đưa cả gia đình vào cùng một bước: gốc, tới K thế sau các nước MultiPV của
-Stockfish, và 2 thế sâu hơn (PV1, biến phản đòn). Loss so nước ép phân phối softmax(điểm / tau) của model trên các anh em khớp
-phân phối của Stockfish. Điểm ở đây đúng là công thức lá mà search dùng: (1 - mix) * value + mix * (W + D/2).
+Stockfish, và 2 thế sâu hơn (PV1, biến phản đòn). Loss so nước (kind):
+  diff: học đúng MỨC CHÊNH giữa các anh em (bình phương sai số sau khi trừ trung bình gia đình), riêng cho head value và head WDL.
+  kl  : khớp softmax(điểm / 0.04). ĐÃ HỎNG khi chạy thật: chỉ cần co mọi điểm lại còn 30% là loss giảm quá nửa mà thứ tự không đổi,
+        và nó kéo head WDL mạnh gấp ~18 lần CE. Giữ lại để đối chứng.
+  ce  : không có loss so nước, chỉ thêm các thế anh em làm dữ liệu.
 
 Mỗi micro-batch có đúng N bàn cờ (đệm cho đủ) để torch.compile chỉ biên dịch một kích thước.
 """
@@ -22,6 +25,7 @@ from .losses import cp_to_win_prob, hl_gauss_target
 
 K_SIB = 5
 SLOTS = K_SIB + 3                     # gốc, K anh em, PV sâu, phản đòn sâu
+W_DIFF = {"diff": 30.0, "diff200": 200.0}
 W_SLOT = (1.0,) + (0.5,) * (K_SIB + 2)
 FLAT = ("board", "castling", "ep", "check", "cp", "mate", "act")
 
@@ -115,7 +119,7 @@ def family(b: Dict[str, torch.Tensor], v: torch.Tensor, mix: float):
 
 
 def compare_loss(model, out: Dict[str, torch.Tensor], b: Dict[str, torch.Tensor], cfg, mix: float = 0.5, tau: float = 0.04,
-                 w_rank: float = 1.0, w_wdl: float = 0.25):
+                 w_rank: float = 1.0, w_wdl: float = 0.25, kind: str = "diff"):
     """out: policy/value/wdl logits của mọi bàn cờ (N, ...). Trả (loss, số đo)."""
     w = b["w"]
     R = b["sib_act"].shape[0]
@@ -134,13 +138,23 @@ def compare_loss(model, out: Dict[str, torch.Tensor], b: Dict[str, torch.Tensor]
     yw = wdl_target(b["cp"], b["mate"], b["board"])
     l_wdl = (-(yw * F.log_softmax(out["wdl_logits"].float(), -1)).sum(-1) * w).sum() / w.sum()
     # So nước
+    if kind in W_DIFF:
+        l_rank = 0.0
+        for m in (0.0, 1.0):
+            s, t, ok = family(b, play_value(model, out, m), m)
+            n, fam = ok.sum(1, keepdim=True).clamp(min=1), ok.sum(1) >= 2
+            e = (s - t) * ok
+            e = (e - e.sum(1, keepdim=True) / n) * ok
+            l_rank = l_rank + W_DIFF[kind] * (e.square().sum(1) * fam).sum() / fam.sum().clamp(min=1)
+        loss = l_pol + l_val + w_wdl * l_wdl + w_rank * l_rank
+        return loss, {"pol": pol.detach() / R, "val": l_val.detach(), "wdl": l_wdl.detach(), "so": l_rank.detach()}
     s, t, ok = family(b, play_value(model, out, mix), mix)
     fam = ok.sum(1) >= 2
     lt = torch.log_softmax((t / tau).masked_fill(~ok, -1e9), -1)
     ls = torch.log_softmax((s / tau).masked_fill(~ok, -1e9), -1)
     kl = (lt.exp() * (lt - ls).masked_fill(~ok, 0.0)).sum(-1)
     l_rank = (kl * fam).sum() / fam.sum().clamp(min=1)
-    loss = l_pol + l_val + w_wdl * l_wdl + w_rank * l_rank
+    loss = l_pol + l_val + w_wdl * l_wdl + (w_rank * l_rank if kind == "kl" else 0.0)
     return loss, {"pol": pol.detach() / R, "val": l_val.detach(), "wdl": l_wdl.detach(), "so": l_rank.detach()}
 
 
@@ -152,6 +166,7 @@ def inputs(b: Dict[str, torch.Tensor]):
 def evaluate(model, loader, device, amp_dtype: Optional[torch.dtype], mix: float) -> Optional[dict]:
     """regret_v: chọn nước chỉ bằng value của thế sau nước đó (1 nước nhìn trước) thì mất bao nhiêu xác suất thắng;
     pair: tỉ lệ xếp đúng thứ tự hai nước chênh >= 2%; top1/regret_p: policy ở gốc; mae: |value - Stockfish| mọi thế."""
+    each = []
     tot = torch.zeros(8, device=device, dtype=torch.float64)
     for b in loader:
         b = {k: v.to(device, non_blocking=True) for k, v in b.items()}
@@ -163,6 +178,7 @@ def evaluate(model, loader, device, amp_dtype: Optional[torch.dtype], mix: float
         fam = ok.sum(1) >= 2
         i = s.masked_fill(~ok, -9).argmax(1)
         rv = (best - p.gather(1, i[:, None]).squeeze(1)) * fam
+        each.append(rv[fam].cpu())
         dp, ds = p[:, :, None] - p[:, None, :], s[:, :, None] - s[:, None, :]
         pr = (dp >= 0.02) & ok[:, :, None] & ok[:, None, :]
         root = ((b["w"] > 0) & (b["slot"] == 0)).nonzero().squeeze(1)
@@ -176,5 +192,5 @@ def evaluate(model, loader, device, amp_dtype: Optional[torch.dtype], mix: float
     if not tot[1]:
         return None
     t = tot.tolist()
-    return {"regret_v": t[0] / t[1], "pair": t[2] / max(1, t[3]), "regret_p": t[4] / t[1], "top1": t[5] / t[1], "mae": t[6] / t[7], "n": int(t[1])}
+    return {"regret_v": t[0] / t[1], "pair": t[2] / max(1, t[3]), "regret_p": t[4] / t[1], "top1": t[5] / t[1], "mae": t[6] / t[7], "n": int(t[1]), "each": torch.cat(each)}
 
