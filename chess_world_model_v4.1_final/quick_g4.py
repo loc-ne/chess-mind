@@ -1,12 +1,12 @@
-# Thử nhanh G4 trong ~30 phút, chạy được trên Kaggle (T4 x2, Internet On, Input có ckpt_g3_final.pt) hoặc Colab (L4, có Drive; xong tự tắt máy).
-# Trả lời: module nghĩ lại (4.1 gốc) có sửa được nước sai của search không, và cắt nhánh (4.3) còn chỗ ăn không. Không đo Elo.
+# Thử nhanh G4 chặng 4.2 (so với 4.1 gốc) trong ~40 phút, chạy được trên Kaggle (T4 x2, Internet On, Input có ckpt_g3_final.pt) hoặc Colab (L4, có Drive; xong tự tắt máy).
+# Bốn bản học cùng dữ liệu, thi cùng thế: 4.1 chỉ con số / 4.1 xem thế cờ / 4.2a đọc cả biến 6 nước / 4.2b thêm Brain nghĩ lại. Không đo Elo.
 import glob, os, shutil, subprocess, sys, time
 
 T0 = time.time()
 COLAB = os.path.isdir("/content")
 CODE = globals().get("CODE", "/content/chess-mind/chess_world_model_v4.1_final" if COLAB else "/tmp/chess-mind/chess_world_model_v4.1_final")
 OUT = globals().get("OUT", "/content/g4q" if COLAB else "/kaggle/working/g4q")
-MINUTES = globals().get("MINUTES", 10)      # phút tạo dữ liệu train
+MINUTES = globals().get("MINUTES", 18)      # phút tạo dữ liệu train
 TEST = globals().get("TEST", 2500)
 AUTO_OFF = globals().get("AUTO_OFF", COLAB)
 DRIVE = "/content/drive/MyDrive/ckpt_v4_1_pro"
@@ -68,13 +68,16 @@ def main():
     shutil.copyfile(hits[0], ck)
     P = max(2, n_gpu)
     G = [sys.executable, "scripts/g4_rethink.py"]
-    data = lambda sub, extra: both([[*G, "data", "--ckpt", ck, "--out", f"{OUT}/{sub}", "--trees", 32, "--shard", f"{k}/{P}", *extra] for k in range(P)])
+    data = lambda sub, extra: both([[*G, "data", "--ckpt", ck, "--out", f"{OUT}/{sub}", "--trees", 32, "--depth", 6, "--shard", f"{k}/{P}", *extra] for k in range(P)])
     stage("G3 search các thế chưa học (bài thi)")
-    data("test", ["--positions", f"{CODE}/positions/g4_quick_test.jsonl.gz", "--limit", TEST, "--snaps", "400,800"])
+    data("test", ["--positions", f"{CODE}/positions/g4_quick_test.jsonl.gz", "--limit", TEST, "--snaps", "400"])
     stage(f"G3 search các thế để module học ({MINUTES} phút)")
     data("train", ["--snaps", "400", "--hours", MINUTES / 60])
-    stage("Train module, G3 khóa")
-    both([[*G, "train", "--ckpt", ck, "--out", f"{OUT}/train", "--name", n, "--epochs", e, "--batch", 64] for n, e in (("latent", 3), ("scalar", 12))])
+    if COLAB:  # giữ dữ liệu để khỏi tạo lại
+        shutil.copytree(OUT, f"{DRIVE}/g4/quick2", dirs_exist_ok=True, ignore=shutil.ignore_patterns("g3.pt"))
+    stage("Train 4 bản module, G3 khóa")
+    both([[*G, "train", "--ckpt", ck, "--out", f"{OUT}/train", "--name", n, "--epochs", e, "--batch", 64] for n, e in (("latent", 4), ("scalar", 12))])
+    both([[*G, "train", "--ckpt", ck, "--out", f"{OUT}/train", "--name", n, "--epochs", 4, "--batch", 64] for n in ("deep", "brain")])
     stage("KẾT QUẢ")
     both([[sys.executable, "scripts/g4_quick.py", "--ckpt", ck, "--out", OUT]])
     os.remove(ck)

@@ -350,7 +350,7 @@ class GroundedPUCT:
         self.pool.start(pos, half)
         self._run_pool(half_t)
         if mid:
-            d = self.pool.read(self.rethink_k)
+            d = self.pool.read(self.rethink_k, self.rethinker.depth if self.rethinker is not None else 2)
             self.pool.set_root_prior(self.new_prior(d, self.rethink_logits(d)))
             self.pool.extend(nodes)
             self._run_pool(deadline)
@@ -383,7 +383,7 @@ class GroundedPUCT:
     @torch.inference_mode()
     def rethink_logits(self, d: dict, module=None) -> np.ndarray:
         """Logit (T,K) của các nước trong pool.read(K). module None và không có self.rethinker => log tỉ lệ lượt thăm."""
-        from .rethink import base_logits, board_latents
+        from .rethink import base_logits, run_module
         module = module or self.rethinker
         out = []
         for i in range(0, len(d["moves"]), 64):
@@ -391,12 +391,7 @@ class GroundedPUCT:
             if module is None:
                 out.append(base_logits(t["stat"], t["aid"]))
                 continue
-            z = None
-            if module.latent:
-                with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp):
-                    z = board_latents(self.model, t, self.use_history, self.rounds)
-                z = z.float()
-            out.append(module(z, t["mask"], t["aid"], t["stat"], t["root_v"]))
+            out.append(run_module(module, self.model, t, self.use_history, self.amp_dtype if self.amp else None))
         return torch.cat(out).float().cpu().numpy()
 
     def new_prior(self, d: dict, logits: np.ndarray, mix: Optional[float] = None) -> np.ndarray:
@@ -421,7 +416,7 @@ class GroundedPUCT:
 
     def rethink_final(self) -> Dict[int, Tuple[str, float]]:
         t = time.time()
-        d = self.pool.read(self.rethink_k)
+        d = self.pool.read(self.rethink_k, self.rethinker.depth if self.rethinker is not None else 2)
         out = self.final_choice(d, self.rethink_logits(d), self.rethink_play["margin"])
         self.rethink_sec = min(0.1, time.time() - t)
         return out

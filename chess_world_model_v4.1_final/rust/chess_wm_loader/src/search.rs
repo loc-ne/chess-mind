@@ -7,7 +7,7 @@
 //! Mọi value ∈ [0, 1]; thống kê cạnh (N, W) theo góc nhìn của bên đi nước tại nút.
 
 use crate::{action_id, flip_sq, role_idx};
-use numpy::ndarray::{Array1, Array2, Array3};
+use numpy::ndarray::{Array1, Array2, Array3, Array4};
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -676,11 +676,16 @@ impl PuctPool {
     /// G4: mỗi cây, k nước nhiều lượt thăm nhất ở gốc và nước đáp chính của từng nước. Gọi khi không có lượt GPU đang chờ.
     /// Bàn cờ (T, 1 + 2k): gốc, k thế sau nước đi, k thế sau nước đáp; mask = có thật. aid/reply -1 = trống.
     /// stat (T, k, 8) theo bên đi ở gốc: [n, q, prior, value thế con, con là thế kết thúc, tỉ lệ thăm nước đáp, q nước đáp, prior nước đáp].
-    fn read<'py>(&self, py: Python<'py>, k: usize) -> PyResult<Bound<'py, PyDict>> {
+    /// depth > 2 (chặng 4.2): đi tiếp theo nước nhiều lượt thăm nhất. Bàn cờ (T, 1 + depth*k): ô của nước thứ l trên biến i = 1 + (l-1)*k + i,
+    /// nên phần đầu luôn trùng bản depth = 2. line (T, k, depth, 4) theo bên đi ở gốc: [tỉ lệ thăm, q, prior, value thô của thế].
+    #[pyo3(signature = (k, depth=2))]
+    fn read<'py>(&self, py: Python<'py>, k: usize, depth: usize) -> PyResult<Bound<'py, PyDict>> {
+        let depth = depth.max(2);
         if !self.counts.is_empty() {
             return Err(PyRuntimeError::new_err("read() khi chưa apply() lượt trước"));
         }
-        let (nt, m) = (self.trees.len(), 1 + 2 * k);
+        let (nt, m) = (self.trees.len(), 1 + depth * k);
+        let mut line = Array4::<f32>::zeros((nt, k, depth, 4));
         let mut board = Array3::<u8>::zeros((nt, m, 64));
         let mut castling = Array3::<u8>::zeros((nt, m, 4));
         let mut hist = Array3::<f32>::zeros((nt, m, 3));
@@ -728,6 +733,33 @@ impl PuctPool {
                         st[7] = t.e_p[b];
                     }
                 }
+                // Cả biến: bước 0 là nước ở gốc, sau đó luôn theo nước nhiều lượt thăm nhất
+                let (mut at, mut edge, mut p) = (0usize, e, t.root_pos.clone());
+                for l in 0..depth {
+                    let nd = &t.nodes[at];
+                    let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+                    let total: f64 = r.map(|x| t.e_n[x]).sum();
+                    p.play_unchecked(&t.e_move[edge]);
+                    if l >= 2 {
+                        put(1 + l * k + i, &p, 0);
+                    }
+                    let ch = t.e_child[edge] as usize;
+                    let mine = |x: f64| if l % 2 == 0 { x } else { 1.0 - x };
+                    let row = [t.e_n[edge] / total, mine(t.e_w[edge] / t.e_n[edge]), t.e_p[edge], mine(1.0 - t.nodes[ch].v)];
+                    row.iter().enumerate().for_each(|(x, &v)| line[[ti, i, l, x]] = v as f32);
+                    let nc = &t.nodes[ch];
+                    if ch == 0 || !nc.expanded || nc.n_moves == 0 {
+                        break;
+                    }
+                    let r = nc.first as usize..nc.first as usize + nc.n_moves as usize;
+                    let mut b = r.start;
+                    r.for_each(|x| if t.e_n[x] > t.e_n[b] { b = x });
+                    if t.e_n[b] <= 0.0 {
+                        break;
+                    }
+                    at = ch;
+                    edge = b;
+                }
                 st.iter().enumerate().for_each(|(x, &v)| stat[[ti, i, x]] = v as f32);
             }
             moves.push(top.iter().map(|&e| move_uci(&t.e_move[e])).collect());
@@ -741,6 +773,7 @@ impl PuctPool {
         d.set_item("mask", mask.into_pyarray_bound(py))?;
         d.set_item("aid", aid.into_pyarray_bound(py))?;
         d.set_item("reply", reply.into_pyarray_bound(py))?;
+        d.set_item("line", line.into_pyarray_bound(py))?;
         d.set_item("stat", stat.into_pyarray_bound(py))?;
         d.set_item("root_v", root_v.into_pyarray_bound(py))?;
         d.set_item("moves", moves)?;

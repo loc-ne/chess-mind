@@ -87,7 +87,7 @@ if os.path.exists(f"{OUT}/mod_latent.pt") and os.path.exists(f"{OUT}/mod_scalar.
     print("Đã train xong từ trước, bỏ qua")
 else:
     if not os.path.exists(f"{OUT}/data_done"):
-        both("tạo dữ liệu", [[G4, "data", *common, "--shard", f"{k}/{PROCS}", "--hours", DATA_HOURS] for k in range(PROCS)])
+        both("tạo dữ liệu", [[G4, "data", *common, "--depth", 6, "--shard", f"{k}/{PROCS}", "--hours", DATA_HOURS] for k in range(PROCS)])
         open(f"{OUT}/data_done", "w").close()
     stage("3/6 Train module (bản đủ và bản chỉ thấy các con số), G3 đóng băng")
     todo = [[G4, "train", *common, "--name", x, "--epochs", e] for x, e in (("latent", EPOCHS), ("scalar", 4 * EPOCHS))

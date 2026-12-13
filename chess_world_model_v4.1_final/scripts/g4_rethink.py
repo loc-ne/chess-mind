@@ -27,14 +27,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 from chess_wm import ChessWorldModelV4, WorldModelConfig  # noqa: E402
 from chess_wm.grounded_search import GroundedPUCT  # noqa: E402
-from chess_wm.rethink import Rethinker, base_logits, board_latents  # noqa: E402
+from chess_wm.rethink import Rethinker, base_logits, run_module  # noqa: E402
 from scripts.g4_probe import board_of, boot, mean, open_append, read_jsonl  # noqa: E402
 
 K = 4
 SNAPS = (400, 1350)
 PLAY = 2700          # ~1 giây trên T4
-TUNE = 80            # ‰ khai cuộc để riêng, không train: chọn epoch và margin
+TUNE = 120           # ‰ khai cuộc để riêng, không train: chọn epoch và margin
 KEYS = ("board", "castling", "hist", "ep", "check", "mask", "aid", "stat", "root_v")
+MODS = {"latent": {}, "scalar": {"latent": False, "d": 128}, "deep": {"depth": 6}, "brain": {"depth": 6, "brain": True}}  # deep, brain: chặng 4.2
 
 
 def load_search(args):
@@ -68,7 +69,7 @@ def cmd_data(args):
             continue
         if args.hours and time.time() - t0 > args.hours * 3600:
             break
-        rows = {x: [] for x in (*KEYS, "p", "known", "best", "g", "snap")}
+        rows = {x: [] for x in (*KEYS, "line", "p", "known", "best", "g", "snap")}
         for i in range(c, min(c + size, len(recs)), args.trees):
             part = recs[i:min(i + args.trees, c + size)]
             s.clear_cache()
@@ -77,8 +78,8 @@ def cmd_data(args):
                 if j:
                     s.pool.extend(snap)
                 s._run_pool()
-                d = s.pool.read(K)
-                for x in KEYS:
+                d = s.pool.read(K, args.depth)
+                for x in (*KEYS, "line"):
                     rows[x].append(d[x])
                 p, kn = np.zeros((len(part), K), np.float32), np.zeros((len(part), K), bool)
                 for t, (r, mv) in enumerate(zip(part, d["moves"])):
@@ -131,11 +132,18 @@ def cmd_train(args):
     files = sorted(x for x in glob.glob(f"{args.out}/data_*.npz") if ".tmp" not in x)
     if not files:
         raise SystemExit("LỖI: không có dữ liệu để train")
-    cols = {x: [] for x in (*KEYS, "p", "known", "best", "g")}
+    spec = MODS[args.name]
+    depth = spec.get("depth", 2)
+    cols = {x: [] for x in (*KEYS, *(("line",) if depth > 2 else ()), "p", "known", "best", "g")}
     for x in files:
         with np.load(x) as z:
             for c in cols:
-                cols[c].append(z[c])
+                v = z[c]
+                if c in KEYS[:6]:
+                    v = v[:, :1 + depth * K]
+                cols[c].append(v)
+    if cols["mask"][0].shape[1] < 1 + depth * K:
+        raise SystemExit("LỖI: dữ liệu không đủ sâu, tạo lại với --depth 6")
     data = {c: torch.from_numpy(np.concatenate(v)) for c, v in cols.items()}
     keep = (data["aid"] >= 0).sum(1) >= 2
     data = {c: v[keep] for c, v in data.items()}
@@ -145,14 +153,15 @@ def cmd_train(args):
     print(f"[{args.name}] {len(i_tr)} mẫu train, {len(i_tu)} mẫu chỉnh | {known:.0%} nước có điểm Stockfish trực tiếp", flush=True)
     if not len(i_tr) or not len(i_tu):
         raise SystemExit("LỖI: thiếu dữ liệu")
-    latent = args.name == "latent"
+    latent = args.name != "scalar"
     model = None
     cfg_d = 8
     amp, amp_dtype = False, torch.float16
     if latent:
         model, s, _ = load_search(args)
         amp, amp_dtype, cfg_d = s.amp, s.amp_dtype, model.cfg.d_model
-    net = Rethinker(d_model=cfg_d, k=K, latent=latent, d=256 if latent else 128).to(dev)
+    net = Rethinker(d_model=cfg_d, k=K, **{"d": 256, **spec}).to(dev)
+    use_hist = s.use_history if latent else True
     ema = copy.deepcopy(net).eval().requires_grad_(False)
     print(f"[{args.name}] {sum(x.numel() for x in net.parameters()) / 1e6:.2f}M tham số", flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.05)
@@ -162,19 +171,14 @@ def cmd_train(args):
 
     def batch(idx):
         b = {c: data[c][idx].to(dev, non_blocking=True) for c in cols if c not in ("g", "known")}
-        z = None
-        if latent:
-            with torch.autocast(dev.type, dtype=amp_dtype, enabled=amp):
-                z = board_latents(model, b)
-            z = z.float()
-        return b, z
+        return b
 
     def evaluate(net_):
         out = {x: [] for x in ("l", "b", "p", "best")}
         with torch.no_grad():
-            for i in range(0, len(i_tu), 256):
-                b, z = batch(i_tu[i:i + 256])
-                out["l"].append(net_(z, b["mask"], b["aid"], b["stat"], b["root_v"]))
+            for i in range(0, len(i_tu), 64):
+                b = batch(i_tu[i:i + 64])
+                out["l"].append(run_module(net_, model, b, use_hist, amp_dtype if amp else None))
                 out["b"].append(base_logits(b["stat"], b["aid"]))
                 out["p"].append(b["p"])
                 out["best"].append(b["best"])
@@ -199,8 +203,8 @@ def cmd_train(args):
             lr = args.lr * min(1.0, (step + 1) / min(300, max(1, total // 10))) * (0.02 + 0.98 * 0.5 * (1 + np.cos(np.pi * frac)))
             for pg in opt.param_groups:
                 pg["lr"] = lr
-            b, z = batch(perm[i * bs:(i + 1) * bs])
-            loss, er = target_loss(net(z, b["mask"], b["aid"], b["stat"], b["root_v"]), b["p"], b["best"], b["aid"])
+            b = batch(perm[i * bs:(i + 1) * bs])
+            loss, er = target_loss(run_module(net, model, b, use_hist, amp_dtype if amp else None), b["p"], b["best"], b["aid"])
             opt.zero_grad(set_to_none=True)
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -347,7 +351,8 @@ def main():
     ap.add_argument("--trees", type=int, default=32)
     ap.add_argument("--wdl-mix", type=float, default=0.5)
     ap.add_argument("--syzygy", default="")
-    ap.add_argument("--name", choices=["latent", "scalar"], default="latent")
+    ap.add_argument("--name", choices=list(MODS), default="latent")
+    ap.add_argument("--depth", type=int, default=2, help="data: đọc mỗi biến bao nhiêu nước (4.2 cần 6)")
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--lr", type=float, default=3e-4)
