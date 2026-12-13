@@ -81,12 +81,20 @@ def install():
 
 
 def main():
-    global n_gpu
+    global n_gpu, started
     stage("Cài đặt")
     if COLAB:
         if not os.path.ismount("/content/drive"):
             from google.colab import drive
-            drive.mount("/content/drive")
+            for i in range(3):
+                try:
+                    drive.mount("/content/drive", force_remount=i > 0)
+                    break
+                except Exception as e:
+                    print(f"Nối Drive lần {i + 1} không được: {e}", flush=True)
+                    time.sleep(5)
+            else:
+                raise SystemExit("LỖI: không nối được Google Drive. Chạy lại cell, bấm cho phép HẾT các ô quyền trong cửa sổ hiện ra.")
         hits = glob.glob(f"{DRIVE}/g3/run1/train/ckpt_g3_final.pt")
     else:
         hits = glob.glob(globals().get("INPUT", "/kaggle/input") + "/**/ckpt_g3_final.pt", recursive=True)
@@ -135,6 +143,7 @@ def main():
                 print(f"Dùng lại {len(old)} file dữ liệu ({sub}) đã có trên Drive", flush=True)
     os.environ["RAYON_NUM_THREADS"] = os.environ.get("RAYON_NUM_THREADS") or str(max(2, os.cpu_count() // max(1, P // 2)))
     G = [sys.executable, "scripts/g4_rethink.py"]
+    started = True
     data = lambda sub, extra: both([[*G, "data", "--ckpt", ck, "--out", f"{OUT}/{sub}", "--trees", trees, "--depth", 6, "--shard", f"{k}/{P}", *extra] for k in range(P)])
     stage("G3 search các thế chưa học (bài thi)")
     data("test", ["--positions", f"{CODE}/positions/g4_quick_test.jsonl.gz", "--limit", TEST, "--snaps", "400"])
@@ -173,12 +182,15 @@ def main():
     print(f"\nXong sau {(time.time() - T0) / 60:.0f} phút", flush=True)
 
 
+started = False     # lỗi ngay ở khâu chuẩn bị thì KHÔNG tắt máy: sửa rồi chạy lại cell được luôn
 try:
     main()
 except SystemExit as e:
     print(e, flush=True)
 finally:
-    if AUTO_OFF:
+    if AUTO_OFF and not started:
+        print("Máy VẪN BẬT và đang tính đơn vị: sửa lỗi rồi chạy lại cell, không thì tự ngắt máy.", flush=True)
+    elif AUTO_OFF:
         print("Tắt máy để khỏi tốn đơn vị.", flush=True)
         from google.colab import drive, runtime
         drive.flush_and_unmount()
