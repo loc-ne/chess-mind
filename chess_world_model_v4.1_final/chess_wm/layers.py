@@ -40,7 +40,11 @@ class RMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
+    native = False  # True: chỉ ở bản sao fp16 dùng lúc chơi (grounded_search.half_copy)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.native:
+            return F.rms_norm(x, (x.shape[-1],), eps=self.eps) * self.weight
         orig_dtype = x.dtype
         if _HAS_FUSED_RMS:
             # Cùng công thức (fp32, rồi nhân weight) nhưng 1 kernel: autograd chỉ giữ x_fp32 + rstd thay vì ~5 tensor fp32.

@@ -7,7 +7,7 @@ globals().update(json.loads(os.environ.get("G4_PARAMS", "{}")))   # colab_g4_1.p
 CODE = globals().get("CODE", "/tmp/chess-mind/chess_world_model_v4.1_final")
 WDL = globals().get("WDL", 0.5)                # mức WDL mix dùng chung cho mọi bước
 HOURS = globals().get("HOURS", 11)             # phiên Kaggle tối đa 12 giờ
-DATA_HOURS = globals().get("DATA_HOURS", 2.5)
+DATA_HOURS = globals().get("DATA_HOURS", 1.5)
 GAMES = globals().get("GAMES", 600)
 NODES = globals().get("NODES", 800)            # nodes/nước của G3 thường trong trận đấu
 LIMIT = globals().get("LIMIT", 0)              # thử nhanh: số thế train và thi

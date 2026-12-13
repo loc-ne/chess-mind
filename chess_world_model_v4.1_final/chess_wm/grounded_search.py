@@ -189,6 +189,20 @@ class _Tree:
         self.root_v_raw = 0.5
 
 
+def half_copy(model):
+    """Bản sao fp16 trọn vẹn của model để suy luận: khỏi ép kiểu ở từng lớp như autocast (RTX 2050: 887 -> 1335 bàn cờ/s). Dùng chung giữa các bộ search."""
+    h = model.__dict__.get("_half_copy")
+    if h is None:
+        import copy
+        from .layers import RMSNorm
+        h = copy.deepcopy(model).half().eval().requires_grad_(False)
+        for x in h.modules():
+            if isinstance(x, RMSNorm):
+                x.native = True
+        model.__dict__["_half_copy"] = h
+    return h
+
+
 class GroundedPUCT:
     def __init__(
         self,
@@ -221,6 +235,7 @@ class GroundedPUCT:
         self.policy_temp = policy_temp
         self.amp = amp and device.type == "cuda"
         self.amp_dtype = torch.bfloat16
+        self.fast = None  # bản sao fp16, do pick_precision() bật
         self.use_history = use_history
         self.cache: Dict[tuple, Tuple[float, np.ndarray]] = {}
         self.cache_size = cache_size
@@ -257,9 +272,9 @@ class GroundedPUCT:
                 pass
 
     def pick_precision(self) -> str:
-        """GPU không có bf16 thật (T4 của Kaggle) chỉ giả lập nên chậm: dùng fp16 nếu đầu ra gần trùng fp32, không thì fp32.
-        Trả câu thông báo, rỗng nếu GPU có bf16."""
-        if self.device.type != "cuda" or torch.cuda.get_device_capability(self.device)[0] >= 8:
+        """Chọn kiểu số nhanh nhất mà đầu ra vẫn gần trùng fp32: bản sao fp16 trọn vẹn; không đạt thì autocast (bf16, GPU không có bf16
+        thật như T4 thì fp16); không đạt nữa thì fp32. Trả câu thông báo."""
+        if self.device.type != "cuda" or not self.amp:
             return ""
         import random
         from .dataset import encode_board_v4
@@ -275,12 +290,23 @@ class GroundedPUCT:
         sq, ru = (torch.stack([torch.as_tensor(e[i]) for e in enc]).to(self.device) for i in (0, 1))
         out = []
         with torch.inference_mode():
-            for half in (False, True):
-                with torch.autocast("cuda", dtype=torch.float16, enabled=half):
+            for kind in ("fp32", "fp16", "autocast"):
+                self.fast = half_copy(self.model) if kind == "fp16" else None
+                with torch.autocast("cuda", dtype=torch.float16, enabled=kind == "autocast"):
                     v, logits = self._forward(sq, ru, None)
                 out.append((v.float(), torch.softmax(logits.float(), -1)))
-        dv, dp = (float((out[0][i] - out[1][i]).abs().max()) for i in (0, 1))
-        self.amp, self.amp_dtype = dv < 0.02 and dp < 0.05, torch.float16  # NaN => fp32
+        gap = lambda o: tuple(float((out[0][i] - o[i]).abs().max()) for i in (0, 1))
+        dv, dp = gap(out[1])
+        if torch.cuda.get_device_capability(self.device)[0] < 8:
+            a, b = gap(out[2])
+            self.amp, self.amp_dtype = a < 0.02 and b < 0.05, torch.float16  # NaN => fp32
+        if dv < 0.02 and dp < 0.05:
+            self.fast = half_copy(self.model)
+            return f"Suy luận fp16 trọn vẹn (lệch fp32 tối đa: value {dv:.4f}, policy {dp:.4f})"
+        self.fast, self.model.__dict__["_half_copy"] = None, None
+        if torch.cuda.get_device_capability(self.device)[0] >= 8:
+            return ""
+        dv, dp = a, b
         return f"GPU không có bf16: dùng {'fp16' if self.amp else 'fp32'} (lệch value tối đa {dv:.4f}, policy {dp:.4f})"
 
     def warmup(self):
@@ -303,12 +329,18 @@ class GroundedPUCT:
     # ------------------------------------------------------------------ GPU
     def _forward(self, sq_t, rule_t, hist_t):
         """(value [B] ∈ [0,1], policy logits [B, 1858]) — fp32."""
-        z = self.model.encode(sq_t, rule_t)
-        pred = self.model.predict(z, history_feats=hist_t, include_policy_value=True, include_voc=False,
+        if self.fast is not None:
+            with torch.autocast(sq_t.device.type, enabled=False):
+                return self._heads(self.fast, sq_t.half(), rule_t.half(), None if hist_t is None else hist_t.half())
+        return self._heads(self.model, sq_t, rule_t, hist_t)
+
+    def _heads(self, model, sq_t, rule_t, hist_t):
+        z = model.encode(sq_t, rule_t)
+        pred = model.predict(z, history_feats=hist_t, include_policy_value=True, include_voc=False,
                                   include_aux=False, rounds=self.rounds, include_wdl=self.wdl_mix > 0)
-        v = self.model.heads.value_head.expected_win_prob(pred["value_logits"]).float()
+        v = model.heads.value_head.expected_win_prob(pred["value_logits"]).float()
         if self.wdl_mix > 0:
-            v = (1.0 - self.wdl_mix) * v + self.wdl_mix * self.model.heads.wdl_head.expected_score(pred["wdl_logits"])
+            v = (1.0 - self.wdl_mix) * v + self.wdl_mix * model.heads.wdl_head.expected_score(pred["wdl_logits"])
         return v, pred["policy_logits"].float()
 
     def _evaluate_compact(self, d: dict):
