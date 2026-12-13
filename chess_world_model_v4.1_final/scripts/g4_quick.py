@@ -2,6 +2,7 @@
   python scripts/g4_quick.py --ckpt G3.pt --out DIR      (DIR/test/data_*.npz, DIR/train/mod_*.pt)"""
 import argparse
 import glob
+import json
 import os
 import sys
 
@@ -61,6 +62,9 @@ def main():
               f"{(r < r0 - .005).float().mean():>9.1%}{(r > r0 + .005).float().mean():>9.1%}")
     top = a["p"].masked_fill(a["aid"] < 0, -1).max(1).values
     print(f"  {'trần: chọn đúng nhất trong 4 nước':<32}{(a['best'] - top).clamp(min=0).mean():>9.4f}")
+    win = min((k for k in R), key=lambda k: float(R[k].mean()))
+    with open(f"{args.out}/quick.json", "w", encoding="utf-8") as f:
+        json.dump({"pick": win if float(R[win].mean()) < b0 else None, "search": b0, "regret": {k: float(v.mean()) for k, v in R.items()}}, f)
     big = [k for k in ("deep", "brain") if k in R and sum(ci(R[k] - R["latent"])) < 0]
     good = [k for k in ("deep", "brain") if k in R and sum(ci(R[k] - r0)) < 0]
     print("\n=> 4.2: " + (f"HƠN 4.1 vượt sai số ({', '.join(NAMES[k] for k in big)}): làm bản đủ" if big else

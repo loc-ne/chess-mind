@@ -1,13 +1,16 @@
-# Thử nhanh G4 chặng 4.2 (so với 4.1 gốc) trong ~40 phút, chạy được trên Kaggle (T4 x2, Internet On, Input có ckpt_g3_final.pt) hoặc Colab (L4, có Drive; xong tự tắt máy).
-# Bốn bản học cùng dữ liệu, thi cùng thế: 4.1 chỉ con số / 4.1 xem thế cờ / 4.2a đọc cả biến 6 nước / 4.2b thêm Brain nghĩ lại. Không đo Elo.
-import glob, os, shutil, subprocess, sys, time
+# G4 gọn trong ~1 giờ: tạo dữ liệu, train 4.1 và 4.2b, thi, rồi bản tốt nhất đấu G3; chạy được trên Kaggle (T4 x2, Internet On, Input có ckpt_g3_final.pt) hoặc Colab (L4, có Drive; xong tự tắt máy).
+# Các bản học cùng dữ liệu, thi cùng thế. Trận đấu ngắn ở 400 nodes nên Elo chỉ là sơ bộ. Module: OUT/g4_module.pt (dùng với --rethink).
+import glob, json, os, shutil, subprocess, sys, time
 
 T0 = time.time()
 COLAB = os.path.isdir("/content")
 CODE = globals().get("CODE", "/content/chess-mind/chess_world_model_v4.1_final" if COLAB else "/tmp/chess-mind/chess_world_model_v4.1_final")
 OUT = globals().get("OUT", "/content/g4q" if COLAB else "/kaggle/working/g4q")
-MINUTES = globals().get("MINUTES", 18)      # phút tạo dữ liệu train
+MINUTES = globals().get("MINUTES", 14)      # phút tạo dữ liệu train
 TEST = globals().get("TEST", 2500)
+GAMES = globals().get("GAMES", 300)         # 0 = không đấu
+NODES = 400
+SYZ = globals().get("SYZ", "")
 AUTO_OFF = globals().get("AUTO_OFF", COLAB)
 DRIVE = "/content/drive/MyDrive/ckpt_v4_1_pro"
 
@@ -21,8 +24,8 @@ def sh(cmd):
         raise SystemExit(f"LỖI: {cmd}")
 
 
-def both(cmds):
-    ps = [subprocess.Popen([str(x) for x in c], cwd=CODE, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(k % n_gpu)},
+def both(cmds, gpu=True):
+    ps = [subprocess.Popen([str(x) for x in c], cwd=CODE, env={**os.environ, **({"CUDA_VISIBLE_DEVICES": str(k % n_gpu)} if gpu else {})},
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") for k, c in enumerate(cmds)]
     from threading import Thread
     ts = [Thread(target=lambda p=p: [print(x, end="", flush=True) for x in p.stdout]) for p in ps]
@@ -72,14 +75,36 @@ def main():
     stage("G3 search các thế chưa học (bài thi)")
     data("test", ["--positions", f"{CODE}/positions/g4_quick_test.jsonl.gz", "--limit", TEST, "--snaps", "400"])
     stage(f"G3 search các thế để module học ({MINUTES} phút)")
-    data("train", ["--snaps", "400", "--hours", MINUTES / 60])
+    data("train", ["--snaps", "200,400", "--hours", MINUTES / 60])
     if COLAB:  # giữ dữ liệu để khỏi tạo lại
         shutil.copytree(OUT, f"{DRIVE}/g4/quick2", dirs_exist_ok=True, ignore=shutil.ignore_patterns("g3.pt"))
-    stage("Train 4 bản module, G3 khóa")
-    both([[*G, "train", "--ckpt", ck, "--out", f"{OUT}/train", "--name", n, "--epochs", e, "--batch", 64] for n, e in (("latent", 4), ("scalar", 12))])
-    both([[*G, "train", "--ckpt", ck, "--out", f"{OUT}/train", "--name", n, "--epochs", 4, "--batch", 64] for n in ("deep", "brain")])
+    stage("Train 3 module, G3 khóa")
+    both([[*G, "train", "--ckpt", ck, "--out", f"{OUT}/train", "--name", n, "--epochs", e, "--batch", 64] for n, e in (("brain", 3), ("latent", 4), ("scalar", 12))])
     stage("KẾT QUẢ")
     both([[sys.executable, "scripts/g4_quick.py", "--ckpt", ck, "--out", OUT]])
+    with open(f"{OUT}/quick.json", encoding="utf-8") as f:
+        pick = json.load(f)["pick"]
+    if pick:
+        import torch
+        c = torch.load(f"{OUT}/train/mod_{pick}.pt", map_location="cpu", weights_only=False)
+        c["play"] = {**c["play"], "mode": "final"}
+        torch.save(c, f"{OUT}/g4_module.pt")
+        if COLAB:
+            shutil.copytree(OUT, f"{DRIVE}/g4/quick_run", dirs_exist_ok=True, ignore=shutil.ignore_patterns("g3.pt", "data_*"))
+    if pick and GAMES:
+        mine = NODES - {"scalar": 0, "latent": 9, "brain": 30}[pick]      # trừ số bàn cờ module phải chạy qua G3
+        stage(f"Đấu: G3 + module '{pick}' ({mine} nodes) với G3 thường ({NODES} nodes), {GAMES} ván")
+        both([[sys.executable, "eval_arena.py", "--ckpt-a", ck, "--ckpt-b", ck, "--mode-a", "puct", "--mode-b", "puct", "--nodes-a", mine, "--nodes-b", NODES,
+               "--wdl-mix-a", 0.5, "--wdl-mix-b", 0.5, "--rethink-a", f"{OUT}/g4_module.pt", "--games", GAMES, "--openings", "book", "--workers", n_gpu,
+               "--pgn-out", f"{OUT}/match.pgn", "--result-json", f"{OUT}/match.json", *(["--syzygy", SYZ] if SYZ else [])]], gpu=False)
+        sys.path[:0] = [CODE, f"{CODE}/scripts"]
+        from g2_pipeline import elo_line
+        e, err, r = elo_line(f"{OUT}/match.json")
+        stage("ELO SƠ BỘ")
+        print(f"G3 + nghĩ lại ({pick}) với G3: {e:+.1f} ±{err:.1f}  (W{r['w']} D{r['d']} L{r['l']})")
+        print("=> " + ("THẮNG vượt sai số" if e > err else "THUA vượt sai số" if e < -err else "chưa phân thắng bại, cần nhiều ván hơn"))
+        if COLAB:
+            shutil.copytree(OUT, f"{DRIVE}/g4/quick_run", dirs_exist_ok=True, ignore=shutil.ignore_patterns("g3.pt", "data_*"))
     os.remove(ck)
     print(f"\nXong sau {(time.time() - T0) / 60:.0f} phút", flush=True)
 
