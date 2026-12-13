@@ -207,10 +207,12 @@ class GroundedPUCT:
         wdl_mix: float = 0.0,
         backend: str = "auto",
         compile_model: str = "",
+        rethink: str = "",
     ):
         """rounds: số vòng Brain ở mọi nút. wdl_mix: value = (1 - mix) * HL-Gauss + mix * (W + D/2) của head WDL.
         backend: auto (Rust nếu có) | rust | python. compile_model: mode của torch.compile cho phần
-        chạy GPU ("default" | "reduce-overhead"; "" = không), batch làm tròn lên lũy thừa 2. Gọi warmup() trước khi bấm giờ."""
+        chạy GPU ("default" | "reduce-overhead"; "" = không), batch làm tròn lên lũy thừa 2. Gọi warmup() trước khi bấm giờ.
+        rethink: checkpoint G4 chặng 4.1 (chess_wm/rethink.py), chỉ chạy với search Rust."""
         self.model = model
         self.device = device
         self.c_puct = c_puct
@@ -231,6 +233,12 @@ class GroundedPUCT:
         self.pool = None
         if backend != "python" and PuctPool is not None and leaf_logger is None:
             self.pool = PuctPool(c_puct, fpu_reduction, self.vl_batch, cache_size, syzygy_path or None)
+        self.rethinker, self.rethink_play, self.rethink_sec = None, None, 0.0  # sec: thời gian một lần nghĩ lại, đo lúc chạy
+        if rethink:
+            from .rethink import load_rethinker
+            if self.pool is None or not hasattr(self.pool, "read"):
+                raise RuntimeError("rethink cần search Rust: build lại rust/chess_wm_loader (>= 4.4.0)")
+            self.rethinker, self.rethink_play = load_rethinker(rethink, device)
         self.max_gpu_batch = 2048
         self.fixed_batch = bool(compile_model)
         self._net = self._forward
@@ -333,21 +341,90 @@ class GroundedPUCT:
 
     def _search_rust(self, trees: List["_Tree"], idx: List[int], nodes, deadline, t0, results):
         pos = [(trees[i].board.root().fen(), [m.uci() for m in trees[i].board.move_stack]) for i in idx]
-        self.pool.start(pos, nodes)
-        while True:
-            d = self.pool.collect()
-            if d is None:
-                break
-            if d["board"].shape[0]:
-                self.pool.apply(*self._evaluate_compact(d))
-            if deadline is not None and time.time() >= deadline:
-                break
+        play = self.rethink_play
+        mid = play is not None and play["mode"] == "mid"
+        half = max(1, int(nodes * play["frac"])) if mid and nodes else nodes
+        half_t = t0 + (deadline - t0) * play["frac"] if mid and deadline is not None else deadline
+        if play is not None and play["mode"] == "final" and deadline is not None:
+            half_t = deadline - self.rethink_sec  # chừa giờ cho module chạy sau cùng
+        self.pool.start(pos, half)
+        self._run_pool(half_t)
+        if mid:
+            d = self.pool.read(self.rethink_k)
+            self.pool.set_root_prior(self.new_prior(d, self.rethink_logits(d)))
+            self.pool.extend(nodes)
+            self._run_pool(deadline)
+        change = self.rethink_final() if play is not None and play["mode"] == "final" else {}
         sec = time.time() - t0
         for i, r in zip(idx, self.pool.results()):
             st = SearchStats(seconds=sec, **{k: r[k] for k in ("nodes", "gpu_evals", "cache_hits", "tb_hits",
                                                                "terminal_hits", "collisions", "depth_sum", "max_depth")})
             results[i] = SearchResult(chess.Move.from_uci(r["move"]), r["q"], r["v_raw"], r["visits"], r["pv"], st,
                                       raw_move=chess.Move.from_uci(r["raw_move"]))
+        for t, (u, q) in change.items():
+            results[idx[t]].move, results[idx[t]].root_q = chess.Move.from_uci(u), q
+
+    def _run_pool(self, deadline=None):
+        """Chạy các cây trong pool tới hết ngân sách nodes của chúng hoặc tới deadline."""
+        while True:
+            d = self.pool.collect()
+            if d is None:
+                return
+            if d["board"].shape[0]:
+                self.pool.apply(*self._evaluate_compact(d))
+            if deadline is not None and time.time() >= deadline:
+                return
+
+    # ------------------------------------------------------------------ G4: nghĩ lại sau khi tính (chess_wm/rethink.py)
+    @property
+    def rethink_k(self) -> int:
+        return self.rethinker.k if self.rethinker is not None else 4
+
+    @torch.inference_mode()
+    def rethink_logits(self, d: dict, module=None) -> np.ndarray:
+        """Logit (T,K) của các nước trong pool.read(K). module None và không có self.rethinker => log tỉ lệ lượt thăm."""
+        from .rethink import base_logits, board_latents
+        module = module or self.rethinker
+        out = []
+        for i in range(0, len(d["moves"]), 64):
+            t = {k: torch.from_numpy(v[i:i + 64]).to(self.device) for k, v in d.items() if k != "moves"}
+            if module is None:
+                out.append(base_logits(t["stat"], t["aid"]))
+                continue
+            z = None
+            if module.latent:
+                with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp):
+                    z = board_latents(self.model, t, self.use_history, self.rounds)
+                z = z.float()
+            out.append(module(z, t["mask"], t["aid"], t["stat"], t["root_v"]))
+        return torch.cat(out).float().cpu().numpy()
+
+    def new_prior(self, d: dict, logits: np.ndarray, mix: Optional[float] = None) -> np.ndarray:
+        """Pha phân phối của module vào prior của K nước, giữ nguyên tổng prior của nhóm đó (các nước khác không đổi)."""
+        mix = self.rethink_play["mix"] if mix is None else mix
+        p, ok = d["stat"][..., 2], d["aid"] >= 0
+        e = np.exp(logits - logits.max(1, keepdims=True)) * ok
+        pi = e / np.maximum(e.sum(1, keepdims=True), 1e-9)
+        return np.ascontiguousarray((1 - mix) * p + mix * pi * p.sum(1, keepdims=True), dtype=np.float32)
+
+    @staticmethod
+    def final_choice(d: dict, logits: np.ndarray, margin: float) -> Dict[int, Tuple[str, float]]:
+        """Cây nào nên đổi nước: {số cây: (uci, q)}. Cột 0 là nước search chọn."""
+        out = {}
+        for t, mv in enumerate(d["moves"]):
+            if len(mv) > 1:
+                i = int(np.argmax(logits[t, :len(mv)]))
+                # Không bỏ nước đã thắng chắc (chiếu hết / tablebase)
+                if i and logits[t, i] - logits[t, 0] > margin and d["stat"][t, 0, 1] < 0.99:
+                    out[t] = (mv[i], float(d["stat"][t, i, 1]))
+        return out
+
+    def rethink_final(self) -> Dict[int, Tuple[str, float]]:
+        t = time.time()
+        d = self.pool.read(self.rethink_k)
+        out = self.final_choice(d, self.rethink_logits(d), self.rethink_play["margin"])
+        self.rethink_sec = min(0.1, time.time() - t)
+        return out
 
     @torch.no_grad()
     def _evaluate(self, sq: np.ndarray, rule: np.ndarray, hist: np.ndarray, aids: List[np.ndarray]):

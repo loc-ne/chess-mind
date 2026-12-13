@@ -7,7 +7,7 @@
 //! Mọi value ∈ [0, 1]; thống kê cạnh (N, W) theo góc nhìn của bên đi nước tại nút.
 
 use crate::{action_id, flip_sq, role_idx};
-use numpy::ndarray::{Array1, Array2};
+use numpy::ndarray::{Array1, Array2, Array3};
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -114,6 +114,7 @@ struct Tree {
     root_v_raw: f64,
     idle: u32,
     done: bool,
+    won: bool, // dừng vì đã thắng chắc: extend() không mở lại
 }
 
 struct Params {
@@ -226,6 +227,7 @@ impl Tree {
             root_v_raw: 0.5,
             idle: 0,
             done: false,
+            won: false,
             root_pos: pos,
             history,
         };
@@ -440,12 +442,26 @@ impl Tree {
                 let b = self.most_visited();
                 if self.e_n[b] > 0.0 && self.e_w[b] / self.e_n[b] >= 0.99 {
                     self.done = true;
+                    self.won = true;
                 }
             }
             if self.done || !self.jobs.is_empty() {
                 return;
             }
         }
+    }
+
+    /// k cạnh nhiều lượt thăm nhất ở gốc (bằng nhau thì q cao trước), chỉ lấy cạnh đã thăm.
+    fn top_edges(&self, k: usize) -> Vec<usize> {
+        let nd = &self.nodes[0];
+        if !nd.expanded {
+            return Vec::new();
+        }
+        let mut v: Vec<usize> = (nd.first as usize..nd.first as usize + nd.n_moves as usize).filter(|&i| self.e_n[i] > 0.0).collect();
+        let key = |i: usize| (self.e_n[i], self.e_w[i] / self.e_n[i]);
+        v.sort_by(|&a, &b| key(b).partial_cmp(&key(a)).unwrap()); // sắp ổn định: kết quả tất định
+        v.truncate(k);
+        v
     }
 
     fn most_visited(&self) -> usize {
@@ -641,6 +657,103 @@ impl PuctPool {
                 Ok(d)
             })
             .collect()
+    }
+
+    /// G4: mỗi cây, k nước nhiều lượt thăm nhất ở gốc và nước đáp chính của từng nước. Gọi khi không có lượt GPU đang chờ.
+    /// Bàn cờ (T, 1 + 2k): gốc, k thế sau nước đi, k thế sau nước đáp; mask = có thật. aid/reply -1 = trống.
+    /// stat (T, k, 8) theo bên đi ở gốc: [n, q, prior, value thế con, con là thế kết thúc, tỉ lệ thăm nước đáp, q nước đáp, prior nước đáp].
+    fn read<'py>(&self, py: Python<'py>, k: usize) -> PyResult<Bound<'py, PyDict>> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("read() khi chưa apply() lượt trước"));
+        }
+        let (nt, m) = (self.trees.len(), 1 + 2 * k);
+        let mut board = Array3::<u8>::zeros((nt, m, 64));
+        let mut castling = Array3::<u8>::zeros((nt, m, 4));
+        let mut hist = Array3::<f32>::zeros((nt, m, 3));
+        let mut ep = Array2::<u8>::from_elem((nt, m), 8);
+        let mut check = Array2::<u8>::zeros((nt, m));
+        let mut mask = Array2::<u8>::zeros((nt, m));
+        let mut aid = Array2::<i16>::from_elem((nt, k), -1);
+        let mut reply = Array2::<i16>::from_elem((nt, k), -1);
+        let mut stat = Array3::<f32>::zeros((nt, k, 8));
+        let mut root_v = Array1::<f32>::zeros(nt);
+        let mut moves: Vec<Vec<String>> = Vec::with_capacity(nt);
+        for (ti, t) in self.trees.iter().enumerate() {
+            let mut put = |slot: usize, pos: &Chess, rep: u8| {
+                let j = make_job(pos, MoveList::new(), 0, Vec::new(), None, rep);
+                (0..64).for_each(|i| board[[ti, slot, i]] = j.board[i]);
+                (0..4).for_each(|i| castling[[ti, slot, i]] = j.castling[i]);
+                hist[[ti, slot, 0]] = j.hmc;
+                hist[[ti, slot, 1]] = j.rep as f32;
+                ep[[ti, slot]] = j.ep;
+                check[[ti, slot]] = j.check;
+                mask[[ti, slot]] = 1;
+            };
+            put(0, &t.root_pos, t.root_rep);
+            root_v[ti] = t.root_v_raw as f32;
+            let black = t.root_pos.turn().is_black();
+            let top = t.top_edges(k);
+            for (i, &e) in top.iter().enumerate() {
+                let mut pos = t.root_pos.clone();
+                pos.play_unchecked(&t.e_move[e]);
+                put(1 + i, &pos, 0);
+                aid[[ti, i]] = move_aid(&t.e_move[e], black);
+                let c = &t.nodes[t.e_child[e] as usize];
+                let mut st = [t.e_n[e], t.e_w[e] / t.e_n[e], t.e_p[e], 1.0 - c.v, c.terminal as u8 as f64, 0.0, 0.0, 0.0];
+                if c.expanded {
+                    let r = c.first as usize..c.first as usize + c.n_moves as usize;
+                    let total: f64 = r.clone().map(|x| t.e_n[x]).sum();
+                    let mut b = r.start;
+                    r.for_each(|x| if t.e_n[x] > t.e_n[b] { b = x });
+                    if t.e_n[b] > 0.0 {
+                        pos.play_unchecked(&t.e_move[b]);
+                        put(1 + k + i, &pos, 0);
+                        reply[[ti, i]] = move_aid(&t.e_move[b], !black);
+                        st[5] = t.e_n[b] / total;
+                        st[6] = 1.0 - t.e_w[b] / t.e_n[b];
+                        st[7] = t.e_p[b];
+                    }
+                }
+                st.iter().enumerate().for_each(|(x, &v)| stat[[ti, i, x]] = v as f32);
+            }
+            moves.push(top.iter().map(|&e| move_uci(&t.e_move[e])).collect());
+        }
+        let d = PyDict::new_bound(py);
+        d.set_item("board", board.into_pyarray_bound(py))?;
+        d.set_item("castling", castling.into_pyarray_bound(py))?;
+        d.set_item("hist", hist.into_pyarray_bound(py))?;
+        d.set_item("ep", ep.into_pyarray_bound(py))?;
+        d.set_item("check", check.into_pyarray_bound(py))?;
+        d.set_item("mask", mask.into_pyarray_bound(py))?;
+        d.set_item("aid", aid.into_pyarray_bound(py))?;
+        d.set_item("reply", reply.into_pyarray_bound(py))?;
+        d.set_item("stat", stat.into_pyarray_bound(py))?;
+        d.set_item("root_v", root_v.into_pyarray_bound(py))?;
+        d.set_item("moves", moves)?;
+        Ok(d)
+    }
+
+    /// Ghi prior mới (T, k) cho k nước mà read(k) trả về, cùng thứ tự (không search gì ở giữa).
+    fn set_root_prior(&mut self, priors: PyReadonlyArray2<'_, f32>) -> PyResult<()> {
+        let p = priors.as_array();
+        if p.shape()[0] != self.trees.len() {
+            return Err(PyValueError::new_err("sai số cây"));
+        }
+        for (t, row) in self.trees.iter_mut().zip(p.rows()) {
+            for (i, e) in t.top_edges(row.len()).into_iter().enumerate() {
+                t.e_p[e] = row[i] as f64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Search tiếp trên cùng cây tới tổng `nodes` (None = không giới hạn). Cây đã thắng chắc thì giữ nguyên.
+    #[pyo3(signature = (nodes=None))]
+    fn extend(&mut self, nodes: Option<u64>) {
+        for t in self.trees.iter_mut() {
+            t.budget = nodes;
+            t.done = t.won;
+        }
     }
 
     /// Giá trị tablebase (1 / 0.5 / 0) của bên đi; None = không có bảng. Dùng để kiểm tra.

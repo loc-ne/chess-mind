@@ -728,12 +728,12 @@ def make_search(args, side: str, model, device):
     srch = GroundedPUCT(model, device, c_puct=args.c_puct, fpu_reduction=args.fpu, vl_batch=args.vl_batch,
                         policy_temp=args.policy_temp, syzygy_path=args.syzygy, leaf_logger=logger,
                         rounds=getattr(args, f"rounds_{side}"), wdl_mix=getattr(args, f"wdl_mix_{side}"),
-                        backend=args.search_backend)
+                        backend=args.search_backend, rethink=getattr(args, f"rethink_{side}"))
     msg = srch.pick_precision()
     if msg:
         print(msg, flush=True)
     print(f"Search {side.upper()}: {'Rust' if srch.pool is not None else 'Python'} | Brain {srch.rounds} vòng | "
-          f"WDL mix {srch.wdl_mix} | {f'{nodes} nodes' if nodes else f'{movetime}s'}/nước", flush=True)
+          f"WDL mix {srch.wdl_mix} | nghĩ lại: {srch.rethink_play or 'không'} | {f'{nodes} nodes' if nodes else f'{movetime}s'}/nước", flush=True)
     return srch, {"nodes": nodes, "movetime": movetime, "stats": PuctStats()}
 
 
@@ -818,6 +818,8 @@ def main():
     p.add_argument("--rounds-b", type=int, default=1)
     p.add_argument("--wdl-mix-a", type=float, default=0.0, help="G3: phần value lấy từ head Thắng/Hòa/Thua (0..1)")
     p.add_argument("--wdl-mix-b", type=float, default=0.0)
+    p.add_argument("--rethink-a", type=str, default="", help="G4: checkpoint module nghĩ lại sau khi tính (chess_wm/rethink.py)")
+    p.add_argument("--rethink-b", type=str, default="")
     p.add_argument("--search-backend", default="auto", choices=["auto", "rust", "python"],
                    help="auto = Rust nếu đã build chess_wm_loader >= 4.3.0 (không cần --workers)")
     p.add_argument("--syzygy", type=str, default=None, help="Thư mục Syzygy (≤5 quân, scripts/download_syzygy.py)")
