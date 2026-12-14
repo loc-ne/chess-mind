@@ -59,14 +59,19 @@ def list_files(min_bytes: int):
     return sorted(m[0] for m in re.findall(r'href="(training-run1-test80-\d{8}-\d{4}\.tar)">.*?</a>\s+\S+ \S+\s+(\d+)', html) if int(m[1]) >= min_bytes)
 
 
+TICK = float(os.environ.get("T80_TICK", 30))      # giây giữa hai dòng tiến độ của mỗi luồng
+
+
 def build(name: str, out: str, rows: int, per_game: int, seed: int) -> dict:
     """Một shard. Ghi file tạm rồi đổi tên: có file = shard trọn vẹn."""
     for attempt in range(6):
         rng = np.random.default_rng([seed, attempt])
         seen, parts, buf, n, games, bad, odd, t0 = set(), [], [], 0, 0, 0, 0, time.time()
 
+        tick = t0
+
         def flush():
-            nonlocal n
+            nonlocal n, tick
             g, zq, zd = (np.concatenate([b[i] for b in buf]) for i in range(3))
             buf.clear()
             r = t80.convert(g, zq, zd)
@@ -78,6 +83,9 @@ def build(name: str, out: str, rows: int, per_game: int, seed: int) -> dict:
                     keep.append(i)
             parts.append(r[keep])
             n += len(keep)
+            if time.time() - tick >= TICK:
+                tick = time.time()
+                print(f"  ... {os.path.basename(out)}: {n:,}/{rows:,} thế ({n / rows:.0%}), {n / (tick - t0):,.0f} thế/s", flush=True)
         try:
             with get(URL + name) as f:
                 for gz in games_of(f):
@@ -108,6 +116,7 @@ def build(name: str, out: str, rows: int, per_game: int, seed: int) -> dict:
         except (OSError, EOFError) as e:
             if attempt == 5:
                 raise RuntimeError(f"{name}: tải hỏng 6 lần ({e!r})")
+            print(f"  {os.path.basename(out)}: đứt mạng ({e!r}), thử lại lần {attempt + 2}", flush=True)
             time.sleep(10 * 2 ** attempt)
 
 
@@ -143,7 +152,7 @@ def main():
     jobs = [(m["val"], f"{a.out}/val.npy", a.val_rows, a.per_game, 10 ** 6)]
     jobs += [(m["train"][i], f"{a.out}/train_{i:04d}.npy", a.per_shard, a.per_game, i) for i in range(a.shards)]
     todo = [j for j in jobs if not os.path.exists(j[1])]
-    print(f"{len(jobs) - len(todo)}/{len(jobs)} shard đã có, còn {len(todo)}", flush=True)
+    print(f"{len(jobs) - len(todo)}/{len(jobs)} shard đã có, còn {len(todo)}. Mỗi luồng báo tiến độ ~{TICK:.0f} giây một lần", flush=True)
     t0, done, rows, fail = time.time(), 0, 0, []
     with ProcessPoolExecutor(a.workers) as ex:
         fut = [ex.submit(build, *j) for j in todo]

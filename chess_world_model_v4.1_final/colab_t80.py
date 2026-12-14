@@ -10,7 +10,7 @@ AUTO_OFF = globals().get("AUTO_OFF", True)   # xong hoặc lỗi thì tắt máy
 CODE = "/content/chess-mind/chess_world_model_v4.1_final"
 DRIVE = "/content/drive/MyDrive"
 CKPT = f"{DRIVE}/ckpt_v4_1_pro"
-BASE, DATA, OUT = f"{CKPT}/g3/run1/train/ckpt_g3_final.pt", f"{CKPT}/t80/data", globals().get("OUT", f"{CKPT}/t80/run1")
+BASE, DATA, OUT = f"{CKPT}/g3/run1/train/ckpt_g3_final.pt", f"{CKPT}/t80/data", globals().get("T80_OUT", f"{CKPT}/t80/run1")
 GOLD, L_GOLD, L_DATA = f"{DRIVE}/chess_wm_shards_gold_v4", "/content/data_gold_v4", "/content/t80"
 
 
