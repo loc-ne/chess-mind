@@ -21,6 +21,10 @@
 //!     target=20000000 sample=100 min_depth=20 min_knodes=500 val_permille=50
 //!     shard_size=1000000 row_group=50000 slack=20000 pacing=1 diversity=1
 //!     (pacing=0: tắt hạn mức phân phối; diversity=0: tắt chống chuỗi ván + cap cấu trúc tốt/tàn cuộc)
+//!   Mở rộng thêm dữ liệu (golden-4), mặc định tắt:
+//!     exclude=DIR[,DIR2]  thư mục parquet đã dùng (golden cũ, dữ liệu nóng): bỏ thế trùng VÀ thế hàng xóm của chúng
+//!     max_gap=50          bỏ thế mà điểm PV1 của bản sâu nhất và bản Multi-PV lệch > 50 phần nghìn xác suất thắng
+//!     wide=1              hạn mức nới (trần mỗi nhóm, không ép đúng tỷ lệ) để lấy được nhiều mẫu hơn
 //!   Tương thích ngược: tham số thứ 3 là số trơn => sample (phần trăm).
 
 use std::collections::{HashMap, HashSet};
@@ -31,12 +35,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow::array::{
-    ArrayRef, BooleanArray, Float32Array, Int32Array, StringArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float32Array, Int32Array, StringArray, UInt32Array, UInt64Array,
     UInt8Array,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
@@ -69,6 +74,10 @@ const EVAL_NAMES: [&str; 4] = ["balanced_le100", "advantage_101_350", "decisive_
 const EVAL_QUOTA: [f64; 4] = [0.46, 0.25, 0.17, 0.12];
 const REGRET_NAMES: [&str; 3] = ["flat_lt003", "subtle_003_010", "trap_ge010"];
 const REGRET_QUOTA: [f64; 3] = [0.42, 0.26, 0.32];
+// wide=1: chỉ là TRẦN (tổng mỗi trục > 1), chặn nhóm quá đông chứ không ép đủ nhóm hiếm
+const PHASE_WIDE: [f64; 3] = [0.42, 0.44, 0.31];
+const EVAL_WIDE: [f64; 4] = [0.54, 0.29, 0.22, 0.14];
+const REGRET_WIDE: [f64; 3] = [0.46, 0.34, 0.36];
 const REGRET_EDGES: [f64; 2] = [0.03, 0.10];
 
 // ============================ CẤU HÌNH CLI ============================
@@ -84,6 +93,9 @@ struct Cfg {
     slack: usize,
     pacing: bool,
     diversity: bool,
+    exclude: Vec<String>,
+    max_gap: f64,
+    wide: bool,
 }
 
 impl Default for Cfg {
@@ -99,6 +111,9 @@ impl Default for Cfg {
             slack: 20_000,
             pacing: true,
             diversity: true,
+            exclude: Vec::new(),
+            max_gap: 1.0,
+            wide: false,
         }
     }
 }
@@ -111,6 +126,10 @@ fn parse_cfg(extra: &[String]) -> Result<Cfg, String> {
             None if i == 0 => ("sample", a.as_str()),
             None => return Err(format!("Tham số không hợp lệ: {a}")),
         };
+        if k == "exclude" {
+            c.exclude = v.split(',').filter(|d| !d.is_empty()).map(|d| d.trim_end_matches('/').to_string()).collect();
+            continue;
+        }
         let n: u64 = v.parse().map_err(|_| format!("Giá trị không phải số: {a}"))?;
         match k {
             "target" => c.target = n as usize,
@@ -123,6 +142,8 @@ fn parse_cfg(extra: &[String]) -> Result<Cfg, String> {
             "slack" => c.slack = n as usize,
             "pacing" => c.pacing = n != 0,
             "diversity" => c.diversity = n != 0,
+            "max_gap" => c.max_gap = n.min(1000) as f64 / 1000.0,
+            "wide" => c.wide = n != 0,
             _ => return Err(format!("Không biết tham số: {k}")),
         }
     }
@@ -174,8 +195,10 @@ enum Reject {
     NeighborChain,
     PawnCap,
     EndgameCap,
+    AlreadyUsed,
+    EvalGap,
 }
-const N_REJECT: usize = 18;
+const N_REJECT: usize = 20;
 const REJECT_NAMES: [&str; N_REJECT] = [
     "parse_or_invalid_position",
     "root_terminal",
@@ -195,6 +218,8 @@ const REJECT_NAMES: [&str; N_REJECT] = [
     "neighbor_chain",
     "pawn_structure_cap",
     "endgame_material_cap",
+    "already_used",
+    "deep_vs_multipv_score_gap",
 ];
 
 // ============================ MẪU SẠCH ============================
@@ -351,6 +376,135 @@ fn home_square_matches(pos: &Chess) -> u32 {
     n
 }
 
+#[inline]
+fn zob(p: &Chess) -> u64 {
+    p.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0
+}
+
+/// Thế sau mỗi nước trong `first` (phần tử đầu là PV1) và thế sau 2 nửa nước theo PV1.
+fn children(root: &Chess, first: &[Move], pv_second: Option<&str>) -> Vec<u64> {
+    let mut out = Vec::with_capacity(first.len() + 1);
+    for (i, m) in first.iter().enumerate() {
+        let mut p = root.clone();
+        p.play_unchecked(m.clone());
+        if i == 0 {
+            if let Some(m2) = pv_second.and_then(|u| parse_lichess_uci(u, &p)) {
+                let mut p2 = p.clone();
+                p2.play_unchecked(m2);
+                out.push(zob(&p2));
+            }
+        }
+        out.push(zob(&p));
+    }
+    out
+}
+
+/// Tập "hàng xóm" dạng Bloom 2 băm: RAM cố định (HashSet cần ~10 GB ở 50M mẫu). Không bao giờ bỏ sót hàng xóm;
+/// nhầm ~0.2% thế tốt thành hàng xóm (chỉ mất mẫu đó, không hỏng dữ liệu).
+struct Bloom {
+    exact: Option<HashSet<u64>>, // không dùng exclude: tập chính xác như golden-3, ra đúng từng byte
+    bits: Vec<u64>,
+    mask: u64,
+}
+
+impl Bloom {
+    fn new(samples: usize, exact: bool) -> Self {
+        if exact {
+            return Self { exact: Some(HashSet::with_capacity(samples * 4)), bits: Vec::new(), mask: 0 };
+        }
+        let n = (samples as u64 * 5 * 32).next_power_of_two().max(1 << 20);
+        Self { exact: None, bits: vec![0; (n / 64) as usize], mask: n - 1 }
+    }
+    #[inline]
+    fn at(&self, z: u64) -> [(usize, u64); 2] {
+        [splitmix64(z), splitmix64(z ^ 0xa5a5_5a5a_0f0f_f0f0)].map(|h| (((h & self.mask) / 64) as usize, 1 << (h % 64)))
+    }
+    fn insert(&mut self, z: u64) {
+        if let Some(h) = &mut self.exact {
+            h.insert(z);
+            return;
+        }
+        for (i, b) in self.at(z) {
+            self.bits[i] |= b;
+        }
+    }
+    fn contains(&self, z: u64) -> bool {
+        if let Some(h) = &self.exact {
+            return h.contains(&z);
+        }
+        self.at(z).iter().all(|&(i, b)| self.bits[i] & b != 0)
+    }
+}
+
+/// Mọi file parquet của các thư mục exclude; thư mục không có file nào là lỗi (gõ sai đường dẫn => lẫn dữ liệu val).
+fn exclude_files(dirs: &[String]) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for d in dirs {
+        let mut v: Vec<String> = fs::read_dir(d)
+            .map_err(|e| io::Error::other(format!("exclude: không mở được {d}: {e}")))?
+            .filter_map(|e| e.ok().and_then(|e| e.path().to_str().map(String::from)))
+            .filter(|p| p.ends_with(".parquet"))
+            .collect();
+        if v.is_empty() {
+            return Err(io::Error::other(format!("exclude: {d} không có file .parquet")));
+        }
+        v.sort();
+        out.append(&mut v);
+    }
+    Ok(out)
+}
+
+/// Nạp thế gốc đã dùng vào `used` và các thế con của chúng vào `near`.
+fn load_exclude(files: &[String], used: &mut HashSet<u64>, near: &mut Bloom) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut bad = 0;
+    for f in files {
+        let b = ParquetRecordBatchReaderBuilder::try_new(File::open(f)?)?;
+        let names: Vec<String> = b.schema().fields().iter().map(|x| x.name().clone()).collect();
+        let want = ["fen", "pv_moves", "offpv_moves", "soft_q_moves"];
+        let idx: Vec<usize> = names.iter().enumerate().filter(|(_, n)| want.contains(&n.as_str())).map(|(i, _)| i).collect();
+        let mask = ProjectionMask::roots(b.parquet_schema(), idx);
+        for batch in b.with_projection(mask).with_batch_size(32_768).build()? {
+            let batch = batch?;
+            let col = |n: &str| batch.column_by_name(n).and_then(|c| c.as_any().downcast_ref::<StringArray>());
+            let fen = col("fen").ok_or_else(|| format!("{f}: thiếu cột fen"))?;
+            let (pv, off, sq) = (col("pv_moves"), col("offpv_moves"), col("soft_q_moves"));
+            let get = |c: Option<&StringArray>, i: usize| -> String {
+                c.filter(|c| !c.is_null(i)).map(|c| c.value(i).to_string()).unwrap_or_default()
+            };
+            let rows: Vec<Option<(u64, Vec<u64>)>> = (0..batch.num_rows())
+                .into_par_iter()
+                .map(|i| {
+                    let fen: Fen = fen.value(i).parse().ok()?;
+                    let root: Chess = fen
+                        .into_position(CastlingMode::Standard)
+                        .or_else(PositionError::ignore_invalid_castling_rights)
+                        .ok()?;
+                    let (pv, off, sq) = (get(pv, i), get(off, i), get(sq, i));
+                    let mut first: Vec<Move> = Vec::new();
+                    for u in pv.split_whitespace().take(1).chain(off.split_whitespace().take(1)).chain(sq.split_whitespace()) {
+                        if let Some(m) = parse_lichess_uci(u, &root) {
+                            if !first.contains(&m) {
+                                first.push(m);
+                            }
+                        }
+                    }
+                    Some((zob(&root), children(&root, &first, pv.split_whitespace().nth(1))))
+                })
+                .collect();
+            for r in rows {
+                match r {
+                    Some((z, kids)) => {
+                        used.insert(z);
+                        kids.into_iter().for_each(|k| near.insert(k));
+                    }
+                    None => bad += 1,
+                }
+            }
+        }
+    }
+    Ok(bad)
+}
+
 fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
     if !line.contains("\"pvs\"") {
         return Err(Reject::Parse);
@@ -434,6 +588,9 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
     }
     let (m0_score, m0_mate) = stm_score(&multi.pvs[0], turn).ok_or(Reject::Parse)?;
     let p_ref = win_prob(m0_score, m0_mate);
+    if (win_prob(pv_score, pv_is_mate) - p_ref).abs() > cfg.max_gap {
+        return Err(Reject::EvalGap); // hai lần chấm không thống nhất điểm => nhãn value chưa ổn định
+    }
 
     let mut best: Option<(usize, f64, i32, bool)> = None; // (rank, ΔV, score, mate)
     let mut seen_first = vec![m0_first.clone().unwrap()];
@@ -479,20 +636,7 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
     let phase = if piece_count >= 25 { 0 } else if piece_count >= 15 { 1 } else { 2 };
 
     // Hàng xóm cùng ván: thế sau mỗi nước đầu Multi-PV (ứng viên nước đi thật của ván) và sau 2 nửa nước PV1.
-    let zob = |p: &Chess| p.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0;
-    let mut near = Vec::with_capacity(seen_first.len() + 1);
-    for m in &seen_first {
-        let mut p = root.clone();
-        p.play_unchecked(m.clone());
-        if m == seen_first.first().unwrap() && pv.uci.len() >= 2 {
-            if let Some(m2) = parse_lichess_uci(&pv.uci[1], &p) {
-                let mut p2 = p.clone();
-                p2.play_unchecked(m2);
-                near.push(zob(&p2));
-            }
-        }
-        near.push(zob(&p));
-    }
+    let near = children(&root, &seen_first, pv.uci.get(1).map(String::as_str));
     let board = root.board();
     let pawns = board.pawns();
     let pawn_key = splitmix64((pawns & board.white()).0) ^ splitmix64((pawns & board.black()).0).rotate_left(17);
@@ -510,7 +654,7 @@ fn process_line(line: &str, cfg: &Cfg) -> Result<Sample, Reject> {
     let root_has_ep = root.ep_square(EnPassantMode::Legal).is_some();
 
     Ok(Sample {
-        zobrist: root.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0,
+        zobrist: zob(&root),
         fen: Epd::from_position(&root, EnPassantMode::Legal).to_string(),
         depth: deep.depth.min(255) as u8,
         knodes: deep.knodes.min(u32::MAX as u64) as u32,
@@ -716,14 +860,15 @@ struct Stats {
 
 impl Stats {
     /// Lockstep pacing: nhóm b chỉ được nhận khi count_b < quota_b * (total + slack).
-    fn admits(&self, s: &Sample, slack: usize) -> bool {
+    fn admits(&self, s: &Sample, slack: usize, wide: bool) -> bool {
         if s.rare {
             return true;
         }
         let t = (self.total + slack) as f64;
-        (self.phase[s.phase as usize] as f64) < PHASE_QUOTA[s.phase as usize] * t
-            && (self.eval[s.eval_idx] as f64) < EVAL_QUOTA[s.eval_idx] * t
-            && (self.regret[s.regret_idx] as f64) < REGRET_QUOTA[s.regret_idx] * t
+        let (ph, ev, rg) = if wide { (PHASE_WIDE, EVAL_WIDE, REGRET_WIDE) } else { (PHASE_QUOTA, EVAL_QUOTA, REGRET_QUOTA) };
+        (self.phase[s.phase as usize] as f64) < ph[s.phase as usize] * t
+            && (self.eval[s.eval_idx] as f64) < ev[s.eval_idx] * t
+            && (self.regret[s.regret_idx] as f64) < rg[s.regret_idx] * t
     }
 
     fn record(&mut self, s: &Sample) {
@@ -771,6 +916,7 @@ fn write_manifest(
     lines_sampled: u64,
     elapsed: f64,
     complete: bool,
+    excluded: usize,
 ) -> io::Result<()> {
     let t = st.total;
     let mut rej = serde_json::Map::new();
@@ -779,13 +925,14 @@ fn write_manifest(
     }
     let trap = st.regret[2];
     let m = json!({
-        "schema_version": "v4-golden-3",
+        "schema_version": if cfg.exclude.is_empty() && !cfg.wide && cfg.max_gap >= 1.0 { "v4-golden-3" } else { "v4-golden-4" },
         "complete": complete,
         "source": "lichess_db_eval.jsonl.zst",
         "config": {
             "target": cfg.target, "sample_percent": cfg.sample, "min_depth": cfg.min_depth,
             "min_knodes": cfg.min_knodes, "val_permille": cfg.val_permille,
             "shard_size": cfg.shard_size, "row_group": cfg.row_group, "pacing_slack": cfg.slack, "pacing": cfg.pacing, "diversity": cfg.diversity,
+            "wide": cfg.wide, "max_gap": cfg.max_gap, "exclude": cfg.exclude, "excluded_positions": excluded,
             "pawn_key_cap": PAWN_KEY_CAP, "endgame_mat_cap": ENDGAME_MAT_CAP,
             "k_steps": K_STEPS, "max_abs_cp": MAX_ABS_CP, "max_promo_cp": MAX_PROMO_CP,
             "win_prob_k": WIN_PROB_K, "regret_edges": REGRET_EDGES,
@@ -870,6 +1017,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         BufReader::with_capacity(8 << 20, Box::new(File::open(input_arg)?))
     };
 
+    let ex_files = exclude_files(&cfg.exclude)?;
+    if cfg.exclude.iter().any(|d| fs::canonicalize(d).ok().is_some_and(|a| fs::canonicalize(&out_dir).ok() == Some(a))) {
+        return Err("exclude trùng thư mục đầu ra: builder sẽ xóa mất dữ liệu cũ".into());
+    }
+    let mut ex_rows = 0;
+    for f in &ex_files {
+        ex_rows += ParquetRecordBatchReaderBuilder::try_new(File::open(f)?)?.metadata().file_metadata().num_rows() as usize;
+    }
+
     fs::create_dir_all(&out_dir)?;
     for e in fs::read_dir(&out_dir)? {
         let p = e?.path();
@@ -894,7 +1050,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut st = Stats::default();
     let mut seen: HashSet<u64> = HashSet::with_capacity(cfg.target + cfg.target / 8);
-    let mut near_set: HashSet<u64> = HashSet::with_capacity(if cfg.diversity { cfg.target * 4 } else { 0 });
+    let mut used: HashSet<u64> = HashSet::with_capacity(ex_rows + ex_rows / 8);
+    let mut near_set = Bloom::new(if cfg.diversity { cfg.target + ex_rows } else { 0 }, ex_rows == 0);
+    if ex_rows > 0 {
+        let t = Instant::now();
+        let bad = load_exclude(&ex_files, &mut used, &mut near_set)?;
+        println!(">> Đã nạp {} thế đã dùng từ {} file ({:.0}s), {} dòng hỏng", used.len(), ex_files.len(), t.elapsed().as_secs_f64(), bad);
+    }
     let mut pawn_count: HashMap<u64, u32> = HashMap::new();
     let mut eg_count: HashMap<u64, u32> = HashMap::new();
     let mut lines_scanned: u64 = 0;
@@ -935,7 +1097,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.rejects[Reject::Duplicate as usize] += 1;
                 continue;
             }
-            if cfg.diversity && (near_set.contains(&s.zobrist) || s.near.iter().any(|z| seen.contains(z))) {
+            if used.contains(&s.zobrist) {
+                st.rejects[Reject::AlreadyUsed as usize] += 1;
+                continue;
+            }
+            if cfg.diversity && (near_set.contains(s.zobrist) || s.near.iter().any(|z| seen.contains(z) || used.contains(z))) {
                 st.rejects[Reject::NeighborChain as usize] += 1;
                 continue;
             }
@@ -952,13 +1118,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            if cfg.pacing && !st.admits(&s, cfg.slack) {
+            if cfg.pacing && !st.admits(&s, cfg.slack, cfg.wide) {
                 st.rejects[Reject::Quota as usize] += 1;
                 continue;
             }
             seen.insert(s.zobrist);
             if cfg.diversity {
-                near_set.extend(s.near.iter().copied());
+                s.near.iter().for_each(|&z| near_set.insert(z));
                 *pawn_count.entry(s.pawn_key).or_insert(0) += 1;
                 if let Some(k) = s.endgame_key {
                     *eg_count.entry(k).or_insert(0) += 1;
@@ -969,7 +1135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let closed = if to_val { val.push(s)? } else { train.push(s)? };
             if closed {
                 write_manifest(&out_dir, &cfg, &st, &train, &val, lines_scanned, lines_sampled,
-                               start.elapsed().as_secs_f64(), false)?;
+                               start.elapsed().as_secs_f64(), false, used.len())?;
             }
 
             if st.total >= next_log {
@@ -995,7 +1161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     val.finish()?;
     let complete = st.total >= cfg.target;
     write_manifest(&out_dir, &cfg, &st, &train, &val, lines_scanned, lines_sampled,
-                   start.elapsed().as_secs_f64(), complete)?;
+                   start.elapsed().as_secs_f64(), complete, used.len())?;
 
     println!(
         "\n{} {} mẫu (train {} / val {}) trong {:.1}s | quét {} dòng | trap(ΔV>=0.10)={:.1}% | offlen TB={:.2}",

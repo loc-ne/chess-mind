@@ -54,6 +54,8 @@ def main() -> int:
     ap.add_argument("shard_dir")
     ap.add_argument("--replay", type=int, default=10000, help="số mẫu phát lại bằng python-chess")
     ap.add_argument("--expect-total", type=int, default=0, help="0 = lấy từ manifest.config.target")
+    ap.add_argument("--min-trap", type=float, default=0.28, help="tỷ lệ bẫy tối thiểu (dữ liệu wide=1: 0.24)")
+    ap.add_argument("--allow-partial", action="store_true", help="chấp nhận nguồn hết trước khi đủ mục tiêu")
     args = ap.parse_args()
 
     fails: list[str] = []
@@ -64,7 +66,7 @@ def main() -> int:
     manifest = json.load(open(man_path)) if os.path.exists(man_path) else {}
     if not train_files:
         print("Không thấy train_*.parquet"); return 1
-    if not manifest.get("complete"):
+    if not manifest.get("complete") and not args.allow_partial:
         fails.append("manifest.json không có complete=true (builder chưa chạy đủ mục tiêu).")
 
     print("=" * 72)
@@ -96,9 +98,9 @@ def main() -> int:
     total = n_tr + n_va
     expect = args.expect_total or manifest.get("config", {}).get("target", 0)
     print(f"Train {n_tr:,} | Val {n_va:,} | Tổng {total:,} (mục tiêu {expect:,})")
-    if expect and total < expect:
+    if expect and total < expect and not args.allow_partial:
         fails.append(f"Tổng {total:,} < mục tiêu {expect:,}")
-    if n_va < 0.03 * total:
+    if n_va < 0.6 * manifest.get("config", {}).get("val_permille", 50) / 1000 * total:
         warns.append(f"Val chỉ {n_va / max(total, 1):.2%} tổng")
 
     print("\n" + "=" * 72)
@@ -128,7 +130,7 @@ def main() -> int:
     print(f"Phase O/M/E         : {phase[0]:.1%} / {phase[1]:.1%} / {phase[2]:.1%}")
     print(f"Depth min/trung vị  : {a['depth'].min()} / {np.median(a['depth']):.0f}  | mate PV {a['pv_is_mate'].mean():.1%}")
     if cov < 0.75: fails.append(f"Multi-PV coverage {cov:.2%} < 75%")
-    if trap < 0.28: fails.append(f"Tỷ lệ bẫy {trap:.2%} < 28%")
+    if trap < args.min_trap: fails.append(f"Tỷ lệ bẫy {trap:.2%} < {args.min_trap:.0%}")
     if offlen < 4.5: fails.append(f"offpv_len TB {offlen:.2f} < 4.5")
     if phase.max() > 0.65 or phase.min() < 0.10: fails.append(f"Lệch giai đoạn ván: {phase.round(3).tolist()}")
     if a["depth"].min() < manifest.get("config", {}).get("min_depth", 20): fails.append("Lọt mẫu depth < min_depth")
