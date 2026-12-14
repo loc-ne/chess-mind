@@ -43,8 +43,10 @@ if "max_gap" not in open(f"{BUILDER}/src/main.rs", encoding="utf8").read():
     raise SystemExit("LỖI: repo trên Colab là bản cũ. Push code mới từ máy rồi git pull.")
 
 # 1. Công cụ
-if shutil.which("zstd") is None:
-    sh("apt-get update -qq && apt-get install -qq -y zstd")
+if shutil.which("zstd") is None:  # chỉ để giải nén ở tiến trình riêng cho nhanh; không cài được thì builder tự giải nén
+    subprocess.run("apt-get install -qq -y zstd || (apt-get update -qq; apt-get install -qq -y zstd)", shell=True)
+ZSTD = G("ZSTD", shutil.which("zstd"))
+print(">>> Giải nén bằng", ZSTD or "builder", flush=True)
 sh(f"{sys.executable} -m pip install -q chess pyarrow pandas") if not G("SKIP_PIP") else None
 os.environ["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + os.environ["PATH"]
 if shutil.which("cargo") is None:
@@ -67,11 +69,14 @@ print(f">>> Loại trừ {len(olds)} bộ dữ liệu cũ: {[GOLD_DRIVE, *HOT]}"
 # 3. Tải theo khúc (rớt mạng tự tải lại khúc đó) -> zstd -> builder
 def scrape():
     global stop
-    zstd = subprocess.Popen(["zstd", "-dc"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    builder = subprocess.Popen([f"{BUILDER}/target/release/chess_wm_builder", "-raw", OUT, f"target={TARGET}", "wide=1", "max_gap=50",
-                                "val_permille=2", f"exclude={','.join(olds)}", *EXTRA],
-                               stdin=zstd.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    zstd.stdout.close()
+    cmd = [f"{BUILDER}/target/release/chess_wm_builder", "-raw" if ZSTD else "-", OUT, f"target={TARGET}", "wide=1", "max_gap=50",
+           "val_permille=2", f"exclude={','.join(olds)}", *EXTRA]
+    zstd = subprocess.Popen([ZSTD, "-dc"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) if ZSTD else None
+    builder = subprocess.Popen(cmd, stdin=zstd.stdout if zstd else subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, bufsize=1)
+    if zstd:
+        zstd.stdout.close()
+    sink = zstd.stdin if zstd else builder.stdin.buffer
     stop = threading.Event()
     state = {"sent": 0, "total": None, "etag": None, "err": None}
 
@@ -103,7 +108,7 @@ def scrape():
                     time.sleep(min(60, 5 * fails))
                     continue
                 fails = 0
-                zstd.stdin.write(data)
+                sink.write(data)
                 state["sent"] += len(data)
                 if state["sent"] - mark >= 2 << 30:
                     mark = state["sent"]
@@ -114,7 +119,7 @@ def scrape():
             state["err"] = repr(e)
         finally:
             try:
-                zstd.stdin.close()
+                sink.close()
             except Exception:
                 pass
 
@@ -126,7 +131,8 @@ def scrape():
         print(line, end="", flush=True)
     rc = builder.wait()
     stop.set()
-    zstd.terminate() if rc == 0 else zstd.wait()
+    if zstd:
+        zstd.terminate() if rc == 0 else zstd.wait()
     th.join(timeout=90)
     print(f"\nBuilder exit={rc} | đã tải {state['sent'] / 2**30:.2f} GiB | {(time.time() - t0) / 60:.0f} phút", flush=True)
     if rc not in (0, 2) or state["err"] or (rc == 2 and state["sent"] != state["total"]):
