@@ -20,8 +20,20 @@ CHUNK = 64 << 20
 BUILDER = f"{REPO}/chess_wm_builder"
 
 
+def run(c, **k):
+    """Chạy lệnh và in output ra cell (Colab giấu output của tiến trình con nếu không đọc lại). Trả mã thoát."""
+    p = subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1,
+                         env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}, **k)
+    for line in p.stdout:
+        print(line, end="", flush=True)
+    return p.wait()
+
+
 def sh(c, **k):
-    subprocess.run(c, shell=True, check=True, **k)
+    print(f"[{time.strftime('%H:%M:%S')}] $ {c}", flush=True)
+    rc = run(c, shell=True, **k)
+    if rc:
+        raise SystemExit(f"LỖI (exit {rc}): {c}")
 
 
 # 0. Dừng lần chạy trước; kiểm tra đủ dữ liệu cũ (thiếu val cũ => không chặn được rò rỉ)
@@ -44,7 +56,7 @@ if "max_gap" not in open(f"{BUILDER}/src/main.rs", encoding="utf8").read():
 
 # 1. Công cụ
 if shutil.which("zstd") is None:  # chỉ để giải nén ở tiến trình riêng cho nhanh; không cài được thì builder tự giải nén
-    subprocess.run("apt-get install -qq -y zstd || (apt-get update -qq; apt-get install -qq -y zstd)", shell=True)
+    run("apt-get install -qq -y zstd || (apt-get update -qq; apt-get install -qq -y zstd)", shell=True)
 ZSTD = G("ZSTD", shutil.which("zstd"))
 print(">>> Giải nén bằng", ZSTD or "builder", flush=True)
 sh(f"{sys.executable} -m pip install -q chess pyarrow pandas") if not G("SKIP_PIP") else None
@@ -58,6 +70,7 @@ olds = []
 for i, d in enumerate([GOLD_DRIVE, *HOT]):
     dst = f"{OLD}/{i}"
     os.makedirs(dst, exist_ok=True)
+    print(f"[{time.strftime('%H:%M:%S')}] Chép dữ liệu cũ về máy: {d}", flush=True)
     for f in glob.glob(f"{d}/*.parquet"):
         t = f"{dst}/{os.path.basename(f)}"
         if not os.path.exists(t) or os.path.getsize(t) != os.path.getsize(f):
@@ -159,7 +172,7 @@ if n < MIN_OK * TARGET:
 qa = [[sys.executable, f"{BUILDER}/check_quality_v4.py", OUT, "--replay", "20000", "--min-trap", "0.24"] + (["--allow-partial"] if rc == 2 else []),
       [sys.executable, f"{BUILDER}/check_extra_v5.py", OUT, "--sample", str(G("QA_SAMPLE", 20000))] + [x for d in olds for x in ("--old", d)]]
 for c in qa:
-    if subprocess.run(c).returncode:
+    if run(c):
         raise SystemExit(f"QA KHÔNG ĐẠT ({os.path.basename(c[1])}) — chưa chép gì lên Drive. Gửi log này để xem lỗi.")
 
 # 5. Lên Drive; manifest chép sau cùng = bộ dữ liệu đã đủ file
