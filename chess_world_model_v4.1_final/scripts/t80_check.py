@@ -1,0 +1,79 @@
+"""Kiểm định shard test80 trước khi train:  python scripts/t80_check.py DIR [--need 50000000]
+Đủ số thế, không trùng nhiều, không lẫn vào val, nhãn hợp lệ theo luật cờ, phân bố giai đoạn và điểm. Thoát mã 1 nếu không đạt."""
+from __future__ import annotations
+import argparse
+import glob
+import json
+import os
+import sys
+
+import chess
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chess_wm.action_space import action_id_to_uci  # noqa: E402
+from chess_wm.t80 import to_chess  # noqa: E402
+
+
+def keys(x: np.ndarray) -> np.ndarray:
+    """Băm 64 bit: quân + nhập thành + ep."""
+    b = x["board"].copy().view("<u8").reshape(len(x), 4)
+    h = x["flags"].astype(np.uint64) & np.uint64(15) | x["ep"].astype(np.uint64) << np.uint64(8)
+    with np.errstate(over="ignore"):
+        for i in range(4):
+            h = (h ^ b[:, i]) * np.uint64(0x9E3779B97F4A7C15)
+            h ^= h >> np.uint64(29)
+    return h
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dir")
+    ap.add_argument("--need", type=int, default=0)
+    ap.add_argument("--legal-per-shard", type=int, default=300)
+    a = ap.parse_args()
+    files = sorted(glob.glob(f"{a.dir}/train_*.npy"))
+    if not files:
+        raise SystemExit("LỖI: không có shard")
+    with open(f"{a.dir}/files.json") as f:
+        src = json.load(f)
+    rng, hs, bad, n_legal, bad_label = np.random.default_rng(0), [], 0, 0, 0
+    phase, score, nmove, top, months = np.zeros(3, np.int64), np.zeros(3, np.int64), 0.0, 0.0, {}
+    for p in files:
+        x = np.load(p)
+        hs.append(keys(x))
+        cnt = ((x["board"] & 15) > 0).sum(1) + ((x["board"] >> 4) > 0).sum(1)
+        phase += [(cnt >= 25).sum(), ((cnt >= 15) & (cnt < 25)).sum(), (cnt < 15).sum()]
+        e = np.abs(x["q"].astype(np.float32))
+        score += [(e < 0.2).sum(), ((e >= 0.2) & (e < 0.8)).sum(), (e >= 0.8).sum()]
+        nmove, top = nmove + x["n"].sum(dtype=np.int64), top + x["probs"][:, 0].sum(dtype=np.int64) / 65535
+        ok = np.isfinite(x["q"]) & np.isfinite(x["zq"]) & (e <= 1.001) & (x["d"] >= -1e-3) & (x["d"] <= 1.001) & (x["n"] > 0) \
+            & (np.abs(x["probs"].sum(1, dtype=np.int64) - 65535) < 64)
+        bad_label += int((~ok).sum())
+        m = src["train"][int(os.path.basename(p)[6:10])].split("-")[3][:6]
+        months[m] = months.get(m, 0) + len(x)
+        for r in x[rng.choice(len(x), min(a.legal_per_shard, len(x)), replace=False)]:
+            b = np.stack([r["board"] & 15, r["board"] >> 4], 1).reshape(-1)
+            c = to_chess(b, [(int(r["flags"]) >> i) & 1 for i in range(4)], int(r["ep"]))
+            legal = {m.uci().removesuffix("q") if m.promotion == chess.QUEEN else m.uci() for m in c.legal_moves}
+            n_legal += 1
+            bad += not (c.is_valid() and c.is_check() == bool(r["flags"] >> 4 & 1) and all(action_id_to_uci(int(k)) in legal for k in r["aids"] if k >= 0))
+    n = sum(map(len, hs))
+    h = np.concatenate(hs)
+    h.sort()
+    uniq = 1 + int((h[1:] != h[:-1]).sum())
+    hv = keys(np.load(f"{a.dir}/val.npy"))
+    at = np.minimum(np.searchsorted(h, hv), n - 1)
+    pct = lambda v: " / ".join(f"{100 * i / n:.0f}%" for i in v)
+    print(f"Số thế: {n:,} trong {len(files)} shard, {len(months)} tháng ({min(months)}..{max(months)})")
+    print(f"Không trùng nhau: {uniq:,} ({uniq / n:.1%}) | val có mặt trong train: {(h[at] == hv).mean():.1%}")
+    print(f"Đúng luật cờ: {n_legal - bad:,}/{n_legal:,} thế kiểm ngẫu nhiên | nhãn hỏng: {bad_label:,}")
+    print(f"Khai cuộc / trung cuộc / tàn cuộc: {pct(phase)} | cân bằng / nghiêng / gần ngã ngũ: {pct(score)}")
+    print(f"Mỗi thế có điểm cho {nmove / n:.1f} nước, nước đầu chiếm {top / n:.0%} lượt thăm")
+    why = [t for t, on in ((f"thiếu thế (cần {a.need:,})", n < a.need), ("trùng quá 20%", uniq < 0.8 * n), ("sai luật cờ", bad), ("nhãn hỏng", bad_label)) if on]
+    print("KHÔNG ĐẠT: " + ", ".join(why) if why else "ĐẠT")
+    raise SystemExit(bool(why))
+
+
+main()

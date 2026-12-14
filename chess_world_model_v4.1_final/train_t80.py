@@ -1,0 +1,348 @@
+"""
+Train tiếp G3 trên data test80 của Leela. Dynamics (k=6) ĐÓNG BĂNG và không chạy: search puct chỉ dùng Encoder -> Brain 1 vòng -> policy/value/WDL.
+
+  python train_t80.py --init-from ckpt_g3_final.pt --t80 DIR --limit 50000000 --golden "DIR/train_*.parquet" --out-dir OUT
+Mỗi bước con: --batch-size thế Leela + --golden-batch mẫu Stockfish (mỗi mẫu 3 thế thật), gộp MỘT lượt GPU.
+  * Leela     -> policy (phân phối lượt thăm) + head WDL (q search trộn kết quả ván).
+  * Stockfish -> policy + head value. Hai thang điểm khác nhau nên mỗi head chỉ học một nguồn.
+Encoder đổi mà Dynamics không học theo => checkpoint ra KHÔNG dùng được cho mcts/voc (latent), và module nghĩ lại của G3 phải train lại.
+Chạy lại cùng lệnh => tiếp tục từ ckpt_latest.pt.
+"""
+from __future__ import annotations
+import argparse
+import copy
+import glob
+import json
+import math
+import os
+import queue
+import threading
+import time
+
+os.environ.setdefault("RAYON_NUM_THREADS", "1")
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from chess_wm import ChessWorldModelV4, WorldModelConfig
+from chess_wm.dataset import ChessWorldModelParquetDataset
+from chess_wm.features import build_features
+from chess_wm.play_loss import play_loss, play_positions
+from chess_wm.t80 import REC, unpack
+from scripts.eval_offline import score
+from train_phase1 import build_optimizer, get_lr, move_batch
+
+TRAINED = ("encoder.", "reasoning.", "heads.policy_head.", "heads.value_head.", "heads.wdl_head.")
+UNUSED = ("reasoning.round_", "reasoning.history_proj.")      # vòng Brain thứ 2 và lịch sử ván: không chạy ở đây
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--init-from", required=True)
+    p.add_argument("--t80", required=True, help="Thư mục shard của scripts/t80_build.py")
+    p.add_argument("--limit", type=int, default=50_000_000, help="Số thế Leela dùng (các shard đầu tiên)")
+    p.add_argument("--epochs", type=float, default=1.0)
+    p.add_argument("--golden", default="", help="Parquet Stockfish giữ thang value ('' = không trộn)")
+    p.add_argument("--golden-batch", type=int, default=128)
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--name", default="ckpt_t80_final.pt")
+    p.add_argument("--batch-size", type=int, default=1024)
+    p.add_argument("--grad-accum", type=int, default=2)
+    p.add_argument("--q-mix", type=float, default=0.7, help="Nhãn WDL = q_mix * search + (1 - q_mix) * kết quả ván")
+    p.add_argument("--w-wdl", type=float, default=1.0)
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--min-lr", type=float, default=1e-5)
+    p.add_argument("--warmup-steps", type=int, default=500)
+    p.add_argument("--weight-decay", type=float, default=0.05)
+    p.add_argument("--ema", type=float, default=0.999)
+    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--no-rust", action="store_true")
+    p.add_argument("--compile", action="store_true")
+    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--val-every", type=int, default=2000)
+    p.add_argument("--save-every", type=int, default=1000)
+    p.add_argument("--val-sf", action="append", default=[], help="tên=parquet: tập val nhãn Stockfish, so từng thế với model gốc ngay lúc train (lặp lại được)")
+    p.add_argument("--val-sf-rows", type=int, default=20_000)
+    p.add_argument("--max-steps", type=int, default=0, help="Dừng sớm để thử; không đổi lịch LR")
+    p.add_argument("--seed", type=int, default=80)
+    return p.parse_args()
+
+
+def load_rows(d: str, limit: int) -> np.ndarray:
+    """Nạp hẳn vào RAM (50M thế = 7 GB). Đọc thẳng từng shard vào mảng đích, không nhân đôi bộ nhớ."""
+    files, n, take = sorted(glob.glob(f"{d}/train_*.npy")), 0, []
+    for f in files:
+        if n >= limit:
+            break
+        m = min(len(np.load(f, mmap_mode="r")), limit - n)
+        take.append((f, m))
+        n += m
+    if n < limit:
+        raise SystemExit(f"LỖI: {d} chỉ có {n:,} thế, cần {limit:,}. Chạy tiếp scripts/t80_build.py hoặc giảm --limit")
+    out, at = np.empty((n, REC.itemsize), np.uint8), 0
+    for f, m in take:
+        x = np.load(f)[:m]
+        out[at:at + m] = x.view(np.uint8).reshape(m, -1)
+        at += m
+    return out
+
+
+def batches(rows: np.ndarray, bs: int, start: int, seed: int, pin: bool, stop: threading.Event):
+    """Luồng nền: xáo trộn toàn bộ mỗi epoch, bắt đầu từ lô thứ `start` (để resume không lặp thế)."""
+    q: queue.Queue = queue.Queue(8)
+    per = len(rows) // bs
+
+    def work():
+        try:
+            k, perm, cur = start, None, -1
+            while not stop.is_set():
+                ep, i = divmod(k, per)
+                if ep != cur:
+                    perm, cur = np.random.default_rng([seed, ep]).permutation(len(rows)), ep
+                x = torch.from_numpy(rows[perm[i * bs:(i + 1) * bs]])
+                x = x.pin_memory() if pin else x
+                while not stop.is_set():
+                    try:
+                        q.put(x, timeout=1)
+                        break
+                    except queue.Full:
+                        pass
+                k += 1
+        except Exception as e:
+            q.put(e)
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        x = q.get()
+        if isinstance(x, Exception):
+            raise x
+        yield x
+
+
+def golden_batches(args, cfg, start: int, pin: bool):
+    ds = ChessWorldModelParquetDataset(args.golden, batch_size=args.golden_batch, rollout_k=cfg.rollout_k, offpv_k=cfg.offpv_k,
+                                       max_soft_q=cfg.max_soft_q_moves, use_rust=not args.no_rust, shuffle_row_groups=True, seed=args.seed + start)
+    ep = 0
+    while True:
+        ds.set_epoch(ep)
+        n = 0
+        for b in DataLoader(ds, batch_size=None, num_workers=args.num_workers, pin_memory=pin):
+            n += 1
+            yield b
+        if not n:
+            raise SystemExit("LỖI: data Stockfish không đủ một batch")
+        ep += 1
+
+
+def load_sf_val(path: str, rows: int, cfg, no_rust: bool) -> list:
+    """Các thế gốc của tập val Stockfish, giữ trong RAM: lần đo nào cũng cùng thế => so theo cặp được."""
+    ds = ChessWorldModelParquetDataset(path, batch_size=256 if rows >= 256 else rows, rollout_k=cfg.rollout_k, offpv_k=cfg.offpv_k, max_soft_q=cfg.max_soft_q_moves,
+                                       use_rust=not no_rust, shuffle_row_groups=True, seed=123, max_batches=max(1, rows // 256))
+    first, whole = ("sq_feats_all", "rule_feats_all", "legal_masks_packed", "pv_actions"), ("soft_q_actions", "soft_q_win_probs", "soft_q_mask", "eval_cp", "is_mate")
+    out = [{**{k: b[k][:, :1].clone() for k in first}, **{k: b[k].clone() for k in whole}}
+           for b in DataLoader(ds, batch_size=None, num_workers=1)]      # đọc ở tiến trình con: Rust chạy ở tiến trình chính rồi mới fork thì treo
+    if not out:
+        raise SystemExit(f"LỖI: {path} không đủ một batch")
+    return out
+
+
+def t80_loss(out, b):
+    """(CE policy, CE WDL, trùng nước nhiều lượt thăm nhất), trung bình."""
+    lp = F.log_softmax(out["policy_logits"].float(), -1)
+    pol = -(b["pi"] * lp.gather(1, b["aids"].clamp(min=0))).sum(-1).mean()
+    wdl = -(b["wdl"] * F.log_softmax(out["wdl_logits"].float(), -1)).sum(-1).mean()
+    return pol, wdl, (lp.argmax(-1) == b["aids"][:, 0]).float().mean().detach()
+
+
+def main():
+    args = parse_args()
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp = dev.type == "cuda"
+    if amp:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        if not torch.cuda.is_bf16_supported(including_emulation=False):
+            raise SystemExit("GPU này không hỗ trợ bf16: dùng A100 hoặc L4")
+    torch.manual_seed(args.seed)
+    os.makedirs(args.out_dir, exist_ok=True)
+
+    ck = torch.load(args.init_from, map_location="cpu", weights_only=False)
+    cfg = WorldModelConfig(**ck["cfg"])
+    if not cfg.use_wdl:
+        raise SystemExit("LỖI: --init-from phải là model G3 (có head WDL)")
+    model = ChessWorldModelV4(cfg)
+    model.load_state_dict(ck["model"])
+    model.to(dev)
+    ema_encoder = ck["ema_encoder"]
+    del ck
+    for n, p in model.named_parameters():
+        p.requires_grad_(n.startswith(TRAINED) and not n.startswith(UNUSED))
+    live = [p for p in model.parameters() if p.requires_grad]
+    opt = build_optimizer(model, lr=args.lr, weight_decay=args.weight_decay, fused=amp)
+    avg = copy.deepcopy(model).eval().requires_grad_(False)
+    avg_p = [q.data for p, q in zip(model.parameters(), avg.parameters()) if p.requires_grad]
+    raw_p = [p.data for p in live]
+
+    t = time.time()
+    rows = load_rows(args.t80, args.limit)
+    val = np.load(f"{args.t80}/val.npy")[:50_000]
+    val = torch.from_numpy(val.view(np.uint8).reshape(len(val), -1))
+    eff = args.batch_size * args.grad_accum
+    total = int(args.epochs * len(rows)) // eff
+    if not total or len(rows) < args.batch_size:
+        raise SystemExit("LỖI: ít data hơn một bước")
+    warmup = min(args.warmup_steps, max(1, total // 10))
+    sig = {"limit": args.limit, "total": total, "eff": eff}
+    print(f"Học {sum(p.numel() for p in live) / 1e6:.1f}M tham số, đóng băng {sum(p.numel() for p in model.parameters() if not p.requires_grad) / 1e6:.1f}M (Dynamics...) | "
+          f"{len(rows):,} thế Leela ({rows.nbytes / 1e9:.1f} GB, nạp {time.time() - t:.0f}s) x {args.epochs} lượt = {total:,} bước | "
+          f"mỗi bước {eff} thế Leela + {args.golden_batch * args.grad_accum if args.golden else 0} mẫu Stockfish", flush=True)
+
+    step, latest = 0, f"{args.out_dir}/ckpt_latest.pt"
+    if os.path.exists(latest):
+        c = torch.load(latest, map_location="cpu", weights_only=False)
+        if c["sig"] != sig:
+            raise SystemExit(f"LỖI: {latest} thuộc lượt train khác {c['sig']}. Dùng --out-dir khác.")
+        model.load_state_dict(c["raw_model"])
+        avg.load_state_dict(c["model"])
+        opt.load_state_dict(c["optimizer"])
+        step = c["step"]
+        del c
+        print(f"Tiếp tục từ bước {step}", flush=True)
+
+    fwd = torch.compile(model.forward_play) if args.compile else model.forward_play
+    cast = lambda: torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp)
+    log_path = f"{args.out_dir}/train_log.jsonl"
+
+    @torch.no_grad()
+    def run_val():
+        tot, n = torch.zeros(3, device=dev), 0
+        for i in range(0, len(val), 1024):
+            b = unpack(val[i:i + 1024].to(dev), args.q_mix)
+            with cast():
+                out = avg.forward_play(*build_features(b["board"], b["castling"], b["ep"], b["check"]), 1)
+            k = len(b["board"])
+            tot += torch.stack(t80_loss({a: v[0] for a, v in out.items()}, b)) * k
+            n += k
+        pol, wdl, top = (tot / n).tolist()
+        print(f"  >>> VAL Leela @ {step}: CE policy {pol:.4f} | trùng nước Leela {top:.2%} | CE WDL {wdl:.4f}", flush=True)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"step": step, "val": {"pol": pol, "top1": top, "wdl": wdl}}) + "\n")
+
+    sf_val = {}
+    for spec in args.val_sf:
+        name, path = spec.split("=", 1)
+        sf_val[name] = load_sf_val(path, args.val_sf_rows, cfg, args.no_rust)
+    base_path = f"{args.out_dir}/val_base.pt"
+    base = torch.load(base_path) if os.path.exists(base_path) else {}
+
+    def run_sf_val():
+        """Thước chung với G3: regret = nước policy chọn (không search) kém nước tốt nhất của Stockfish bao nhiêu xác suất thắng."""
+        for name, bs in sf_val.items():
+            x = torch.cat([score(avg, b, dev) for b in bs])
+            m = x.mean(0).tolist()
+            if name not in base:
+                if step:
+                    raise SystemExit(f"LỖI: thiếu {base_path}, không có mốc để so")
+                base[name] = x
+                torch.save(base, base_path)
+                print(f"  >>> MỐC {name} (model gốc, {len(x):,} thế): regret {m[0]:.4f} | sai số value {m[1]:.4f} | đúng nước 1 {m[2]:.2%}", flush=True)
+                continue
+            d = x - base[name]
+            mu, ci = d.mean(0).tolist(), (1.96 * d.std(0) / len(d) ** 0.5).tolist()
+            word = lambda i: "TỐT HƠN" if mu[i] < -ci[i] else "KÉM HƠN" if mu[i] > ci[i] else "chưa rõ"
+            print(f"  >>> VAL {name} @ {step}, so với gốc: regret {m[0]:.4f} ({mu[0]:+.4f} ±{ci[0]:.4f}, {word(0)}) | "
+                  f"sai số value {m[1]:.4f} ({mu[1]:+.4f} ±{ci[1]:.4f}, {word(1)}) | đúng nước 1 {m[2]:.2%} ({mu[2]:+.2%})", flush=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"step": step, "val_sf": name, "mean": m, "delta": mu, "ci": ci}) + "\n")
+
+    def save(path, final=False):
+        d = {"version": "t80", "step": step, "epoch": 0, "cfg": cfg.__dict__, "model": avg.state_dict(), "ema_encoder": ema_encoder,
+             "dynamics_stale": True, "sig": sig}
+        if not final:
+            d.update(raw_model=model.state_dict(), optimizer=opt.state_dict())
+        torch.save(d, path + ".tmp")
+        os.replace(path + ".tmp", path)
+
+    if step == 0:
+        run_val()
+        run_sf_val()
+    model.train()
+    stop = threading.Event()
+    leela = batches(rows, args.batch_size, step * args.grad_accum, args.seed, amp, stop)
+    golden = golden_batches(args, cfg, step, amp) if args.golden else None
+    run, run_n, bad, t0 = {}, 0, 0, time.time()
+    end = min(total, args.max_steps or total)
+    while step < end:
+        for _ in range(args.grad_accum):
+            b = unpack(next(leela).to(dev, non_blocking=True), args.q_mix)
+            sq, rule = build_features(b["board"], b["castling"], b["ep"], b["check"])
+            n = len(sq)
+            if golden:
+                g = move_batch(next(golden), dev)
+                pos = play_positions(g, cfg)
+                sq, rule = torch.cat([sq, pos["sq"].to(sq)]), torch.cat([rule, pos["rule"].to(rule)])
+            with cast():
+                out = fwd(sq, rule, 1)
+            pol, wdl, top = t80_loss({k: v[0, :n] for k, v in out.items()}, b)
+            loss, log = pol + args.w_wdl * wdl, {"pol": pol.detach(), "wdl": wdl.detach(), "top1": top}
+            if golden:
+                gl, glog = play_loss({k: v[:, n:] for k, v in out.items()}, pos, g, cfg, w_wdl=0.0)
+                # trọng số theo số thế: 1024 thế Leela và 128 mẫu Stockfish (384 thế)
+                f = 3 * args.golden_batch / n
+                loss = (loss + f * gl) / (1 + f)
+                log.update(sf_pol=glog["pol1"], sf_val=glog["val1"])
+            (loss / args.grad_accum).backward()
+            for k, v in log.items():
+                s, c = run.get(k, (0.0, 0))
+                run[k] = (s + v.float(), c + 1)
+        lr = get_lr(step, warmup, total, args.lr, args.min_lr)
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+        gn = torch.nn.utils.clip_grad_norm_(live, 1.0)
+        if torch.isfinite(gn):
+            opt.step()
+            bad = 0
+        else:
+            bad += 1
+            print(f"  Bước {step}: gradient không hữu hạn, bỏ qua ({bad} liên tiếp)", flush=True)
+            if bad >= 10:
+                raise SystemExit("LỖI: gradient hỏng 10 bước liền")
+        opt.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            torch._foreach_lerp_(avg_p, raw_p, 1.0 - min(args.ema, (1 + step) / (10 + step)))
+        step += 1
+        run_n += 1
+        if step % args.log_every == 0:
+            a = {k: float(s) / c for k, (s, c) in run.items()}
+            dt = time.time() - t0
+            if not math.isfinite(sum(a.values())):
+                raise SystemExit(f"LỖI: loss không hữu hạn ở bước {step}: {a}")
+            mem = torch.cuda.max_memory_allocated() / 2 ** 30 if amp else 0
+            print(f"[Bước {step:6d}/{total}] lr={lr:.1e} | {run_n * eff / dt:6.0f} thế/s | còn ~{(total - step) * dt / run_n / 3600:.1f} giờ | "
+                  + " | ".join(f"{k} {v:.3f}" for k, v in a.items()) + f" | VRAM {mem:.1f}GB", flush=True)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"step": step, "lr": lr, **a}) + "\n")
+            run, run_n, t0 = {}, 0, time.time()
+        if step % args.save_every == 0 or (step % args.val_every == 0 and step < end):
+            t1 = time.time()
+            if step % args.save_every == 0:
+                save(latest)
+            if step % args.val_every == 0 and step < end:
+                run_val()
+                run_sf_val()
+            t0 += time.time() - t1
+    stop.set()
+    run_val()
+    run_sf_val()
+    save(latest)
+    if step >= total:
+        save(f"{args.out_dir}/{args.name}", final=True)
+        print(f"Train xong: {args.out_dir}/{args.name}", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except torch.OutOfMemoryError as e:
+        print(f"HẾT VRAM: {str(e)[:300]}", flush=True)
+        raise SystemExit(3)

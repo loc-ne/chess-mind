@@ -67,7 +67,7 @@ def soft_q(batch: Dict[str, torch.Tensor], tau: float) -> torch.Tensor:
 
 
 def play_loss(out: Dict[str, torch.Tensor], pos: Dict[str, torch.Tensor], batch: Dict[str, torch.Tensor],
-              cfg: WorldModelConfig) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+              cfg: WorldModelConfig, w_wdl: float = W_WDL) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """out: forward_play (R, 3B, ...). Trả (loss, số đo để log)."""
     R = out["policy_logits"].shape[0]
     B = batch["pv_actions"].shape[0]
@@ -86,6 +86,6 @@ def play_loss(out: Dict[str, torch.Tensor], pos: Dict[str, torch.Tensor], batch:
         val = (ce_v * wl).sum() / wl.sum()
         ce_w = -(pos["wdl"] * F.log_softmax(out["wdl_logits"][r].float(), -1)).sum(-1)
         wdl = (ce_w * wl).sum() / wl.sum()
-        total = total + rw[r] / sum(rw) * (pol + val + W_WDL * wdl)
+        total = total + rw[r] / sum(rw) * (pol + val + w_wdl * wdl)
         log.update({f"pol{r + 1}": pol_root.mean().detach(), f"val{r + 1}": val.detach(), f"wdl{r + 1}": wdl.detach()})
     return total, log
