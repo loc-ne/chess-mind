@@ -1,0 +1,129 @@
+# G3 + module nghĩ lại đấu mạng Leela 20M, đồng hồ 1+1, mỗi GPU một ván. Không train. Chạy được trên Colab (T4) và Kaggle (T4 x2).
+#   Colab : nối Drive trước, rồi %run -i /content/chess-mind/chess_world_model_v4.1_final/kaggle_solo.py
+#           Model lấy từ Drive, ván xong được chép lên Drive solo/; đứt thì chạy lại là đánh tiếp. Xong thì tự tắt máy (AUTO_OFF = False để giữ).
+#   Kaggle: %run -i /tmp/chess-mind/chess_world_model_v4.1_final/kaggle_solo.py
+#           Internet On, Input có ckpt_g3_final.pt và g4_module.pt; bị ngắt thì thêm output vào Input rồi chạy lại.
+# Kết quả: solo/tongket.txt, solo/solo.pgn. Leela chạy trong bộ search của mình, không phải phần mềm lc0.
+import glob, json, os, shutil, subprocess, sys, threading, time, urllib.request
+
+COLAB = os.path.isdir("/content")
+DRIVE = globals().get("DRIVE", "/content/drive/MyDrive/ckpt_v4_1_pro")
+CODE = globals().get("CODE", "/content/chess-mind/chess_world_model_v4.1_final" if COLAB else "/tmp/chess-mind/chess_world_model_v4.1_final")
+TC = globals().get("TC", "60+1")                         # giây + giây cộng mỗi nước
+GAMES = globals().get("GAMES", 60 if COLAB else 200)      # một T4: ~17 ván/giờ (ước lượng). Tăng lên rồi chạy lại = đánh thêm
+HOURS = globals().get("HOURS", 4 if COLAB else 10.5)      # hết giờ thì không mở cặp ván mới
+LEELA_SEARCH = globals().get("LEELA_SEARCH", "")         # vd "c_puct=3.0,policy_temp=1.36" (gần thông số gốc của Leela); "" = như G3
+AUTO_OFF = globals().get("AUTO_OFF", COLAB)
+INPUT = globals().get("INPUT", DRIVE if COLAB else "/kaggle/input")
+OUT, TMP = globals().get("OUT", "/content/solo" if COLAB else "/kaggle/working/solo"), "/tmp/bot"
+SAVE = globals().get("SAVE", f"{DRIVE}/solo" if COLAB else "")      # nơi chép ván ra trong lúc đấu
+LEELA = "https://huggingface.co/pilipolio/lczero/resolve/main/t1-256x10-distilled-swa-2432500.onnx"
+LEELA_INDEX = "https://raw.githubusercontent.com/LeelaChessZero/lczero-training/master/tf/policy_index.py"
+PY = f'"{sys.executable}"'
+
+
+def show(p):
+    """Colab không hiện output của tiến trình con: đọc qua pipe rồi in, đồng thời ghi log."""
+    with open(f"{OUT}/log.txt", "a", encoding="utf-8") as f:
+        for line in p.stdout:
+            print(line, end="", flush=True)
+            f.write(line)
+            f.flush()
+
+
+def sh(cmd):
+    print("$", cmd, flush=True)
+    p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    show(p)
+    if p.wait():
+        raise SystemExit(f"LỖI: {cmd}")
+
+
+def save():
+    """Chép file mới hơn lên Drive. Drive lỗi tạm thời thì lần sau chép lại."""
+    for p in glob.glob(f"{OUT}/*") if SAVE else []:
+        q = f"{SAVE}/{os.path.basename(p)}"
+        try:
+            if not os.path.exists(q) or os.path.getsize(q) != os.path.getsize(p):
+                shutil.copyfile(p, q)
+        except OSError as e:
+            print(f"CẢNH BÁO: chưa chép được lên Drive ({e})", flush=True)
+
+
+def find(name):
+    hits = glob.glob(f"{INPUT}/**/{name}", recursive=True)
+    if not hits and COLAB:
+        raise SystemExit(f"LỖI: không thấy {name} trong {INPUT}. Đã nối Drive chưa?")
+    if not hits:
+        raise SystemExit(f"LỖI: không thấy {name} trong Input. Bấm Add Input và chọn dataset chứa nó.")
+    return max(hits, key=os.path.getmtime)
+
+
+g3, module = find("ckpt_g3_final.pt"), find("g4_module.pt")
+os.makedirs(f"{TMP}/leela", exist_ok=True)
+os.makedirs(OUT, exist_ok=True)
+if SAVE:
+    os.makedirs(SAVE, exist_ok=True)
+for p in glob.glob(f"{SAVE}/*" if SAVE else f"{INPUT}/**/solo/*", recursive=True):
+    q = f"{OUT}/{os.path.basename(p)}"
+    if (p.endswith(".jsonl") or p.endswith("run.json")) and not os.path.exists(q):
+        shutil.copyfile(p, q)
+        print("Lấy lại ván cũ:", p, flush=True)
+cfg = {"tc": TC, "leela_search": LEELA_SEARCH}
+if os.path.exists(f"{OUT}/run.json"):
+    with open(f"{OUT}/run.json") as f:
+        if json.load(f) != cfg:
+            raise SystemExit("LỖI: ván cũ là của cấu hình khác. Gỡ output cũ khỏi Input, hoặc đổi OUT (Colab: đổi cả SAVE) rồi chạy lại.")
+with open(f"{OUT}/run.json", "w") as f:
+    json.dump(cfg, f)
+
+os.environ["PYTHONIOENCODING"], os.environ["PYTHONUNBUFFERED"] = "utf-8", "1"
+os.environ["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + os.environ["PATH"]
+sh("pip install -q maturin python-chess pyarrow requests onnx onnxruntime-gpu")
+if shutil.which("cargo") is None:
+    sh("curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -q")
+sh(f"rm -rf {TMP}/wheels && cd {CODE}/rust/chess_wm_loader && maturin build --release -q --target-dir {TMP}/target -o {TMP}/wheels && "
+   f"pip install -q --force-reinstall --no-deps {TMP}/wheels/*.whl")
+os.chdir(CODE)
+import torch
+n_gpu = torch.cuda.device_count()
+if not n_gpu:
+    raise SystemExit("LỖI: chưa bật GPU. Colab: Runtime -> Change runtime type -> T4 GPU. Kaggle: Accelerator = GPU T4 x2")
+sh(f"{PY} scripts/download_syzygy.py {TMP}/syzygy")
+for url, name in ((LEELA, "fp32.onnx"), (LEELA_INDEX, "policy_index.py")):
+    if not os.path.exists(f"{TMP}/leela/{name}"):
+        urllib.request.urlretrieve(url, f"{TMP}/leela/{name}.part")
+        os.replace(f"{TMP}/leela/{name}.part", f"{TMP}/leela/{name}")
+sh(f"{PY} scripts/leela_check.py {TMP}/leela")           # dừng ngay nếu Leela không chạy được trên GPU
+with open(f"{TMP}/leela/pick.json") as f:
+    os.environ["LEELA_ONNX"] = json.load(f)["onnx"]
+os.environ["LEELA_INDEX"] = f"{TMP}/leela/policy_index.py"
+# Đọc và chọn lại sau khi search hết giờ, như các trận đấu module trước
+c = torch.load(module, map_location="cpu", weights_only=False)
+torch.save({**c, "play": {**c["play"], "mode": "final"}}, f"{TMP}/module.pt")
+print(f"Module: {'brain' if c['args']['brain'] else 'latent' if c['args']['latent'] else 'scalar'} ({module})", flush=True)
+
+ps = [subprocess.Popen([sys.executable, "scripts/clock_match.py", "play", "--ckpt", g3, "--rethink", f"{TMP}/module.pt", "--out", OUT, "--tc", TC, "--games", str(GAMES),
+                        "--hours", str(HOURS), "--shard", f"{k}/{n_gpu}", "--syzygy", f"{TMP}/syzygy", "--search-leela", LEELA_SEARCH],
+                       env={**os.environ, "CUDA_VISIBLE_DEVICES": str(k)},
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") for k in range(n_gpu)]
+for p in ps:
+    threading.Thread(target=show, args=(p,), daemon=True).start()
+try:
+    while any(p.poll() is None for p in ps):
+        time.sleep(20)
+        save()
+except KeyboardInterrupt:                                # bấm Stop: giữ máy, vẫn tổng kết các ván đã xong
+    AUTO_OFF = False
+    [p.kill() for p in ps]
+codes = [p.wait() for p in ps]
+if glob.glob(f"{OUT}/games_*.jsonl"):
+    sh(f'{PY} scripts/clock_match.py report --out "{OUT}" --tc {TC}')
+    save()
+save()
+if any(codes) and not AUTO_OFF:
+    raise SystemExit(f"LỖI: tiến trình đấu dừng với mã {codes} (các ván đã xong vẫn được giữ)")
+if AUTO_OFF and COLAB:                                   # cả khi đấu lỗi giữa chừng: ván và log.txt đã ở Drive
+    from google.colab import drive, runtime
+    drive.flush_and_unmount()
+    runtime.unassign()
