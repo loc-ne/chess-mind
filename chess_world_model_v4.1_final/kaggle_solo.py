@@ -20,8 +20,8 @@ RATIO = globals().get("RATIO", 2.1)                      # chế độ nhanh: Le
 LEELA_SEARCH = globals().get("LEELA_SEARCH", "")         # vd "c_puct=3.0,policy_temp=1.36" (gần thông số gốc của Leela); "" = như G3
 AUTO_OFF = globals().get("AUTO_OFF", COLAB)
 INPUT = globals().get("INPUT", DRIVE if COLAB else "/kaggle/input")
-OUT, TMP = globals().get("OUT", ""), "/tmp/bot"
-SAVE = globals().get("SAVE", None)      # nơi chép ván ra trong lúc đấu (Colab: Drive)
+OUT_SET, TMP = globals().get("OUT_DIR", ""), "/tmp/bot"     # OUT_DIR / SAVE_DIR: đặt riêng nếu muốn (biến OUT, SAVE của lần chạy trước bị bỏ qua)
+SAVE_SET = globals().get("SAVE_DIR", None)      # nơi chép ván ra trong lúc đấu (Colab: Drive)
 LEELA = "https://huggingface.co/pilipolio/lczero/resolve/main/t1-256x10-distilled-swa-2432500.onnx"
 LEELA_INDEX = "https://raw.githubusercontent.com/LeelaChessZero/lczero-training/master/tf/policy_index.py"
 PY = f'"{sys.executable}"'
@@ -71,8 +71,8 @@ if MODULE and kind != "g3":
 module = find("g4_module.pt") if MODULE else ""
 NAME = kind.upper() + (f" WDL{WDL}" if WDL else "") + ("+module" if module else "")
 tag = f"solo_{kind}" + ("_mod" if module else "") + (f"_n{NODES}" if NODES else "")        # mỗi model một thư mục: ván của các model không lẫn vào nhau
-OUT = OUT or (f"/content/{tag}" if COLAB else f"/kaggle/working/{tag}")
-SAVE = f"{DRIVE}/{tag}" if SAVE is None and COLAB else SAVE or ""
+OUT = OUT_SET or (f"/content/{tag}" if COLAB else f"/kaggle/working/{tag}")
+SAVE = f"{DRIVE}/{tag}" if SAVE_SET is None and COLAB else SAVE_SET or ""
 print(f"Bên mình: {NAME} ({mine})", flush=True)
 os.makedirs(f"{TMP}/leela", exist_ok=True)
 os.makedirs(OUT, exist_ok=True)
@@ -87,7 +87,7 @@ cfg = {"tc": TC if not NODES else f"{NODES} x {RATIO}", "leela_search": LEELA_SE
 if os.path.exists(f"{OUT}/run.json"):
     with open(f"{OUT}/run.json") as f:
         if json.load(f) != cfg:
-            raise SystemExit("LỖI: ván cũ là của cấu hình khác. Gỡ output cũ khỏi Input, hoặc đổi OUT (Colab: đổi cả SAVE) rồi chạy lại.")
+            raise SystemExit("LỖI: ván cũ là của cấu hình khác. Gỡ output cũ khỏi Input, hoặc đặt OUT_DIR (Colab: cả SAVE_DIR) rồi chạy lại.")
 with open(f"{OUT}/run.json", "w") as f:
     json.dump(cfg, f)
 
