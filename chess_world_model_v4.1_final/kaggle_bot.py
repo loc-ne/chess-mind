@@ -1,8 +1,8 @@
-# Kaggle cell: bot Lichess chạy bản mạnh nhất (G3 + WDL 0.5 + search Rust) trên GPU T4, tự thách bot khác.
+# Kaggle cell: bot Lichess chạy bản mạnh nhất (model trộn Leela mới nhất, không có thì G3; WDL 0.5; search Rust) trên GPU T4, tự thách bot khác.
 #   %run -i /tmp/chess-mind/chess_world_model_v4.1_final/kaggle_bot.py
 # Colab (GPU T4, đã nối Drive): cùng cell, model và module lấy từ Drive; đặt os.environ["LICHESS_TOKEN"] trước. Hết HOURS thì tự tắt máy.
 # Kaggle cần: Internet On, Accelerator GPU T4, Secret LICHESS_TOKEN, và dataset chứa file .pt của model.
-import glob, os, shutil, subprocess, sys
+import glob, os, re, shutil, subprocess, sys
 
 TC = globals().get("TC", "60+1,180+0,180+2")
 COLAB = os.path.isdir("/content")
@@ -11,7 +11,8 @@ EXTRA = globals().get("EXTRA", [])       # vd ["--bots-only", "--range", "400"]
 CODE = globals().get("CODE", "/content/chess-mind/chess_world_model_v4.1_final" if COLAB else "/tmp/chess-mind/chess_world_model_v4.1_final")
 DRIVE = "/content/drive/MyDrive/ckpt_v4_1_pro"
 WDL = globals().get("WDL", 0.5)           # +97 Elo so với 0 (chỉ model có head WDL: G3 trở đi)
-RETHINK = globals().get("RETHINK", False)  # True: dùng g4_module.pt trong Input. Chỉ bật khi module đã thắng trận đấu
+RETHINK = globals().get("RETHINK", False)  # True: dùng g4_module.pt trong Input. Chỉ với G3 (module không hợp Encoder của model trộn)
+CKPT = globals().get("CKPT", "")           # "" = tự chọn: ckpt_mix*_final.pt mới nhất, không có thì G3
 TMP = "/tmp/bot"
 
 
@@ -27,20 +28,25 @@ if not os.environ.get("LICHESS_TOKEN"):
     assert not COLAB, 'Chưa có token: os.environ["LICHESS_TOKEN"] = "lip_..."'
     from kaggle_secrets import UserSecretsClient
     os.environ["LICHESS_TOKEN"] = UserSecretsClient().get_secret("LICHESS_TOKEN")
-if COLAB:
-    ckpts = glob.glob(f"{DRIVE}/g3/run1/train/ckpt_g3_final.pt") + sorted(glob.glob(f"{DRIVE}/g4/run_*/g4_module.pt"), key=os.path.getmtime)
-    assert ckpts, f"Không thấy model trong {DRIVE}: đã nối Drive chưa?"
+ROOT = DRIVE if COLAB else "/kaggle/input"
+allpt = glob.glob(f"{ROOT}/**/*.pt", recursive=True)
+assert allpt or CKPT, f"Không thấy file .pt nào trong {ROOT}: " + ("đã nối Drive chưa?" if COLAB else "bấm Add Input, chọn dataset chứa model")
+mix = sorted((p for p in allpt if re.fullmatch(r"ckpt_mix\d*_final\.pt", os.path.basename(p))), key=os.path.getmtime)
+g3 = [p for p in allpt if os.path.basename(p) == "ckpt_g3_final.pt"]
+mods = sorted((p for p in allpt if os.path.basename(p) == "g4_module.pt"), key=os.path.getmtime)
+if CKPT:
+    assert os.path.exists(CKPT), f"Không thấy {CKPT}"
+    ckpts = [CKPT]
 else:
-    ckpts = sorted(glob.glob("/kaggle/input/**/*.pt", recursive=True), key=os.path.getsize)
-g3 = [p for p in ckpts if os.path.basename(p) == "ckpt_g3_final.pt"]
-mods = [p for p in ckpts if os.path.basename(p) == "g4_module.pt"]
-if g3:
-    ckpts = g3
+    ckpts = mix[-1:] or g3[:1] or sorted(allpt, key=os.path.getsize)[-1:]
+is_g3 = os.path.basename(ckpts[-1]) == "ckpt_g3_final.pt"
+if is_g3 or re.fullmatch(r"ckpt_mix\d*_final\.pt", os.path.basename(ckpts[-1])):          # có head WDL
     EXTRA = [*(["--wdl-mix", str(WDL)] if "--wdl-mix" not in EXTRA else []), *EXTRA]
 else:
-    print("CẢNH BÁO: không thấy ckpt_g3_final.pt (bản mạnh nhất), dùng file .pt nặng nhất và không bật WDL", flush=True)
+    print("CẢNH BÁO: không thấy model trộn hay G3, dùng file .pt nặng nhất và không bật WDL", flush=True)
 if RETHINK:
-    assert mods, "RETHINK = True nhưng không thấy g4_module.pt trong Input"
+    assert is_g3, "RETHINK = True chỉ dùng với G3: module nghĩ lại không hợp Encoder của model trộn"
+    assert mods, "RETHINK = True nhưng không thấy g4_module.pt"
     EXTRA = [*EXTRA, "--rethink", mods[-1]]
 assert ckpts, "Không thấy file .pt nào trong /kaggle/input: bấm Add Input, chọn dataset chứa model"
 print("Model:", ckpts[-1], "| tùy chọn:", " ".join(EXTRA), flush=True)
