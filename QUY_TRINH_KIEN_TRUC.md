@@ -9,7 +9,11 @@ Mọi con số thời gian dưới đây là ƯỚC LƯỢNG, chưa đo. Bước
 
 ---
 
-## Quyết định cần chủ repo trả lời TRƯỚC (ảnh hưởng 300M test91 đang cào)
+## Quyết định về định dạng data — ĐÃ CHỌN CÁCH 2 (15/12/2026)
+Đã làm: `t80.REC_CTX` (474 byte), `t80_build.py --ctx`, cell `colab_t80_data.py` mặc định `CTX = True` -> Drive `t91c/data`, `bt4c/data`. Test `tests/test_t80_ctx.py` đạt trên test91 + BT4 thật.
+Data cũ 140 byte (`t91/data`, `bt4/data`) vẫn dùng được cho mọi ý không cần ngữ cảnh ván.
+
+### Bối cảnh lúc chọn
 Shard hiện tại (`chess_wm/t80.py`, bản ghi 140 byte) chỉ lưu TỪNG THẾ riêng lẻ: không có nước đi tiếp theo, không có bàn cờ tương lai, không có thế trước.
 4 ý cần ngữ cảnh ván: **E** (bàn cờ sau 8/16/32 nửa nước), **Q** (các nước tiếp theo), **S** và **W** (thế trước).
 - Cách 1: cào tiếp như cũ. Làm A/B các ý này trên một tập nhỏ riêng (~20M, định dạng mới). Nếu chúng thắng thì phải cào lại 400M theo định dạng mới.

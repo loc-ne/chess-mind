@@ -29,6 +29,15 @@ assert V7.itemsize == 8396
 REC = np.dtype([("board", "u1", 32), ("aids", "<i2", TOP), ("probs", "<u2", TOP), ("flags", "u1"), ("ep", "u1"), ("r50", "u1"), ("n", "u1"),
                 ("q", "<f2"), ("d", "<f2"), ("zq", "<f2"), ("zd", "<f2")])      # flags: bit 0..3 nhập thành, bit 4 đang bị chiếu
 assert REC.itemsize == 140
+# Bản ghi có NGỮ CẢNH VÁN (QUY_TRINH_KIEN_TRUC.md, ý E / Q / S / W): 140 byte đầu y hệt REC (code cũ đọc phần đầu là đủ), rồi:
+#   hist (7,32): 7 thế TRƯỚC (cũ dần), cùng góc nhìn bên đi hiện tại (lấy từ mặt phẳng lịch sử của Leela), nibble như "board". nhist = số thế trước có thật.
+#   fut (3,32) : bàn cờ sau 8 / 16 / 32 nửa nước (cùng bên đi => cùng góc nhìn). fmask bit k = có thật (ván chưa hết).
+#   nxt (4,)   : nước ĐÃ ĐI ở thế này và 3 nửa nước tiếp theo, mỗi nước theo góc nhìn bên đi của chính thế đó; -1 = ván đã hết.
+#   rep        : bit k = thế thứ k (0 = hiện tại, 1..7 = thế trước) là thế lặp lại.   plies_left: số nửa nước còn lại (của Leela).
+REC_CTX = np.dtype(REC.descr + [("hist", "u1", (7, 32)), ("fut", "u1", (3, 32)), ("nxt", "<i2", 4), ("nhist", "u1"), ("fmask", "u1"),
+                                ("rep", "u1"), ("pad", "u1"), ("plies_left", "<f2")])
+assert REC_CTX.itemsize == 474
+FUT = (8, 16, 32)
 
 
 def leela_moves() -> List[str]:
@@ -169,8 +178,8 @@ def is_standard(g: np.ndarray) -> bool:
     return all(b[sq] == pc for on, sq, pc in need if on)
 
 
-def sample_game(g: np.ndarray, k: int, rng: np.random.Generator, min_visits: int = 100):
-    """Chọn tối đa k thế rải đều trong ván (mỗi đoạn một thế). Trả (các dòng V6, zq, zd)."""
+def sample_idx(g: np.ndarray, k: int, rng: np.random.Generator, min_visits: int = 100):
+    """Chỉ số tối đa k thế rải đều trong ván (mỗi đoạn một thế), và (zq, zd) của CẢ ván."""
     ok = np.flatnonzero((g["visits"] >= min_visits) & ((g["pi"] >= 0).sum(1) > 1) & np.isfinite(g["best_q"]) & np.isfinite(g["best_d"])
                         & ((g["inv"] & 0x40) == 0))
     if len(ok) > k:
@@ -180,7 +189,46 @@ def sample_game(g: np.ndarray, k: int, rng: np.random.Generator, min_visits: int
         zq, zd = g["result_q"].astype(np.float32), g["result_d"].astype(np.float32)
     else:
         zq, zd = deblunder(g[["result_q", "result_d", "best_q", "best_d", "played_q"]])
+    return ok, zq, zd
+
+
+def sample_game(g: np.ndarray, k: int, rng: np.random.Generator, min_visits: int = 100):
+    """Chọn tối đa k thế rải đều trong ván (mỗi đoạn một thế). Trả (các dòng V6, zq, zd)."""
+    ok, zq, zd = sample_idx(g, k, rng, min_visits)
     return g[ok], zq[ok], zd[ok]
+
+
+def _pack(board: np.ndarray) -> np.ndarray:
+    return (board[:, ::2] | (board[:, 1::2] << 4)).astype(np.uint8)
+
+
+def convert_ctx(g: np.ndarray, idx: np.ndarray, zq: np.ndarray, zd: np.ndarray) -> np.ndarray:
+    """Như convert() cho các thế g[idx] của MỘT ván, kèm ngữ cảnh ván (REC_CTX). zq, zd: của cả ván."""
+    base = convert(g[idx], zq[idx], zd[idx])
+    r = np.zeros(len(idx), REC_CTX)
+    for name in REC.names:
+        r[name] = base[name]
+    board_all = decode_planes(g["planes"])[0]                            # cả ván: cho bàn cờ tương lai và nước đã đi
+    bits = np.unpackbits(g["planes"][idx][:, :104], axis=-1).reshape(len(idx), 104, 64).astype(bool)
+    for k in range(1, 8):                                                # mặt phẳng lịch sử: 13 mặt phẳng mỗi thế, cùng góc nhìn hiện tại
+        h = np.zeros((len(idx), 64), np.uint8)
+        for c in range(12):
+            h[bits[:, 13 * k + c]] = c + 1
+        r["hist"][:, k - 1] = _pack(h)
+    r["rep"] = sum(bits[:, 13 * k + 12].any(1).astype(np.uint8) << k for k in range(8))
+    r["nhist"] = np.minimum(idx, 7)
+    n = len(g)
+    played = to_aid(board_all, g["played_idx"].astype(np.int64)[:, None])[:, 0]
+    for k, off in enumerate(FUT):
+        j = idx + off
+        ok = j < n
+        r["fut"][ok, k] = _pack(board_all[j[ok]])
+        r["fmask"] |= (ok.astype(np.uint8) << k)
+    for k in range(4):
+        j = idx + k
+        r["nxt"][:, k] = np.where(j < n, played[np.minimum(j, n - 1)], -1)
+    r["plies_left"] = g["plies_left"][idx]
+    return r
 
 
 def convert(g: np.ndarray, zq: np.ndarray, zd: np.ndarray) -> np.ndarray:

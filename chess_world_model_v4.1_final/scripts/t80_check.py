@@ -40,7 +40,7 @@ def main():
     with open(f"{a.dir}/files.json") as f:
         src = json.load(f)
     rng, hs, bad, n_legal, bad_label = np.random.default_rng(0), [], 0, 0, 0
-    phase, score, nmove, top, months = np.zeros(3, np.int64), np.zeros(3, np.int64), 0.0, 0.0, {}
+    phase, score, nmove, top, months, ctx = np.zeros(3, np.int64), np.zeros(3, np.int64), 0.0, 0.0, {}, np.zeros(4, np.int64)
     for p in files:
         x = np.load(p)
         hs.append(keys(x))
@@ -54,12 +54,15 @@ def main():
         bad_label += int((~ok).sum())
         m = re.search(r"-(\d{6})\d\d-", src["train"][int(os.path.basename(p)[6:10])]).group(1)
         months[m] = months.get(m, 0) + len(x)
+        if "fmask" in x.dtype.names:                                     # ngữ cảnh ván: tỉ lệ có bàn cờ sau 8/16/32 nửa nước, có >= 7 thế trước
+            ctx = ctx + np.array([((x["fmask"] >> k) & 1).sum() for k in range(3)] + [(x["nhist"] == 7).sum()])
         for r in x[rng.choice(len(x), min(a.legal_per_shard, len(x)), replace=False)]:
             b = np.stack([r["board"] & 15, r["board"] >> 4], 1).reshape(-1)
             c = to_chess(b, [(int(r["flags"]) >> i) & 1 for i in range(4)], int(r["ep"]))
             legal = {m.uci().removesuffix("q") if m.promotion == chess.QUEEN else m.uci() for m in c.legal_moves}
             n_legal += 1
-            bad += not (c.is_valid() and c.is_check() == bool(r["flags"] >> 4 & 1) and all(action_id_to_uci(int(k)) in legal for k in r["aids"] if k >= 0))
+            nxt_ok = "nxt" not in x.dtype.names or (r["nxt"][0] >= 0 and action_id_to_uci(int(r["nxt"][0])) in legal)    # nước đã đi phải hợp lệ
+            bad += not (nxt_ok and c.is_valid() and c.is_check() == bool(r["flags"] >> 4 & 1) and all(action_id_to_uci(int(k)) in legal for k in r["aids"] if k >= 0))
     n = sum(map(len, hs))
     h = np.concatenate(hs)
     h.sort()
@@ -71,6 +74,8 @@ def main():
     print(f"Không trùng nhau: {uniq:,} ({uniq / n:.1%}) | val có mặt trong train: {(h[at] == hv).mean():.1%}")
     print(f"Đúng luật cờ: {n_legal - bad:,}/{n_legal:,} thế kiểm ngẫu nhiên | nhãn hỏng: {bad_label:,}")
     print(f"Khai cuộc / trung cuộc / tàn cuộc: {pct(phase)} | cân bằng / nghiêng / gần ngã ngũ: {pct(score)}")
+    if ctx.any():
+        print(f"Ngữ cảnh ván: có bàn cờ sau 8/16/32 nửa nước {pct(ctx[:3])} | đủ 7 thế trước {100 * ctx[3] / n:.0f}%")
     print(f"Mỗi thế có điểm cho {nmove / n:.1f} nước, nước đầu chiếm {top / n:.0%} lượt thăm")
     why = [t for t, on in ((f"thiếu thế (cần {a.need:,})", n < a.need), ("trùng quá 20%", uniq < 0.8 * n), ("sai luật cờ", bad), ("nhãn hỏng", bad_label)) if on]
     print("KHÔNG ĐẠT: " + ", ".join(why) if why else "ĐẠT")

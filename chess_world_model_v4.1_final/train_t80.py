@@ -95,7 +95,7 @@ def load_rows(d: str, limit: int) -> np.ndarray:
     out, at = np.empty((n, REC.itemsize), np.uint8), 0
     for f, m in take:
         x = np.load(f)[:m]
-        out[at:at + m] = x.view(np.uint8).reshape(m, -1)
+        out[at:at + m] = x.view(np.uint8).reshape(m, -1)[:, :REC.itemsize]      # shard có ngữ cảnh ván (474 byte): 140 byte đầu y hệt
         at += m
     return out
 

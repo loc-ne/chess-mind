@@ -74,7 +74,7 @@ def url_of(name: str) -> str:
 TICK = float(os.environ.get("T80_TICK", 30))      # giây giữa hai dòng tiến độ của mỗi luồng
 
 
-def build(name: str, out: str, rows: int, per_game: int, seed: int) -> dict:
+def build(name: str, out: str, rows: int, per_game: int, seed: int, ctx: bool = False) -> dict:
     """Một shard. Ghi file tạm rồi đổi tên: có file = shard trọn vẹn. File gần như toàn ván Chess960 => {"skip": True}."""
     for attempt in range(6):
         rng = np.random.default_rng([seed, attempt])
@@ -84,9 +84,12 @@ def build(name: str, out: str, rows: int, per_game: int, seed: int) -> dict:
 
         def flush():
             nonlocal n, tick
-            g, zq, zd = (np.concatenate([b[i] for b in buf]) for i in range(3))
+            if ctx:                                              # mỗi phần tử đã là bản ghi có ngữ cảnh ván (cần cả ván nên dựng ngay)
+                r = np.concatenate(buf)
+            else:
+                g, zq, zd = (np.concatenate([b[i] for b in buf]) for i in range(3))
+                r = t80.convert(g, zq, zd)
             buf.clear()
-            r = t80.convert(g, zq, zd)
             keep = []
             for i, key in enumerate(zip(map(bytes, r["board"]), r["flags"].tolist(), r["ep"].tolist())):
                 h = hash(key)
@@ -108,7 +111,11 @@ def build(name: str, out: str, rows: int, per_game: int, seed: int) -> dict:
                             if odd >= 300 and games < 0.05 * odd:      # file toàn ván 960: đừng tải hết
                                 return {"skip": True, "shard": os.path.basename(out), "chess960": odd, "games": games}
                             continue
-                        buf.append(t80.sample_game(g, per_game, rng))
+                        if ctx:
+                            idx, zq, zd = t80.sample_idx(g, per_game, rng)
+                            buf.append(t80.convert_ctx(g, idx, zq, zd))
+                        else:
+                            buf.append(t80.sample_game(g, per_game, rng))
                         games += 1
                     except (ValueError, t80.zlib.error):
                         bad += 1
@@ -147,11 +154,14 @@ def main():
     ap.add_argument("--val-rows", type=int, default=200_000)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--rows", type=int, default=0, help="Dừng khi đủ ngần ấy thế (thay cho --shards); shard nhỏ hơn --per-shard nếu file nguồn hết ván")
+    ap.add_argument("--ctx", action="store_true", help="Bản ghi có ngữ cảnh ván (t80.REC_CTX, 474 byte): 7 thế trước, bàn cờ sau 8/16/32 nửa nước, 4 nước tiếp theo")
     ap.add_argument("--since", default="", help="YYYYMM: chỉ lấy file từ tháng này trở đi (theo ngày trong tên file ...-YYYYMMDD-HHMM.tar)")
     ap.add_argument("--min-mb", type=float, default=0, help="Bỏ file tar nhỏ hơn (MB). 0 = theo cỡ shard (test80) / 100 (bt4)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     cfg = {"per_shard": a.per_shard, "per_game": a.per_game, "val_rows": a.val_rows, "source": a.source}
+    if a.ctx:                                                # chỉ ghi khi có, để files.json cũ vẫn khớp
+        cfg["ctx"] = True
     if a.since:                                              # chỉ ghi khi có, để files.json cũ vẫn khớp
         cfg["since"] = a.since
     meta = f"{a.out}/files.json"
@@ -206,7 +216,7 @@ def main():
                 j = next_job()
                 if j is None:
                     return
-                running[ex.submit(build, *j[:5])] = j
+                running[ex.submit(build, *j[:5], a.ctx)] = j
         submit()
         while running:
             f = next(as_completed(list(running)))
