@@ -1,9 +1,9 @@
-# G3 + module nghĩ lại đấu mạng Leela 20M, đồng hồ 1+1, mỗi GPU một ván. Không train. Chạy được trên Colab (T4) và Kaggle (T4 x2).
+# Bản mạnh nhất (mặc định: model trộn Leela, WDL 0.5, không module) đấu mạng Leela 20M, đồng hồ 1+1, mỗi GPU một ván. Không train. Chạy được trên Colab (T4) và Kaggle (T4 x2).
 #   Colab : nối Drive trước, rồi %run -i /content/chess-mind/chess_world_model_v4.1_final/kaggle_solo.py
-#           Model lấy từ Drive, ván xong được chép lên Drive solo/; đứt thì chạy lại là đánh tiếp. Xong thì tự tắt máy (AUTO_OFF = False để giữ).
+#           Model lấy từ Drive, ván xong được chép lên Drive solo_<model>/; đứt thì chạy lại là đánh tiếp. Xong thì tự tắt máy (AUTO_OFF = False để giữ).
 #   Kaggle: %run -i /tmp/chess-mind/chess_world_model_v4.1_final/kaggle_solo.py
-#           Internet On, Input có ckpt_g3_final.pt và g4_module.pt; bị ngắt thì thêm output vào Input rồi chạy lại.
-# Kết quả: solo/tongket.txt, solo/solo.pgn. Leela chạy trong bộ search của mình, không phải phần mềm lc0.
+#           Internet On, Input có ckpt_mix_final.pt (hoặc ckpt_g3_final.pt); bị ngắt thì thêm output vào Input rồi chạy lại.
+# Kết quả: solo_<model>/tongket.txt và solo.pgn (Colab: trên Drive ckpt_v4_1_pro/solo_<model>/). Leela chạy trong bộ search của mình, không phải phần mềm lc0.
 import glob, json, os, shutil, subprocess, sys, threading, time, urllib.request
 
 COLAB = os.path.isdir("/content")
@@ -12,11 +12,14 @@ CODE = globals().get("CODE", "/content/chess-mind/chess_world_model_v4.1_final" 
 TC = globals().get("TC", "60+1")                         # giây + giây cộng mỗi nước
 GAMES = globals().get("GAMES", 60 if COLAB else 200)      # một T4: ~17 ván/giờ (ước lượng). Tăng lên rồi chạy lại = đánh thêm
 HOURS = globals().get("HOURS", 4 if COLAB else 10.5)      # hết giờ thì không mở cặp ván mới
+WDL = globals().get("WDL", 0.5)                          # phần value lấy từ head Thắng/Hòa/Thua
+CKPT = globals().get("CKPT", "")                         # "" = ckpt_mix_final.pt mới nhất, không có thì G3
+MODULE = globals().get("MODULE", False)                  # True: thêm g4_module.pt. Chỉ hợp với G3 (bản trộn đã đổi Encoder)
 LEELA_SEARCH = globals().get("LEELA_SEARCH", "")         # vd "c_puct=3.0,policy_temp=1.36" (gần thông số gốc của Leela); "" = như G3
 AUTO_OFF = globals().get("AUTO_OFF", COLAB)
 INPUT = globals().get("INPUT", DRIVE if COLAB else "/kaggle/input")
-OUT, TMP = globals().get("OUT", "/content/solo" if COLAB else "/kaggle/working/solo"), "/tmp/bot"
-SAVE = globals().get("SAVE", f"{DRIVE}/solo" if COLAB else "")      # nơi chép ván ra trong lúc đấu
+OUT, TMP = globals().get("OUT", ""), "/tmp/bot"
+SAVE = globals().get("SAVE", None)      # nơi chép ván ra trong lúc đấu (Colab: Drive)
 LEELA = "https://huggingface.co/pilipolio/lczero/resolve/main/t1-256x10-distilled-swa-2432500.onnx"
 LEELA_INDEX = "https://raw.githubusercontent.com/LeelaChessZero/lczero-training/master/tf/policy_index.py"
 PY = f'"{sys.executable}"'
@@ -59,17 +62,26 @@ def find(name):
     return max(hits, key=os.path.getmtime)
 
 
-g3, module = find("ckpt_g3_final.pt"), find("g4_module.pt")
+mine = CKPT or max(glob.glob(f"{INPUT}/**/ckpt_mix_final.pt", recursive=True), key=os.path.getmtime, default="") or find("ckpt_g3_final.pt")
+kind = "g3" if os.path.basename(mine) == "ckpt_g3_final.pt" else os.path.basename(mine).removeprefix("ckpt_").removesuffix(".pt").removesuffix("_final")
+if MODULE and kind != "g3":
+    raise SystemExit("LỖI: module nghĩ lại chỉ dùng được với G3 (bản trộn đã đổi Encoder). Đặt MODULE = False")
+module = find("g4_module.pt") if MODULE else ""
+NAME = kind.upper() + (f" WDL{WDL}" if WDL else "") + ("+module" if module else "")
+tag = f"solo_{kind}" + ("_mod" if module else "")        # mỗi model một thư mục: ván của các model không lẫn vào nhau
+OUT = OUT or (f"/content/{tag}" if COLAB else f"/kaggle/working/{tag}")
+SAVE = f"{DRIVE}/{tag}" if SAVE is None and COLAB else SAVE or ""
+print(f"Bên mình: {NAME} ({mine})", flush=True)
 os.makedirs(f"{TMP}/leela", exist_ok=True)
 os.makedirs(OUT, exist_ok=True)
 if SAVE:
     os.makedirs(SAVE, exist_ok=True)
-for p in glob.glob(f"{SAVE}/*" if SAVE else f"{INPUT}/**/solo/*", recursive=True):
+for p in glob.glob(f"{SAVE}/*" if SAVE else f"{INPUT}/**/{tag}/*", recursive=True):
     q = f"{OUT}/{os.path.basename(p)}"
     if (p.endswith(".jsonl") or p.endswith("run.json")) and not os.path.exists(q):
         shutil.copyfile(p, q)
         print("Lấy lại ván cũ:", p, flush=True)
-cfg = {"tc": TC, "leela_search": LEELA_SEARCH}
+cfg = {"tc": TC, "leela_search": LEELA_SEARCH, "ckpt": os.path.basename(mine), "wdl": WDL}
 if os.path.exists(f"{OUT}/run.json"):
     with open(f"{OUT}/run.json") as f:
         if json.load(f) != cfg:
@@ -98,12 +110,12 @@ sh(f"{PY} scripts/leela_check.py {TMP}/leela")           # dừng ngay nếu Lee
 with open(f"{TMP}/leela/pick.json") as f:
     os.environ["LEELA_ONNX"] = json.load(f)["onnx"]
 os.environ["LEELA_INDEX"] = f"{TMP}/leela/policy_index.py"
-# Đọc và chọn lại sau khi search hết giờ, như các trận đấu module trước
-c = torch.load(module, map_location="cpu", weights_only=False)
-torch.save({**c, "play": {**c["play"], "mode": "final"}}, f"{TMP}/module.pt")
-print(f"Module: {'brain' if c['args']['brain'] else 'latent' if c['args']['latent'] else 'scalar'} ({module})", flush=True)
+if module:  # đọc và chọn lại sau khi search hết giờ, như các trận đấu module trước
+    c = torch.load(module, map_location="cpu", weights_only=False)
+    torch.save({**c, "play": {**c["play"], "mode": "final"}}, f"{TMP}/module.pt")
+    print(f"Module: {'brain' if c['args']['brain'] else 'latent' if c['args']['latent'] else 'scalar'} ({module})", flush=True)
 
-ps = [subprocess.Popen([sys.executable, "scripts/clock_match.py", "play", "--ckpt", g3, "--rethink", f"{TMP}/module.pt", "--out", OUT, "--tc", TC, "--games", str(GAMES),
+ps = [subprocess.Popen([sys.executable, "scripts/clock_match.py", "play", "--ckpt", mine, "--rethink", f"{TMP}/module.pt" if module else "", "--wdl-mix", str(WDL), "--name", NAME, "--out", OUT, "--tc", TC, "--games", str(GAMES),
                         "--hours", str(HOURS), "--shard", f"{k}/{n_gpu}", "--syzygy", f"{TMP}/syzygy", "--search-leela", LEELA_SEARCH],
                        env={**os.environ, "CUDA_VISIBLE_DEVICES": str(k)},
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") for k in range(n_gpu)]
@@ -118,7 +130,7 @@ except KeyboardInterrupt:                                # bấm Stop: giữ má
     [p.kill() for p in ps]
 codes = [p.wait() for p in ps]
 if glob.glob(f"{OUT}/games_*.jsonl"):
-    sh(f'{PY} scripts/clock_match.py report --out "{OUT}" --tc {TC}')
+    sh(f'{PY} scripts/clock_match.py report --out "{OUT}" --tc {TC} --name "{NAME}"')
     save()
 save()
 if any(codes) and not AUTO_OFF:

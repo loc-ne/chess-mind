@@ -1,9 +1,9 @@
 """
-G3 + module nghĩ lại đấu mạng Leela bằng ĐỒNG HỒ CẢ VÁN (mặc định 1+1). Hai bên dùng cùng bộ search Rust, cùng cách chia giờ của bot Lichess.
+Model của mình (G3, bản trộn Leela...) đấu mạng Leela bằng ĐỒNG HỒ CẢ VÁN (mặc định 1+1). Hai bên dùng cùng bộ search Rust, cùng cách chia giờ của bot Lichess.
 
   python scripts/clock_match.py play --ckpt G3.pt --rethink g4_module.pt --out DIR --shard 0/2 [--tc 60+1 --games 200]
   python scripts/clock_match.py report --out DIR
-Cần LEELA_ONNX, LEELA_INDEX. Mỗi tiến trình một GPU, mỗi lúc MỘT ván: bên đang đi được trọn GPU. Thời gian của module tính vào đồng hồ của G3.
+Cần LEELA_ONNX, LEELA_INDEX. Mỗi tiến trình một GPU, mỗi lúc MỘT ván: bên đang đi được trọn GPU. Thời gian của module (nếu có) tính vào đồng hồ của mình. WDL mix mặc định 0.5.
 Mỗi cặp ván 2k, 2k+1 chung khai cuộc k, đổi màu. Ván xong được ghi ngay vào games_*.jsonl; chạy lại thì bỏ qua ván đã có.
 """
 from __future__ import annotations
@@ -83,8 +83,10 @@ def cmd_play(args):
     model = load_model(args.ckpt, dev)
     own = {a: float(b) for a, b in (x.split("=") for x in args.search_leela.split(",") if x)}
     mk = lambda **kw: GroundedPUCT(model, dev, vl_batch=args.vl_batch, syzygy_path=args.syzygy or None, backend="rust", **kw)
-    ss = [mk(wdl_mix=0.5, rethink=args.rethink), mk(**own)]
-    print(ss[0].pick_precision(), "| module:", ss[0].rethink_play, flush=True)
+    global A
+    A = args.name
+    ss = [mk(wdl_mix=args.wdl_mix, rethink=args.rethink), mk(**own)]
+    print(ss[0].pick_precision(), f"| {A} | WDL mix {args.wdl_mix} | module: {ss[0].rethink_play or 'không'}", flush=True)
     LeelaNet(os.environ["LEELA_ONNX"], os.environ["LEELA_INDEX"], threads=1, need_gpu=os.environ.get("LEELA_CPU") != "1").plug(ss[1], "leela")
 
     def engine(s):
@@ -116,8 +118,8 @@ def cmd_play(args):
                 f.write(json.dumps(r) + "\n")
                 f.flush()
                 sc = [x["score"] for x in read_games(args.out).values()]
-                print(f"[{args.shard}] ván {g + 1}: G3 {'Trắng' if r['a_white'] else 'Đen'} {('THUA', 'HÒA', 'THẮNG')[int(2 * r['score'])]} ({r['why']}, {len(r['clk'])} nửa nước, "
-                      f"{sum(r['spent']):.0f}s) | G3 +{sc.count(1.0)} ={sc.count(0.5)} -{sc.count(0.0)}", flush=True)
+                print(f"[{args.shard}] ván {g + 1}: {A} {'Trắng' if r['a_white'] else 'Đen'} {('THUA', 'HÒA', 'THẮNG')[int(2 * r['score'])]} ({r['why']}, {len(r['clk'])} nửa nước, "
+                      f"{sum(r['spent']):.0f}s) | {A} +{sc.count(1.0)} ={sc.count(0.5)} -{sc.count(0.0)}", flush=True)
 
 
 def to_pgn(r: dict, tc: str) -> chess.pgn.Game:
@@ -135,6 +137,8 @@ def to_pgn(r: dict, tc: str) -> chess.pgn.Game:
 
 
 def cmd_report(args):
+    global A
+    A = args.name
     from eval_arena import elo_diff, match_pairs, pair_ci
     rs = read_games(args.out)
     if not rs:
@@ -149,8 +153,8 @@ def cmd_report(args):
     why = {}
     for r in rs.values():
         why[r["why"]] = why.get(r["why"], 0) + 1
-    out = [f"{A} với {B}, {args.tc}, {len(v)} ván: thắng {w}, hòa {d}, thua {l} => {elo:+.0f} ±{ci:.0f} Elo cho G3"
-           + (" => G3 MẠNH HƠN" if elo > ci else " => LEELA MẠNH HƠN" if elo < -ci else " => chưa phân biệt được")]
+    out = [f"{A} với {B}, {args.tc}, {len(v)} ván: thắng {w}, hòa {d}, thua {l} => {elo:+.0f} ±{ci:.0f} Elo cho {A}"
+           + (f" => {A.upper()} MẠNH HƠN" if elo > ci else " => LEELA MẠNH HƠN" if elo < -ci else " => chưa phân biệt được")]
     for i, name in enumerate((A, B)):
         s = sum(r["spent"][i] for r in rs.values())
         out.append(f"  {name}: {sum(r['nodes'][i] for r in rs.values()) / max(s, 1e-9):.0f} nodes/s, {s / len(v):.0f} giây nghĩ mỗi ván, thua vì hết giờ {why.get('TIME_' + name, 0)}")
@@ -167,6 +171,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--ckpt")
     ap.add_argument("--rethink", default="")
+    ap.add_argument("--wdl-mix", type=float, default=0.5)
+    ap.add_argument("--name", default="G3+module", help="Tên bên mình trong PGN và tổng kết")
     ap.add_argument("--search-leela", default="", help="vd c_puct=3.0,policy_temp=1.36")
     ap.add_argument("--tc", default="60+1")
     ap.add_argument("--games", type=int, default=200)
