@@ -62,6 +62,7 @@ def parse_args():
     p.add_argument("--q-mix", type=float, default=0.7, help="Nhãn WDL = q_mix * search + (1 - q_mix) * kết quả ván")
     p.add_argument("--w-wdl", type=float, default=1.0)
     p.add_argument("--w-value-leela", type=float, default=0.0, help="Trọng số loss head value trên thế Leela (nhãn quy về thang Stockfish). 0 = tắt")
+    p.add_argument("--calib-min-corr", type=float, default=0.8, help="Dừng nếu head value và head WDL của model gốc tương quan thấp hơn")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--min-lr", type=float, default=1e-5)
     p.add_argument("--warmup-steps", type=int, default=500)
@@ -176,8 +177,9 @@ def interp(x: torch.Tensor, xs: torch.Tensor, ys: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def calibrate(model, rows: np.ndarray, dev, cast, n: int = 100_000, bins: int = 64):
-    """Bảng quy đổi điểm kỳ vọng thang Leela (W + D/2) -> xác suất thắng thang Stockfish, qua hai head của chính model.
-    Chia theo phân vị của head WDL, lấy trung bình head value mỗi ô, ép tăng dần."""
+    """Bảng quy đổi điểm kỳ vọng thang Leela (W + D/2) -> xác suất thắng thang Stockfish, qua hai head của chính model trên cùng thế Leela.
+    Khớp PHÂN VỊ: điểm WDL ở phân vị k -> value ở phân vị k. Giữ nguyên độ phân tán của head value; lấy trung bình value theo từng
+    ô điểm WDL thì bị kéo về 0.5 (hai head không đồng ý hoàn toàn), head value học lâu sẽ bớt dứt khoát."""
     pick = np.random.default_rng(7).choice(len(rows), min(n, len(rows)), replace=False)
     e, v = [], []
     for i in range(0, len(pick), 1024):
@@ -187,15 +189,13 @@ def calibrate(model, rows: np.ndarray, dev, cast, n: int = 100_000, bins: int = 
         e.append(model.heads.wdl_head.expected_score(out["wdl_logits"][0]).float())
         v.append(model.heads.value_head.expected_win_prob(out["value_logits"][0]).float())
     e, v = torch.cat(e).cpu(), torch.cat(v).cpu()
-    o = e.argsort()
-    e, v = e[o], v[o]
-    cut = torch.linspace(0, len(e), bins + 1).long()
-    xs = torch.stack([e[a:b].mean() for a, b in zip(cut[:-1], cut[1:])])
-    ys = torch.cummax(torch.stack([v[a:b].mean() for a, b in zip(cut[:-1], cut[1:])]), 0).values
+    qs = (torch.arange(bins) + 0.5) / bins
+    xs, ys = torch.quantile(e, qs), torch.quantile(v, qs)
     xs = torch.cat([torch.tensor([0.0]), xs, torch.tensor([1.0])])
     ys = torch.cat([torch.tensor([min(0.005, float(ys[0]))]), ys, torch.tensor([max(0.995, float(ys[-1]))])])
-    keep = torch.cat([torch.tensor([True]), xs[1:] > xs[:-1] + 1e-6])       # xs phải tăng hẳn
-    return xs[keep], ys[keep]
+    keep = torch.cat([torch.tensor([True]), xs[1:] > xs[:-1] + 1e-6])       # xs phải tăng hẳn (ys tăng sẵn vì cùng phân vị)
+    corr = float(torch.corrcoef(torch.stack([e, v]))[0, 1])
+    return xs[keep], ys[keep], corr
 
 
 def t80_loss(out, b):
@@ -254,13 +254,15 @@ def main():
         cpath = f"{args.out_dir}/calib.pt"
         if os.path.exists(cpath):
             calib = torch.load(cpath)
-        else:
+        else:                                                    # dựng từ model GỐC, một lần; train tiếp dùng lại cùng bảng
             model.eval()
             calib = calibrate(model, rows, dev, lambda: torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp))
             torch.save(calib, cpath)
-        xs, ys = calib
+        xs, ys, corr = calib
+        if corr < args.calib_min_corr:
+            raise SystemExit(f"LỖI: head value và head WDL của model gốc chỉ tương quan {corr:.2f} trên thế Leela, quy đổi không đáng tin")
         pts = ", ".join(f"{float(x):.2f}->{float(interp(torch.tensor([x]), xs, ys)[0]):.2f}" for x in (0.1, 0.3, 0.5, 0.7, 0.9))
-        print(f"Quy đổi điểm Leela -> thang Stockfish (head value học thêm nhãn Leela, trọng số {args.w_value_leela}): {pts}", flush=True)
+        print(f"Quy đổi điểm Leela -> thang Stockfish (hai head tương quan {corr:.3f}; head value học nhãn Leela, trọng số {args.w_value_leela}): {pts}", flush=True)
         calib = (xs.to(dev), ys.to(dev))
     sig = {"limit": args.limit, "total": total, "eff": eff, "golden": args.golden_batch * args.grad_accum if args.golden else 0, "sf_weight": args.sf_weight, "deep": args.sf_deep,
            **({"w_value_leela": args.w_value_leela} if args.w_value_leela else {})}

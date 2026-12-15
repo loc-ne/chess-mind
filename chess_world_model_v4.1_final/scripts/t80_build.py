@@ -224,7 +224,10 @@ def main():
     if fail:
         raise SystemExit(f"LỖI: {len(fail)} shard hỏng, chạy lại để tải tiếp")
     if not enough(0):
-        raise SystemExit(f"LỖI: hết file nguồn, chỉ có {n_have()} shard, {have_rows():,} thế")
+        need = a.rows or a.shards * a.per_shard
+        if have_rows() < 0.9 * need:
+            raise SystemExit(f"LỖI: hết file nguồn, chỉ có {n_have()} shard, {have_rows():,} thế")
+        print(f"Hết file nguồn: có {have_rows():,} thế, thiếu {1 - have_rows() / need:.0%} so với yêu cầu. Vẫn đủ để train", flush=True)
     print("XONG", flush=True)
 
 
