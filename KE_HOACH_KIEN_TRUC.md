@@ -1,0 +1,116 @@
+# KẾ HOẠCH KIẾN TRÚC — học nhiều hơn từ mỗi thế cờ (15/12/2026)
+
+Mục tiêu: thắng bằng kiến trúc và cách học, không bằng lượng data. Mốc: thắng Leela T1 cùng nodes -> BT4 nhỏ -> 3300-3500 (chọn thước đo trước).
+Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 nodes) 25%, −191 ±57.
+
+## Nguyên tắc
+1. **Mỗi thế cờ chứa nhiều thông tin hơn nhãn đang dạy** (1 phân phối nước + 1 kết quả). Khai thác: tương lai của ván, luật cờ, cây search, đối xứng.
+2. **Luật cờ biết chắc thì đưa thẳng vào mạng**, đừng bắt mạng tốn data học lại (Leela cố tình không làm, nên cần hàng tỷ thế).
+3. **Gắn được vào model hiện tại**: nhánh mới khởi tạo 0 (bước 0 = model cũ), đổi cách lấy data, hoặc thêm loss. Không vứt G3/mix2 trừ khi bắt buộc.
+4. **Đo rẻ trước, train lớn sau.** Mỗi ý: model `compact` train từ đầu trên 5M và 20M thế test91, cùng số bước, so với bản gốc theo cặp:
+   val CE + trùng nước (val Leela), regret + sai số value (tập nóng). Đường học dịch sang trái = ý đó ăn tiền. Kaggle T4 miễn phí.
+   Thắng thì gộp, gộp xong mới đấu ván và train lớn.
+5. Các ước lượng Elo / tốc độ dưới đây CHƯA đo.
+
+## Vòng 1 (A-H)
+
+### A. Attention theo đồ thị tấn công thật — đặt cược lớn
+- GAB (`chess_wm/layers.py:153`) chỉ biết "cùng đường chéo", không biết đường có bị chặn; phần động lấy TRUNG BÌNH 64 ô nên mất vị trí; dùng chung 5 lớp.
+- Mỗi thế, tính bằng luật (bitboard Rust): i tấn công j, i bảo vệ j, x-ray xuyên 1 quân, ghim, ô chiếu Vua. Thành bias attention riêng từng head, từng lớp (trọng số học được, khởi tạo 0), chồng lên GAB.
+- Có thể thêm nhánh kiểu smolgen (Leela BT3/BT4) để so: luật chính xác vs tự học.
+- Mới: GNN cờ từng dùng đồ thị tấn công; trong attention của engine mạnh thì ít thấy.
+
+### B. Đối xứng gương — rẻ, gần như chắc lợi
+- Không bên nào còn quyền nhập thành => lật cột a<->h là thế tương đương (nhãn policy/value lật theo). Phần lớn trung cuộc muộn và tàn cuộc.
+- Bước 1: lật ngẫu nhiên khi train. Bước 2: loss nhất quán giữa thế và thế lật (gần equivariant).
+
+### C. Nhất quán Bellman — đổi compute lấy data
+- value(s) ≈ max_a −value(s·a) trên mọi nước hợp lệ, không cần nhãn. Loss phạt mô hình tự mâu thuẫn cha/con (mỗi thế ~30 thế con).
+- Cẩn thận: thế con có chiếu/bắt quân thì 1 nước chưa đủ (chỉ áp cho thế yên tĩnh, hoặc trọng số nhỏ).
+
+### D. Token nước đi + đổi quân tĩnh (SEE)
+- Mỗi nước hợp lệ = 1 token mang sự thật: bắt quân gì, SEE trên ô đến, chiếu, phong cấp. Head policy đọc từ token nước.
+- Nhắm vào lỗi "sai lầm chiến thuật sâu" (phân tích arena ep1).
+
+### E. Đoán tương lai bàn cờ — đặt cược lớn
+- KataGo: head đoán "ô nào cuối ván thuộc ai" giúp học hiệu quả hơn nhiều với cùng data.
+- Cờ vua: từ thế s đoán bàn cờ sau 8/16/32 nửa nước (quân còn sống, chỗ Vua, cấu trúc tốt, tốt phong). Mỗi thế ~64 ô x nhiều mốc nhãn thay vì 1.
+- Data Leela có trọn ván => chỉ sửa `t80_build.py` (ghi thêm bàn cờ tương lai), không cào thêm. Đúng tinh thần world model, nhưng đoán tương lai THẬT.
+
+### F. Head nước đe dọa ("đối thủ đang muốn gì")
+- Nhãn tự sinh: policy của chính model trên thế đổi lượt (null move). Head mới đoán nước đe dọa, đưa vào policy/value.
+- Dùng lại cho Coach ("đối thủ đang dọa gì").
+
+### G. Tablebase: nhãn hoàn hảo, vô hạn
+- Sinh thế ≤5 quân (đã có Syzygy 3-4-5; 6 quân nếu tải được) với WDL/DTZ chính xác. Dạy tàn cuộc và value đúng thang.
+- Nhắm vào "không chuyển hóa ưu thế" và "thua từ từ" (analyze_arena).
+
+### H. Transformer cập nhật dần trong search — khó nhất
+- Mỗi nước đổi 2-4 ô mà mỗi node tính lại cả 72 token. Ý: node con chỉ tính lại token ô đổi, dùng lại KV của node cha; train cho mạng chịu được tính gần đúng.
+- Mục tiêu nhanh 2-3x/node (Leela đang được 2.1x nodes). Rủi ro cao: attention lan thay đổi sang mọi token qua các lớp.
+
+## Vòng 2 (I-P)
+
+### I. Dùng lại ván Chess960 đang vứt bỏ
+- test91 ~5% ván 960, BT4 ~1/4 file là 960/DFRC: đã tải rồi vứt. Cùng luật trừ nhập thành và thế đầu.
+- Data đa dạng hơn, ép mạng hiểu quân cờ thay vì thuộc khai cuộc. Cần mã hóa nhập thành 960 (vị trí Xe), hoặc chỉ lấy thế đã mất quyền nhập thành.
+
+### J. Cặp thế "gần giống nhau" (minimal pairs)
+- Hai thế khác nhau đúng 1 quân / 1 ô mà kết quả khác hẳn = bài học đắt nhất (học điều gì THẬT SỰ quyết định thế cờ).
+- Sinh bằng nhiễu (dịch 1 quân, bỏ 1 tốt), thầy (search của model ở nhiều nodes, hoặc BT4) chấm; loss so sánh cặp.
+- Mượn từ ngôn ngữ học/thị giác (counterfactual pairs); trong cờ hiếm thấy.
+
+### K. Săn thế làm model sai (adversarial)
+- KataGo (siêu nhân) từng bị bot "đối kháng" đánh bại bằng chiêu đơn giản (2023): model mạnh vẫn có lỗ hổng mù.
+- Tìm lỗ hổng chủ động: tìm thế mà policy/value lệch nhất so với search sâu/thầy (đột biến thế cờ, giữ thế đã lệch nhiều), đưa vào train.
+- Khác vòng data nóng (chỉ nhặt từ ván đã đánh): ở đây đi TÌM lỗi.
+
+### L. Bộ nhớ truy hồi (retrieval)
+- Model "tra" các thế giống (cùng cấu trúc tốt + quân) trong kho có kết quả đã biết, attention lên chúng (kiểu RETRO trong LLM).
+- Kiến thức hiếm (tàn cuộc lạ, khai cuộc ít gặp) nằm trong kho, không cần nhồi vào tham số. Rủi ro: chậm trong search (chỉ dùng ở gốc).
+
+### M. Token theo quân thay vì theo ô
+- Tối đa 32 quân (+ token luật) thay vì 64 ô => attention nhanh hơn ~3-4x phần attention; quan hệ giữa quân là tự nhiên.
+- Ô trống vẫn quan trọng (ô yếu, cột mở): giữ token ô ở vài lớp đầu, các lớp sau chỉ còn token quân. Kết hợp với A.
+
+### N. Bộ đệm cấu trúc tốt cho mạng
+- Engine cổ điển có "pawn hash": cấu trúc tốt đổi rất ít trong search. Tính embedding cấu trúc tốt + Vua một lần, lưu cache, dùng lại cho mọi node cùng cấu trúc.
+- Một phần của mạng thành gần như miễn phí trong search. Bước dễ của H.
+
+### O. Độ sâu thích nghi theo token (mixture of depths)
+- Ô yên tĩnh đi ít lớp, ô có va chạm chiến thuật đi đủ lớp (router học được, LLM 2024).
+- Thế yên tĩnh tính rẻ => nhiều nodes hơn. Lưu ý G3: Brain 2 vòng ở mọi nút thua −92 Elo; ở đây là BỚT tính, không thêm.
+
+### P. Head độ bất định
+- Head đoán |value − sự thật| (học từ search sâu / thầy). Search dồn nodes vào nhánh không chắc, chọn nước theo cận dưới (LCB).
+- Nhắm vào 23/23 ván thua "từ từ" (tự tin sai ở thế xấu dần).
+
+## Bảng tóm tắt
+| Ý | Đổi lấy gì | Độ khó | Bằng chứng nơi khác | Ưu tiên |
+|---|---|---|---|---|
+| B. Đối xứng gương | x2 data | Dễ | Cờ vây | 1 |
+| E. Đoán tương lai | Khai thác hết ván | Dễ-TB | KataGo (mạnh) | 1 |
+| A. Đồ thị tấn công | Luật thay data | TB | GNN cờ | 1 |
+| G. Tablebase | Nhãn hoàn hảo | Dễ | | 2 |
+| I. Chess960 | Data đã tải | Dễ | | 2 |
+| F. Nước đe dọa | Nhãn tự sinh | TB | Null-move | 2 |
+| P. Độ bất định | Search khôn hơn | TB | | 2 |
+| C. Bellman | Compute thay data | TB | TD-learning | 3 |
+| D. Token nước + SEE | Luật thay data | TB | Engine cổ điển | 3 |
+| J. Cặp gần giống | Bài học đắt | TB | Counterfactual | 3 |
+| K. Săn lỗ hổng | Tìm lỗi chủ động | TB | KataGo bị đối kháng | 3 |
+| M. Token theo quân | Tốc độ | TB-khó | Object-centric | 4 |
+| N. Cache cấu trúc tốt | Tốc độ | TB | Pawn hash | 4 |
+| O. Độ sâu thích nghi | Tốc độ | Khó | Mixture of depths | 4 |
+| L. Truy hồi | Bộ nhớ ngoài | Khó | RETRO | 5 |
+| H. Cập nhật dần | Tốc độ 2-3x | Khó | NNUE | 5 |
+
+## Thứ tự làm
+1. Khung A/B: cell Kaggle train `compact` trên 5M/20M test91, so theo cặp (CE, trùng nước, regret, sai số value), vẽ đường học.
+2. B -> E -> A (mỗi ý: code, test model tí hon trên laptop, A/B trên Kaggle).
+3. G, I, F, P. Rồi C, D, J, K. Cuối cùng nhóm tốc độ (M, N, O, H) khi đã chốt mạng.
+4. Gộp các ý thắng -> train tiếp từ mix2 (hoặc model mới chưng cất từ mix2 nếu đổi đầu vào) -> đấu Leela cùng nodes.
+
+## Việc dời sang tháng sau
+- Coach (dạy Qwen nói từ "biên bản suy nghĩ" của search, không dùng Stockfish): bộ trích biên bản -> 200 mẫu thử duyệt tay -> sinh 30k -> LoRA Qwen -> bộ kiểm chống bịa.
+  Bộ chiếu cũ (`py/train_stage1_alignment.py`) là cho encoder ViT v2, phải làm lại theo model mới.
