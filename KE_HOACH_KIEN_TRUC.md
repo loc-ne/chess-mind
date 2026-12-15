@@ -3,6 +3,23 @@
 Mục tiêu: thắng bằng kiến trúc và cách học, không bằng lượng data. Mốc: thắng Leela T1 cùng nodes -> BT4 nhỏ -> 3300-3500 (chọn thước đo trước).
 Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 nodes) 25%, −191 ±57.
 
+## ĐÃ CHỐT (15/12/2026) — quy trình thực hiện: `QUY_TRINH_KIEN_TRUC.md`
+- **40 ý** (A-AN, gồm cả V, W). Ngừng nghiên cứu trên giấy; từ đây chỉ đo.
+- Thêm: **model soup** (trung bình trọng số các bản train từ cùng điểm xuất phát) = bước miễn phí sau train, không phải ý A/B. Bỏ: học theo giáo trình (bằng chứng yếu, X đã gần).
+- **Data:** 100M BT4 (xong) + 300M test91 (đang cào) = 400M thế.
+- **Kích thước mạng chơi: pro-v2** — d=512, 16 head x 32 chiều, 10 lớp (Encoder 6 + Brain 4), FFN SwiGLU 1024, bỏ Dynamics / VoC trong search / Brain vòng 2; ~28M tham số
+  (ước tính tay). Compute mỗi node ~ model hiện tại => search không chậm đi; 400M thế ~14 giờ A100 / ~7-8 giờ H100 (ước, chưa đo).
+  Kiểm một lần với bản rộng hơn (d=640) ở cùng thời gian (ý AH). Model to (100M+) chỉ làm thầy để chưng cất (AI), khi có compute.
+  Khác nguyên tắc 3 bên dưới: pro-v2 đổi hình dạng nên train từ đầu (hoặc chưng cất từ mix2), không gắn vào model cũ.
+- **Phân loại 40 ý theo cách kiểm:**
+  | Loại | Ý | Cách kiểm |
+  |---|---|---|
+  | Hạ tầng (1) | AG (µP) | Nằm trong khung A/B, không A/B riêng |
+  | Đo trước, không train (2) | AK, AJ | Script đo trên mix2 |
+  | A/B train nhỏ (23) | Y, AC, AD, V, B, E, Q, Z, A, X, AM, C, R, AL, D, F, G, I, J, P, S, T, O | Model nhỏ, cùng số bước |
+  | Đổi hình dạng (5) | AE, W, AF, M, AH | A/B train từ đầu, chung một đợt |
+  | Sau khi có model (9) | AN, H, N, U, K, AI, AB, L, AA (+ model soup, ngoài 40 ý) | Search, đấu ván, chưng cất |
+
 ## Nguyên tắc
 1. **Mỗi thế cờ chứa nhiều thông tin hơn nhãn đang dạy** (1 phân phối nước + 1 kết quả). Khai thác: tương lai của ván, luật cờ, cây search, đối xứng.
 2. **Luật cờ biết chắc thì đưa thẳng vào mạng**, đừng bắt mạng tốn data học lại (Leela cố tình không làm, nên cần hàng tỷ thế).
