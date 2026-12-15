@@ -147,10 +147,13 @@ def main():
     ap.add_argument("--val-rows", type=int, default=200_000)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--rows", type=int, default=0, help="Dừng khi đủ ngần ấy thế (thay cho --shards); shard nhỏ hơn --per-shard nếu file nguồn hết ván")
+    ap.add_argument("--since", default="", help="YYYYMM: chỉ lấy file từ tháng này trở đi (theo ngày trong tên file ...-YYYYMMDD-HHMM.tar)")
     ap.add_argument("--min-mb", type=float, default=0, help="Bỏ file tar nhỏ hơn (MB). 0 = theo cỡ shard (test80) / 100 (bt4)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     cfg = {"per_shard": a.per_shard, "per_game": a.per_game, "val_rows": a.val_rows, "source": a.source}
+    if a.since:                                              # chỉ ghi khi có, để files.json cũ vẫn khớp
+        cfg["since"] = a.since
     meta = f"{a.out}/files.json"
     if os.path.exists(meta):
         with open(meta) as f:
@@ -161,6 +164,10 @@ def main():
     else:                                                    # trộn cố định; muốn nhiều shard hơn về sau thì lấy tiếp trong danh sách
         mb = a.min_mb or (100 if a.source == "bt4" else a.per_shard / a.per_game * 22_000 * 1.3 / 1e6)
         fs = list_files(SOURCES[a.source], int(mb * 1e6))
+        if a.since:
+            fs = [f for f in fs if re.search(r"-(\d{6})\d\d-\d{4}\.tar$", f).group(1) >= a.since]
+            if not fs:
+                raise SystemExit(f"LỖI: không có file nào từ {a.since}")
         if a.source != "bt4":                                # kho lớn: rải đều theo thời gian
             fs = fs[::max(1, len(fs) // 1000)]
         random.Random(80).shuffle(fs)
