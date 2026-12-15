@@ -14,6 +14,7 @@ AUTO_OFF = globals().get("AUTO_OFF", True)    # xong hoặc lỗi thì tắt má
 CODE = "/content/chess-mind/chess_world_model_v4.1_final"
 DRIVE = "/content/drive/MyDrive"
 CKPT = f"{DRIVE}/ckpt_v4_1_pro"
+SF = globals().get("SF", 0.25 if RUN == "bt4" else 1.0)     # tỉ trọng Stockfish so với Leela (0.25 = ~20% loss); 0 = bỏ hẳn Stockfish
 W_VL = globals().get("W_VL", 0.5 if RUN == "bt4" else 0.0)    # head value học thêm nhãn Leela (quy về thang Stockfish); 0 = chỉ Stockfish
 if RUN == "bt4":
     BASE, MIX_OUT, NAME = f"{CKPT}/mix/run1/ckpt_mix_final.pt", globals().get("MIX_OUT", f"{CKPT}/mix/run2"), "ckpt_mix2_final.pt"
@@ -76,8 +77,8 @@ try:
     with open(f"{MIX_OUT}/log.txt", "a", encoding="utf-8") as f:
         while code == 3 and bs >= 128:                               # 3 = hết VRAM: batch nhỏ lại một nửa, train tiếp
             code = run([sys.executable, "train_t80.py", "--init-from", BASE, "--t80", L_T80, "--limit", str(LEELA_M * 10 ** 6),
-                        "--golden", f"{L_NEW}/train_*.parquet", "--batch-size", str(bs), "--sf-weight", "1",
-                        "--max-steps", str(MAX_STEPS), "--golden-batch", str(bs), "--grad-accum", str(acc),
+                        "--golden", f"{L_NEW}/train_*.parquet", "--batch-size", str(bs), "--sf-weight", str(SF),
+                        "--max-steps", str(MAX_STEPS), "--golden-batch", str(max(32, int(bs * SF))), "--grad-accum", str(acc),
                         "--num-workers", str(max(2, (os.cpu_count() or 4) - 2)), "--out-dir", MIX_OUT, "--name", NAME, "--w-value-leela", str(W_VL),
                         "--val-every", "1000", "--compile", "--sf-deep", DEEP, "--hours", str(HOURS), "--save-every", "30" if TEST else "2000",
                         "--log-every", "10" if TEST else "50", *(["--allow-no-bf16", "--val-sf-rows", "2048"] if TEST else []), *val], f)
