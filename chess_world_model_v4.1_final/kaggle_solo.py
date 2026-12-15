@@ -10,11 +10,13 @@ COLAB = os.path.isdir("/content")
 DRIVE = globals().get("DRIVE", "/content/drive/MyDrive/ckpt_v4_1_pro")
 CODE = globals().get("CODE", "/content/chess-mind/chess_world_model_v4.1_final" if COLAB else "/tmp/chess-mind/chess_world_model_v4.1_final")
 TC = globals().get("TC", "60+1")                         # giây + giây cộng mỗi nước
-GAMES = globals().get("GAMES", 60 if COLAB else 200)      # một T4: ~17 ván/giờ (ước lượng). Tăng lên rồi chạy lại = đánh thêm
+GAMES = globals().get("GAMES", 200 if globals().get("NODES") else 60 if COLAB else 200)      # một T4: ~17 ván/giờ (ước lượng). Tăng lên rồi chạy lại = đánh thêm
 HOURS = globals().get("HOURS", 4 if COLAB else 10.5)      # hết giờ thì không mở cặp ván mới
 WDL = globals().get("WDL", 0.5)                          # phần value lấy từ head Thắng/Hòa/Thua
 CKPT = globals().get("CKPT", "")                         # "" = ckpt_mix_final.pt mới nhất, không có thì G3
 MODULE = globals().get("MODULE", False)                  # True: thêm g4_module.pt. Chỉ hợp với G3 (bản trộn đã đổi Encoder)
+NODES = globals().get("NODES", 0)                        # > 0: chế độ NHANH, mọi ván chạy song song, mỗi nước số nodes cố định (thay đồng hồ)
+RATIO = globals().get("RATIO", 2.1)                      # chế độ nhanh: Leela được NODES x RATIO nodes = cùng thời gian (đo trên T4 1+1: 7310 / 3429)
 LEELA_SEARCH = globals().get("LEELA_SEARCH", "")         # vd "c_puct=3.0,policy_temp=1.36" (gần thông số gốc của Leela); "" = như G3
 AUTO_OFF = globals().get("AUTO_OFF", COLAB)
 INPUT = globals().get("INPUT", DRIVE if COLAB else "/kaggle/input")
@@ -68,7 +70,7 @@ if MODULE and kind != "g3":
     raise SystemExit("LỖI: module nghĩ lại chỉ dùng được với G3 (bản trộn đã đổi Encoder). Đặt MODULE = False")
 module = find("g4_module.pt") if MODULE else ""
 NAME = kind.upper() + (f" WDL{WDL}" if WDL else "") + ("+module" if module else "")
-tag = f"solo_{kind}" + ("_mod" if module else "")        # mỗi model một thư mục: ván của các model không lẫn vào nhau
+tag = f"solo_{kind}" + ("_mod" if module else "") + (f"_n{NODES}" if NODES else "")        # mỗi model một thư mục: ván của các model không lẫn vào nhau
 OUT = OUT or (f"/content/{tag}" if COLAB else f"/kaggle/working/{tag}")
 SAVE = f"{DRIVE}/{tag}" if SAVE is None and COLAB else SAVE or ""
 print(f"Bên mình: {NAME} ({mine})", flush=True)
@@ -81,7 +83,7 @@ for p in glob.glob(f"{SAVE}/*" if SAVE else f"{INPUT}/**/{tag}/*", recursive=Tru
     if (p.endswith(".jsonl") or p.endswith("run.json")) and not os.path.exists(q):
         shutil.copyfile(p, q)
         print("Lấy lại ván cũ:", p, flush=True)
-cfg = {"tc": TC, "leela_search": LEELA_SEARCH, "ckpt": os.path.basename(mine), "wdl": WDL}
+cfg = {"tc": TC if not NODES else f"{NODES} x {RATIO}", "leela_search": LEELA_SEARCH, "ckpt": os.path.basename(mine), "wdl": WDL}
 if os.path.exists(f"{OUT}/run.json"):
     with open(f"{OUT}/run.json") as f:
         if json.load(f) != cfg:
@@ -115,24 +117,54 @@ if module:  # đọc và chọn lại sau khi search hết giờ, như các tr�
     torch.save({**c, "play": {**c["play"], "mode": "final"}}, f"{TMP}/module.pt")
     print(f"Module: {'brain' if c['args']['brain'] else 'latent' if c['args']['latent'] else 'scalar'} ({module})", flush=True)
 
-ps = [subprocess.Popen([sys.executable, "scripts/clock_match.py", "play", "--ckpt", mine, "--rethink", f"{TMP}/module.pt" if module else "", "--wdl-mix", str(WDL), "--name", NAME, "--out", OUT, "--tc", TC, "--games", str(GAMES),
-                        "--hours", str(HOURS), "--shard", f"{k}/{n_gpu}", "--syzygy", f"{TMP}/syzygy", "--search-leela", LEELA_SEARCH],
-                       env={**os.environ, "CUDA_VISIBLE_DEVICES": str(k)},
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") for k in range(n_gpu)]
-for p in ps:
+if NODES:
+    # Mọi ván song song trên một GPU, mỗi bên một bộ search Rust. Công bằng theo thời gian nhờ RATIO (tốc độ đo khi chơi từng ván một).
+    nl = round(NODES * RATIO)
+    print(f"CHẾ ĐỘ NHANH: {NAME} {NODES} nodes/nước, Leela {nl} nodes/nước (x{RATIO}), {GAMES} ván song song", flush=True)
+    cmd = [sys.executable, "-u", "eval_arena.py", "--ckpt-a", mine, "--mode-a", "puct", "--nodes-a", str(NODES), "--wdl-mix-a", str(WDL),
+           "--ckpt-b", mine, "--mode-b", "puct", "--net-b", "leela", "--nodes-b", str(nl), "--games", str(GAMES), "--openings", "book",
+           "--syzygy", f"{TMP}/syzygy", "--pgn-out", f"{OUT}/fast.pgn", "--result-json", f"{OUT}/fast.json", *(["--rethink-a", f"{TMP}/module.pt"] if module else []),
+           *(["--search-b", LEELA_SEARCH] if LEELA_SEARCH else [])]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     threading.Thread(target=show, args=(p,), daemon=True).start()
-try:
-    while any(p.poll() is None for p in ps):
-        time.sleep(20)
-        save()
-except KeyboardInterrupt:                                # bấm Stop: giữ máy, vẫn tổng kết các ván đã xong
-    AUTO_OFF = False
-    [p.kill() for p in ps]
-codes = [p.wait() for p in ps]
-if glob.glob(f"{OUT}/games_*.jsonl"):
-    sh(f'{PY} scripts/clock_match.py report --out "{OUT}" --tc {TC} --name "{NAME}"')
+    try:
+        while p.poll() is None:
+            time.sleep(20)
+    except KeyboardInterrupt:
+        AUTO_OFF = False
+        p.kill()
+    codes = [p.wait()]
+    time.sleep(1)
+    if os.path.exists(f"{OUT}/fast.json"):
+        sys.path[:0] = [CODE, f"{CODE}/scripts"]
+        from g2_pipeline import elo_line
+        elo, ci, m = elo_line(f"{OUT}/fast.json")
+        line = (f"{NAME} ({NODES} nodes) với Leela ({nl} nodes, x{RATIO}), {m['w'] + m['d'] + m['l']} ván: thắng {m['w']}, hòa {m['d']}, thua {m['l']} => "
+                f"{elo:+.0f} ±{ci:.0f} Elo" + (" => quá ít ván để kết luận" if m["w"] + m["d"] + m["l"] < 40 else
+                                               " => MÌNH MẠNH HƠN" if elo > ci else " => LEELA MẠNH HƠN" if elo < -ci else " => chưa phân biệt được"))
+        print("\n" + line, flush=True)
+        with open(f"{OUT}/tongket.txt", "w", encoding="utf-8") as f:
+            f.write(line + "\n")
     save()
-save()
+else:
+    ps = [subprocess.Popen([sys.executable, "scripts/clock_match.py", "play", "--ckpt", mine, "--rethink", f"{TMP}/module.pt" if module else "", "--wdl-mix", str(WDL), "--name", NAME, "--out", OUT, "--tc", TC, "--games", str(GAMES),
+                            "--hours", str(HOURS), "--shard", f"{k}/{n_gpu}", "--syzygy", f"{TMP}/syzygy", "--search-leela", LEELA_SEARCH],
+                           env={**os.environ, "CUDA_VISIBLE_DEVICES": str(k)},
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") for k in range(n_gpu)]
+    for p in ps:
+        threading.Thread(target=show, args=(p,), daemon=True).start()
+    try:
+        while any(p.poll() is None for p in ps):
+            time.sleep(20)
+            save()
+    except KeyboardInterrupt:                                # bấm Stop: giữ máy, vẫn tổng kết các ván đã xong
+        AUTO_OFF = False
+        [p.kill() for p in ps]
+    codes = [p.wait() for p in ps]
+    if glob.glob(f"{OUT}/games_*.jsonl"):
+        sh(f'{PY} scripts/clock_match.py report --out "{OUT}" --tc {TC} --name "{NAME}"')
+        save()
+    save()
 if any(codes) and not AUTO_OFF:
     raise SystemExit(f"LỖI: tiến trình đấu dừng với mã {codes} (các ván đã xong vẫn được giữ)")
 if AUTO_OFF and COLAB:                                   # cả khi đấu lỗi giữa chừng: ván và log.txt đã ở Drive
