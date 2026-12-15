@@ -229,3 +229,44 @@ Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 no
 1. Khung A/B (compact, 5M/20M thế).
 2. Y (Muon, rẻ nhất) -> V -> B -> E -> Q -> Z -> A. X song song (chỉ đổi cách lấy mẫu).
 3. Gộp các ý thắng -> train lớn trên 400M -> AB (tự chưng cất) nếu còn compute.
+
+## Vòng 6 (AC-AI): sức mạnh của chính transformer (15/12/2026)
+Khối hiện tại đã có: RMSNorm, SwiGLU, QK-Norm, 7 token [REG], SDPA. Còn thiếu các cải tiến LLM 2024-2026:
+
+### AC. Gated attention — rẻ, nên làm sớm
+- Cổng sigmoid riêng từng head sau SDPA (arXiv 2505.06708, NeurIPS 2025 oral; dùng trong Qwen3-Next): tốt hơn ổn định, train ổn định hơn, chịu LR lớn hơn, chậm < 2%.
+- Gắn vào model cũ: cổng = 2·sigmoid(Wx), W khởi tạo 0 => bằng 1 => bước 0 = model cũ.
+
+### AD. Value residual (ResFormer)
+- Value mỗi lớp cộng với value của lớp 1 (arXiv 2410.17897): cùng loss với ít hơn ~15-20% data và ~13-16% tham số.
+- Hệ số trộn khởi tạo 0 => gắn vào model cũ được.
+
+### AE. Nhiều head nhỏ hơn
+- Mình: 8 head x 60 chiều. Leela (smolgen tốt nhất tới head 8 chiều), Chessformer, BT4 đều dùng head 32 chiều (BT4: 32 head). Mỗi head = một kiểu quan hệ giữa ô; cờ cần nhiều kiểu quan hệ.
+- Đổi hình dạng => train lại/chưng cất. Thử khi train lại từ đầu (cùng đợt với W).
+
+### AF. Transformer chuẩn hóa trên mặt cầu (nGPT)
+- arXiv 2410.01131 (ICLR 2025): ít bước hơn 4-20 lần để đạt cùng độ chính xác, phụ thuộc độ dài chuỗi (của mình chỉ 72 token nên có thể lợi ít hơn).
+- Đổi toàn bộ khối => chỉ thử trên compact từ đầu. Rủi ro cao, lợi có thể lớn.
+
+### AG. µP / depth-µP: để thí nghiệm nhỏ nói đúng cho model lớn
+- Thông số tốt nhất ở model nhỏ chuyển được sang model rộng hơn (µP) và sâu hơn (depth-µP, nhánh dư nhân 1/sqrt(độ sâu)).
+- Quan trọng vì mọi A/B chạy ở compact: không có µP thì ý thắng ở compact có thể thua ở pro. Làm cùng khung A/B.
+
+### AH. Tận dụng 400M thế: model to hơn?
+- DeepMind (arXiv 2402.04494): 9M -> 136M -> 270M luôn mạnh hơn khi đủ data (họ có ~15 tỷ điểm data); model quá to so với data thì quá khớp.
+- Đánh đổi riêng của mình: model to => ít nodes/giây => search yếu đi. Phải đo Elo CÙNG THỜI GIAN, không chỉ loss.
+
+### AI. Train model to, chưng cất xuống model nhanh để chơi
+- Đúng cách Leela làm ra T1 (chưng cất từ BT4) — mạng đang thắng mình. Model to học được nhiều hơn từ 400M thế; model nhỏ học từ nhãn mềm của nó (mịn hơn nhãn gốc), giữ nodes/giây cao.
+- Gộp với AB (tự chưng cất): thầy to -> trò nhanh.
+
+### Chưa kiểm được
+- Differential Transformer, hyper-connections: tìm 1 lượt không ra kết quả, chưa xác minh.
+
+## Thứ tự cập nhật (thay các mục thứ tự trước)
+1. Khung A/B (compact, 5M/20M thế) có µP (AG).
+2. Nhóm rẻ, gắn vào model cũ: Y (Muon), AC (gated), AD (value residual), V (GAB kiểu Chessformer).
+3. Nhóm cờ vua: B -> E -> Q -> Z -> A. X song song.
+4. Đợt train lại từ đầu: AE (head 32), W (lịch sử), AF (nGPT, nếu A/B thắng), cỡ model (AH).
+5. Train lớn trên 400M -> AI/AB (to -> nhỏ) -> đấu.
