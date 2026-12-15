@@ -270,3 +270,29 @@ Khối hiện tại đã có: RMSNorm, SwiGLU, QK-Norm, 7 token [REG], SDPA. Cò
 3. Nhóm cờ vua: B -> E -> Q -> Z -> A. X song song.
 4. Đợt train lại từ đầu: AE (head 32), W (lịch sử), AF (nGPT, nếu A/B thắng), cỡ model (AH).
 5. Train lớn trên 400M -> AI/AB (to -> nhỏ) -> đấu.
+
+## Vòng 7 (AJ-AN): những điều hiển nhiên bị bỏ qua (15/12/2026)
+Không thêm kỹ thuật, mà soi lại các giả định mình đang mặc nhiên chấp nhận.
+
+### AJ. Elo do nước TỆ NHẤT quyết định, không do trung bình
+- Một ván thua vì 1-2 nước hỏng, không vì độ chính xác trung bình. Loss CE và thước regret đều là TRUNG BÌNH trên mọi thế.
+- 23/23 ván thua là "thua từ từ" => đuôi phân phối lỗi mới là chỗ mất Elo.
+- Đo: tỉ lệ nước sai >= 5% / >= 10% (theo đuôi), không chỉ regret trung bình. Train: phạt nặng xác suất dồn vào nước thua (cần điểm từng nước: golden MultiPV, ý R).
+
+### AK. Trong search, policy là bài toán "đừng chôn nước tốt", không phải đoán trúng
+- PUCT chỉ cần nước đúng có prior ĐỦ CAO để được xét trong ngân sách nodes. Đoán trúng top-1 quan trọng ít hơn; nước đúng bị prior 0.5% thì search 1 giây không bao giờ tìm ra.
+- Soemers 2019 (arXiv 1905.05809): train policy theo mục tiêu "MCTS chơi tốt sau khi dùng policy này" thay CE: luôn mạnh ít nhất bằng, có game mạnh hơn hẳn.
+- Bước rẻ trước: đo trên tập nóng, nước tốt nhất của Stockfish nằm ngoài top-3 prior của mix2 bao nhiêu %, và search có cứu được không. Nhiều => đây là chỗ mất Elo lớn.
+
+### AL. Search so sánh ANH EM, không dùng giá trị tuyệt đối
+- Ở mỗi nút, search chọn giữa các nút con của cùng một cha: chỉ THỨ TỰ và CHÊNH LỆCH giữa chúng quan trọng. Head value lại được train trên từng thế riêng lẻ (sai số tuyệt đối).
+- Loss xếp hạng theo cặp/nhóm giữa các thế con cùng cha (nhãn: điểm từng nước của golden MultiPV). Bổ sung cho R và C.
+
+### AM. Nhãn Leela có nhiễu khám phá, mình học y nguyên
+- Self-play Leela thêm nhiễu Dirichlet ở gốc => một phần lượt thăm là do nhiễu, không do nước tốt. KataGo cắt phần này khỏi nhãn (policy target pruning); data V6 của Leela không cắt.
+- Sửa nhận định trước: "policy target pruning không áp được" là SAI một nửa — không cắt chính xác được (data không có prior gốc) nhưng cắt XẤP XỈ được: bỏ/giảm các nước ít lượt thăm, hoặc làm sắc nhãn (nhiệt độ < 1). A/B rẻ, chỉ đổi nhãn.
+
+### AN. Ván cờ được quyết định ở vài thời điểm: chia thời gian
+- Ván thật có đồng hồ. Hầu hết nước dễ; vài thế quyết định ván. Bot hiện chia giờ gần đều.
+- VoC (head "nghĩ thêm có đáng không") được làm ra đúng cho việc này rồi bị bỏ không. Sửa nhận định trước: VoC thừa CHO SEARCH TỪNG NÚT, nhưng có giá trị để CHIA GIỜ. Cần train lại theo Encoder mới (rẻ).
+- Elo đo ở ván có đồng hồ (Lichess, đấu Leela) sẽ hưởng trực tiếp.
