@@ -195,3 +195,37 @@ Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 no
 ## Việc dời sang tháng sau
 - Coach (dạy Qwen nói từ "biên bản suy nghĩ" của search, không dùng Stockfish): bộ trích biên bản -> 200 mẫu thử duyệt tay -> sinh 30k -> LoRA Qwen -> bộ kiểm chống bịa.
   Bộ chiếu cũ (`py/train_stage1_alignment.py`) là cho encoder ViT v2, phải làm lại theo model mới.
+
+## Vòng 5 (X-AB): cách HỌC (15/12/2026). Data đã chốt: 100M BT4 + 300M test91 = 400M thế.
+
+### X. Học nhiều hơn ở thế làm model "bất ngờ" (policy surprise weighting)
+- KataGo: lấy mẫu thường hơn những thế mà nhãn search khác xa policy hiện tại. Bài self-play cờ 2026 (arXiv 2609.37447) cũng dùng, trộn thêm lấy mẫu đều vì "bất ngờ" có thể do nhiễu.
+- Với data cố định: trọng số lấy mẫu theo loss của chính model (cập nhật mỗi lượt), giữ ~50% lấy đều. Phần lớn thế cờ dễ; dồn sức vào thế khó.
+
+### Y. Optimizer Muon thay AdamW
+- Model 30M-200M (đúng cỡ mình): đạt cùng loss với ~48-52% compute (arXiv 2509.24406); NanoGPT nhanh hơn ~35%. Mỗi bước chậm hơn (bài MUD 2603.17970 có bản sửa).
+- Thí nghiệm rẻ nhất trong danh sách: chỉ đổi optimizer, cùng data, so đường loss. Có thể so thêm Nadam + SWA (cách Leela-CF train).
+
+### Z. Head "khái niệm cờ": dạy model nhìn ra thứ người thấy
+- AlphaZero (arXiv 2111.09259): học vật chất TRƯỚC; an toàn Vua, độ cơ động... chỉ xuất hiện MUỘN trong quá trình train. Nhiều khái niệm bật ra cùng lúc kèm thay đổi lớn trong cách chọn nước.
+- Ý: dạy thẳng từ đầu bằng nhãn tính sẵn (luật cờ, hoặc các thành phần eval cổ điển của Stockfish <= 15): vật chất, cơ động, an toàn Vua, tốt thông, cấu trúc tốt, không gian, quân bị đe dọa.
+  Không thấy ai dùng làm loss phụ (chỉ dùng để soi model đã train). Lợi kép: học nhanh hơn + Coach có sẵn "từ vựng" khái niệm.
+
+### AA. Tiền huấn luyện tự giám sát
+- RePAIR (arXiv 2606.11860, CoG 2026): che phần lớn chuỗi latent của ván rồi đoán lại; khái niệm cờ tự gom cụm. ChessLM: che quân kiểu BERT.
+- Chưa có số Elo. Gần với E (đoán tương lai) và C. Ưu tiên thấp: đã có 400M thế có nhãn; chỉ thử nếu E thắng.
+
+### AB. Tự chưng cất (born-again)
+- Học trò CÙNG cỡ học từ thầy là thế hệ trước + nhãn gốc thường vượt thầy (Born-Again Networks, ICML 2018: ảnh và ngôn ngữ). Lý do: nhãn mềm chứa quan hệ giữa các nước; thầy khử nhiễu nhãn (kết quả ván rất nhiễu).
+- Chưa thấy trong cờ. Với mình: model đột phá thế hệ 1 làm thầy cho thế hệ 2 trên cùng 400M thế (chỉ tốn suy luận). Làm sau cùng.
+
+## Ngoài kiến trúc (ghi để không quên)
+- Mẹo KataGo: playout cap randomization và policy target pruning dành cho self-play, không áp được lên data Leela có sẵn. Global pooling: attention đã có.
+- Cách train: so AdamW+EMA (hiện tại) / Muon / Nadam+SWA (Leela-CF) ở ý Y.
+- Tốc độ suy luận (int8, TensorRT, CUDA graphs, tái dùng cây): làm sau lượt train đột phá.
+- Chưng cất từ mạng BT4 (nhãn của thầy mạnh hơn): Chessformer cho thấy chất lượng thầy là chính; để sau.
+
+## Thứ tự cập nhật
+1. Khung A/B (compact, 5M/20M thế).
+2. Y (Muon, rẻ nhất) -> V -> B -> E -> Q -> Z -> A. X song song (chỉ đổi cách lấy mẫu).
+3. Gộp các ý thắng -> train lớn trên 400M -> AB (tự chưng cất) nếu còn compute.
