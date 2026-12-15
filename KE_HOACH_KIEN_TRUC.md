@@ -85,12 +85,48 @@ Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 no
 - Head đoán |value − sự thật| (học từ search sâu / thầy). Search dồn nodes vào nhánh không chắc, chọn nước theo cận dưới (LCB).
 - Nhắm vào 23/23 ván thua "từ từ" (tự tin sai ở thế xấu dần).
 
+## Kiểm tra độ mới (tìm web 15/12/2026)
+- **GAB đã có người làm:** Chessformer (đội Lc0, arXiv 2605.19091) có "Geometric Attention Bias" động theo thế cờ, đã vào Lc0, báo +100 Elo.
+  => Ý tưởng GAB đúng hướng (được chứng minh), nhưng không còn là điểm khác biệt. Cần đọc kỹ bản của họ để so với `layers.py`.
+- **Smolgen:** blog Lc0 (2/2024): chơi như model to hơn ~50%, chỉ chậm ~10%. BT4: 15 lớp, d=1024, 32 head.
+- **Đồ thị tấn công (A):** không tìm thấy ai đưa đồ thị tấn công chính xác vào attention. Gần nhất là bias hình học (Chessformer) và mã hóa vị trí tương đối (arXiv 2409.12272).
+- **Đoán tương lai (E):** không tìm thấy bài cờ vua nào làm head kiểu "ownership" của KataGo. DeepMind (arXiv 2402.04494): học giá trị TỪNG NƯỚC (action-value) hơn học bắt chước policy (83.3% so với 65.7% bài đố).
+- **Mạng Leela tự "nhìn trước" bên trong** (arXiv 2406.00877): mạng biểu diễn nước đi tương lai trong attention dù không được dạy => có cơ sở để DẠY THẲNG việc này (ý Q).
+- Chưa kiểm: B (gương), C, D, F, I-P. Tìm 3 lượt, chưa đọc toàn văn bài nào.
+
+## Vòng 3 (Q-U)
+
+### Q. Head đoán nhiều nước liền (biến chính) — mượn từ LLM
+- LLM: dạy đoán nhiều token tiếp theo cùng lúc (multi-token prediction, Meta 2024) giúp học hiệu quả hơn với cùng data.
+- Cờ: từ một lượt chạy mạng, đoán nước của mình, nước đáp của đối thủ, nước tiếp theo (3-4 nửa nước). Nhãn: các nước đã đi trong ván Leela (search 800 lượt thăm nên gần với biến chính).
+- Leela tự học nhìn trước mà không ai dạy (2406.00877); dạy thẳng thì nhanh hơn. Cũng là "suy nghĩ" sẵn cho Coach.
+
+### R. Head giá trị từng nước (action-value)
+- DeepMind 2402.04494: action-value hơn policy bắt chước. Data golden Stockfish có MultiPV (điểm từng nước) => dạy head Q(s, a) cho các nước có điểm.
+- Dùng trong search: prior tốt hơn, hoặc khởi tạo q của nút con (thay FPU đoán mò).
+
+### S. Mang ký ức qua các nước: [REG] của thế trước làm đầu vào thế sau
+- Model không thấy lịch sử; Leela cho 8 thế trước (đắt: đầu vào x8). Rẻ hơn: 7 token [REG] của thế cha (đã tóm tắt "đang nghĩ gì") đưa vào thế con.
+- Trong search: nút con thừa hưởng [REG] của nút cha, khớp với cây. Train: chuỗi thế liên tiếp trong ván Leela. Cổng khởi tạo 0.
+- Khác G3 (Brain lặp ở MỌI nút, −92 Elo): ở đây không thêm lượt tính, chỉ thêm 7 token đầu vào.
+
+### T. Mixture of experts ở FFN
+- Nhiều "chuyên gia" FFN, mỗi token chỉ đi qua 1-2 => nhiều tham số (kiến thức) mà mỗi node tốn compute gần như cũ, nên search không chậm.
+- Rủi ro: cần nhiều data hơn để mỗi chuyên gia học đủ; chỉ thử khi đã có 300M+.
+
+### U. "Nghĩ trong latent" chỉ ở gốc
+- LLM nghĩ trong latent (Coconut 2024). G3 thua vì Brain 2 vòng ở mọi lá. Chỉ cho gốc (1 lần/nước) nghĩ thêm N vòng: tốn gần như 0 thời gian.
+- Gần với module nghĩ lại G4 (đo offline −25% regret, chưa đo Elo); có thể gộp.
+
 ## Bảng tóm tắt
 | Ý | Đổi lấy gì | Độ khó | Bằng chứng nơi khác | Ưu tiên |
 |---|---|---|---|---|
 | B. Đối xứng gương | x2 data | Dễ | Cờ vây | 1 |
 | E. Đoán tương lai | Khai thác hết ván | Dễ-TB | KataGo (mạnh) | 1 |
 | A. Đồ thị tấn công | Luật thay data | TB | GNN cờ | 1 |
+| Q. Đoán nhiều nước liền | Nhãn dày hơn | Dễ | Multi-token LLM; Leela tự nhìn trước | 1 |
+| R. Giá trị từng nước | Nhãn Stockfish có sẵn | Dễ-TB | DeepMind 2402.04494 | 2 |
+| S. Mang [REG] qua các nước | Lịch sử giá rẻ | TB | | 2 |
 | G. Tablebase | Nhãn hoàn hảo | Dễ | | 2 |
 | I. Chess960 | Data đã tải | Dễ | | 2 |
 | F. Nước đe dọa | Nhãn tự sinh | TB | Null-move | 2 |
@@ -102,12 +138,14 @@ Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 no
 | M. Token theo quân | Tốc độ | TB-khó | Object-centric | 4 |
 | N. Cache cấu trúc tốt | Tốc độ | TB | Pawn hash | 4 |
 | O. Độ sâu thích nghi | Tốc độ | Khó | Mixture of depths | 4 |
+| U. Nghĩ latent ở gốc | Gộp G4 | TB | Coconut | 3 |
+| T. MoE | Tham số rẻ | TB | LLM MoE | 4 |
 | L. Truy hồi | Bộ nhớ ngoài | Khó | RETRO | 5 |
 | H. Cập nhật dần | Tốc độ 2-3x | Khó | NNUE | 5 |
 
 ## Thứ tự làm
 1. Khung A/B: cell Kaggle train `compact` trên 5M/20M test91, so theo cặp (CE, trùng nước, regret, sai số value), vẽ đường học.
-2. B -> E -> A (mỗi ý: code, test model tí hon trên laptop, A/B trên Kaggle).
+2. B -> E -> Q -> A (mỗi ý: code, test model tí hon trên laptop, A/B trên Kaggle).
 3. G, I, F, P. Rồi C, D, J, K. Cuối cùng nhóm tốc độ (M, N, O, H) khi đã chốt mạng.
 4. Gộp các ý thắng -> train tiếp từ mix2 (hoặc model mới chưng cất từ mix2 nếu đổi đầu vào) -> đấu Leela cùng nodes.
 
