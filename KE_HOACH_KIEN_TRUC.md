@@ -106,6 +106,26 @@ Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 no
 - KataGo (arXiv 1902.10565): head phụ "nước tiếp theo của đối thủ" + ownership + score; hiệu quả hơn Leela Zero >= 10 lần (so cả hệ thống, không tách riêng từng head). => Q đã có trong cờ vây, CHƯA có trong cờ vua.
 - Gương trong cờ vua: chỉ thấy NNUE Leorik lật để đánh chỉ số đặc trưng (~+10 Elo), không phải nhân data.
 
+## Kiểm tra độ mới đợt 2 (15/12/2026; mỗi ý 1 lượt tìm, chưa đọc toàn văn)
+| Ý | Đã có ai làm? | Bằng chứng | Kết luận |
+|---|---|---|---|
+| C. Bellman | Cờ vua: chưa thấy (chỉ dùng để ĐO, arXiv 2508.21380). Ngoài cờ: "Self-Consistent Models and Values" (NeurIPS 2021) | Học hiệu quả hơn ở Atari, Sokoban, cờ vây | Mở, có cơ sở |
+| D. Token nước + SEE | Đặc trưng viết tay cũ (Giraffe, NeuroChess); token nước + SEE: chưa thấy | Không có số | Mở |
+| F. Nước đe dọa | Chưa thấy | | Mở |
+| G. Tablebase | Có (dev talkchess, Endgame Net của Lc0) | Chỉ kể lại: "rất mạnh ở tàn cuộc"; nhãn dạng LỚP tốt hơn hồi quy | Đã biết, rẻ, nên làm |
+| H. Cập nhật dần | Cờ: chưa thấy. LLM: tái dùng KV trên cây search (arXiv 2502.13575, ArborKV 2605.22106) | 1.4x thông lượng (LLM) | Mở, khó |
+| I. Chess960 | Đề xuất trên diễn đàn Lc0 từ 2018, chưa ai đo nghiêm túc; có người phản đối "gây nhiễu"; engine Weiss có lợi | Chỉ giai thoại | Chưa rõ, A/B mới biết |
+| J. Cặp gần giống | Embedding tương phản theo điểm (SOLIS, arXiv 2506.04892); cặp chỉ khác 1 quân để TRAIN: chưa thấy | | Mở một phần |
+| K. Săn lỗ hổng | Cờ vây: có (FAR AI 2023, KataGo, Leela Zero đều có điểm mù). Cờ vua: chưa thấy | | Mở trong cờ vua |
+| L. Truy hồi | Chưa thấy | | Mở, khó |
+| M. Token theo quân | Chưa thấy. Chessformer lập luận token theo Ô tốt hơn (mỗi token chuyên một ô) | | Rủi ro, hạ ưu tiên |
+| N. Cache cấu trúc tốt | Chưa thấy | | Mở |
+| O. Độ sâu thích nghi | Cờ: chưa thấy | | Mở |
+| P. Độ bất định | Có: KataGo; nhánh Lc0 của Ergodice "giống KataGo", ~+20 Elo (thử nghiệm, không chính thức) | +20 Elo | Đã biết, lợi nhỏ |
+| S. Mang [REG] | Chưa thấy | | Mở |
+| T. MoE | M2CTS (arXiv 2401.16852): mạng riêng cho khai/trung/tàn cuộc + MCTS, đến +122 Elo | +122 Elo | Có bằng chứng, NÂNG ưu tiên |
+| U. Nghĩ latent ở gốc | Chưa thấy | | Mở |
+
 ## Vòng 4 (V-W): rút từ Chessformer
 
 ### V. Nâng GAB lên kiểu Chessformer, giữ phần hình học của mình — ưu tiên 1
@@ -153,16 +173,16 @@ Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 no
 | G. Tablebase | Nhãn hoàn hảo | Dễ | | 2 |
 | I. Chess960 | Data đã tải | Dễ | | 2 |
 | F. Nước đe dọa | Nhãn tự sinh | TB | Null-move | 2 |
-| P. Độ bất định | Search khôn hơn | TB | | 2 |
+| P. Độ bất định | Search khôn hơn | TB | KataGo, Lc0 thử ~+20 | 2 |
 | C. Bellman | Compute thay data | TB | TD-learning | 3 |
 | D. Token nước + SEE | Luật thay data | TB | Engine cổ điển | 3 |
 | J. Cặp gần giống | Bài học đắt | TB | Counterfactual | 3 |
 | K. Săn lỗ hổng | Tìm lỗi chủ động | TB | KataGo bị đối kháng | 3 |
-| M. Token theo quân | Tốc độ | TB-khó | Object-centric | 4 |
+| M. Token theo quân | Tốc độ | TB-khó | Chessformer phản đối | 5 |
 | N. Cache cấu trúc tốt | Tốc độ | TB | Pawn hash | 4 |
 | O. Độ sâu thích nghi | Tốc độ | Khó | Mixture of depths | 4 |
 | U. Nghĩ latent ở gốc | Gộp G4 | TB | Coconut | 3 |
-| T. MoE | Tham số rẻ | TB | LLM MoE | 4 |
+| T. MoE / chuyên gia theo giai đoạn | Tham số rẻ | TB | M2CTS +122 Elo | 3 |
 | L. Truy hồi | Bộ nhớ ngoài | Khó | RETRO | 5 |
 | H. Cập nhật dần | Tốc độ 2-3x | Khó | NNUE | 5 |
 
