@@ -1,7 +1,7 @@
 """
 Tải data tự chơi của Leela theo luồng và đóng thành shard gọn (chess_wm/t80.py). Không cần GPU: chạy trên Colab CPU.
 
-  python scripts/t80_build.py --out DIR [--source test80|bt4] [--shards 100 --per-shard 500000 --per-game 20 --workers 4]
+  python scripts/t80_build.py --out DIR [--source test80|test91|bt4] [--shards 100 --per-shard 500000 --per-game 20 --workers 4]
 --source bt4: hai thư mục data của mạng BT4 (định dạng V7, 800 lượt thăm/nước). Các file ở đó xếp theo loại khai cuộc: cả file toàn ván
 Chess960/DFRC thì tự bỏ (ghi train_XXXX.skip) và lấy file kế tiếp.
 Mỗi shard lấy từ MỘT file tar khác nhau, thứ tự shard đã trộn theo thời gian => 10 shard đầu (5M thế) cũng trải khắp các tháng.
@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chess_wm import t80  # noqa: E402
 
 BASE = "https://storage.lczero.org/files/training_data/"      # giấy phép ODbL; dự án Leela hướng dẫn tải từ đây
-SOURCES = {"test80": ["test80"], "bt4": ["cleanvisits-bt4tf13g-v7op1", "k2hybrid-bt4tf13g-v7op1"]}
+SOURCES = {"test80": ["test80"], "test91": ["test91"], "bt4": ["cleanvisits-bt4tf13g-v7op1", "k2hybrid-bt4tf13g-v7op1"]}      # test91: V6, ~815 lượt thăm, 4/2026 -> nay
 NET_ERR = (OSError, EOFError, http.client.HTTPException)
 
 
@@ -159,9 +159,9 @@ def main():
         if m["cfg"] != cfg:
             raise SystemExit(f"LỖI: {a.out} đã có shard của cấu hình khác {m['cfg']}. Dùng thư mục khác.")
     else:                                                    # trộn cố định; muốn nhiều shard hơn về sau thì lấy tiếp trong danh sách
-        mb = a.min_mb or (a.per_shard / a.per_game * 22_000 * 1.3 / 1e6 if a.source == "test80" else 100)
+        mb = a.min_mb or (100 if a.source == "bt4" else a.per_shard / a.per_game * 22_000 * 1.3 / 1e6)
         fs = list_files(SOURCES[a.source], int(mb * 1e6))
-        if a.source == "test80":
+        if a.source != "bt4":                                # kho lớn: rải đều theo thời gian
             fs = fs[::max(1, len(fs) // 1000)]
         random.Random(80).shuffle(fs)
         m = {"cfg": cfg, "val": fs[:8], "train": fs[8:]}     # val: file đầu tiên không bị bỏ trong 8 file này
