@@ -3,7 +3,7 @@
 #              value <- cùng nhãn đó quy về thang Stockfish (calib.pt). Stockfish chỉ còn để ĐO (val golden_cu / nong).
 #   RUN = "t80" (lượt 1): từ G3, test80 + golden-4 Stockfish, loss 50/50.
 #   %run -i /content/chess-mind/chess_world_model_v4.1_final/colab_mix.py
-# Cứ 1000 bước so với G3 trên val golden CŨ và tập nóng. Runtime ngắt => chạy lại cell, train tiếp từ checkpoint.
+# Cứ 1000 bước (lượt 2: 2000) so với model gốc trên val golden CŨ và tập nóng. 1/4 đầu thường KÉM HƠN (LR khởi động lại), đừng dừng sớm. Runtime ngắt => chạy lại cell, train tiếp từ checkpoint.
 import glob, os, shutil, subprocess, sys
 
 RUN = globals().get("RUN", "bt4")             # "bt4": lượt 2, train tiếp từ model trộn trên data BT4 | "t80": lượt 1 (từ G3, data test80)
@@ -87,7 +87,7 @@ try:
                         *(["--golden", f"{L_NEW}/train_*.parquet", "--sf-weight", str(SF)] if SF else []), "--batch-size", str(bs),
                         "--max-steps", str(MAX_STEPS), "--golden-batch", str(max(32, int(bs * SF))), "--grad-accum", str(acc),
                         "--num-workers", str(max(2, (os.cpu_count() or 4) - 2)), "--out-dir", MIX_OUT, "--name", NAME, "--w-value-leela", str(W_VL),
-                        "--val-every", "1000", "--compile", "--sf-deep", DEEP, "--hours", str(HOURS), "--save-every", "30" if TEST else "2000",
+                        "--val-every", "2000" if RUN == "bt4" else "1000", "--compile", "--sf-deep", DEEP, "--hours", str(HOURS), "--save-every", "30" if TEST else "2000",
                         "--log-every", "10" if TEST else "50", *(["--allow-no-bf16", "--val-sf-rows", "2048"] if TEST else []), *val], f)
             bs, acc = bs // 2, acc * 2
     print("Mã thoát:", code, "| kết quả ở", MIX_OUT, flush=True)
