@@ -4,7 +4,9 @@ Train tiếp G3 trên data test80 của Leela. Dynamics (k=6) ĐÓNG BĂNG và k
   python train_t80.py --init-from ckpt_g3_final.pt --t80 DIR --limit 50000000 --golden "DIR/train_*.parquet" --out-dir OUT
 Mỗi bước con: --batch-size thế Leela + --golden-batch mẫu Stockfish (mỗi mẫu 3 thế thật), gộp MỘT lượt GPU.
   * Leela     -> policy (phân phối lượt thăm) + head WDL (q search trộn kết quả ván).
-  * Stockfish -> policy + head value. Hai thang điểm khác nhau nên mỗi head chỉ học một nguồn.
+  * Stockfish -> policy + head value. Hai thang điểm khác nhau nên mặc định mỗi head chỉ học một nguồn.
+  * --w-value-leela > 0: head value học THÊM nhãn Leela, quy về thang Stockfish bằng bảng dựng từ chính model lúc bắt đầu
+    (head WDL = thang Leela, head value = thang Stockfish, chấm cùng 100k thế Leela; lưu OUT/calib.pt để train tiếp vẫn cùng bảng).
 Encoder đổi mà Dynamics không học theo => checkpoint ra KHÔNG dùng được cho mcts/voc (latent), và module nghĩ lại của G3 phải train lại.
 --t80 "" = CHỈ data Stockfish (--golden): policy + value + WDL đều học nhãn Stockfish, --limit tính theo mẫu (mỗi mẫu 3 thế).
 Chạy lại cùng lệnh => tiếp tục từ ckpt_latest.pt.
@@ -30,6 +32,7 @@ from torch.utils.data import DataLoader
 from chess_wm import ChessWorldModelV4, WorldModelConfig
 from chess_wm.dataset import ChessWorldModelParquetDataset
 from chess_wm.features import build_features
+from chess_wm.losses import hl_gauss_target
 from chess_wm.play_loss import play_loss, play_positions
 from chess_wm.t80 import REC, unpack
 from scripts.eval_offline import score
@@ -58,6 +61,7 @@ def parse_args():
     p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--q-mix", type=float, default=0.7, help="Nhãn WDL = q_mix * search + (1 - q_mix) * kết quả ván")
     p.add_argument("--w-wdl", type=float, default=1.0)
+    p.add_argument("--w-value-leela", type=float, default=0.0, help="Trọng số loss head value trên thế Leela (nhãn quy về thang Stockfish). 0 = tắt")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--min-lr", type=float, default=1e-5)
     p.add_argument("--warmup-steps", type=int, default=500)
@@ -163,6 +167,37 @@ def sf_positions(g, cfg, deep: str):
     return {a: torch.cat([v[:n], v[2 * n:2 * n + k]]) for a, v in pos.items()}
 
 
+def interp(x: torch.Tensor, xs: torch.Tensor, ys: torch.Tensor) -> torch.Tensor:
+    """Nội suy tuyến tính theo bảng (xs tăng dần), ngoài bảng thì kẹp."""
+    i = torch.searchsorted(xs, x.clamp(xs[0], xs[-1]).contiguous()).clamp(1, len(xs) - 1)
+    x0, x1, y0, y1 = xs[i - 1], xs[i], ys[i - 1], ys[i]
+    return y0 + (y1 - y0) * ((x - x0) / (x1 - x0).clamp(min=1e-6)).clamp(0, 1)
+
+
+@torch.no_grad()
+def calibrate(model, rows: np.ndarray, dev, cast, n: int = 100_000, bins: int = 64):
+    """Bảng quy đổi điểm kỳ vọng thang Leela (W + D/2) -> xác suất thắng thang Stockfish, qua hai head của chính model.
+    Chia theo phân vị của head WDL, lấy trung bình head value mỗi ô, ép tăng dần."""
+    pick = np.random.default_rng(7).choice(len(rows), min(n, len(rows)), replace=False)
+    e, v = [], []
+    for i in range(0, len(pick), 1024):
+        b = unpack(torch.from_numpy(rows[np.sort(pick[i:i + 1024])]).to(dev))
+        with cast():
+            out = model.forward_play(*build_features(b["board"], b["castling"], b["ep"], b["check"]), 1)
+        e.append(model.heads.wdl_head.expected_score(out["wdl_logits"][0]).float())
+        v.append(model.heads.value_head.expected_win_prob(out["value_logits"][0]).float())
+    e, v = torch.cat(e).cpu(), torch.cat(v).cpu()
+    o = e.argsort()
+    e, v = e[o], v[o]
+    cut = torch.linspace(0, len(e), bins + 1).long()
+    xs = torch.stack([e[a:b].mean() for a, b in zip(cut[:-1], cut[1:])])
+    ys = torch.cummax(torch.stack([v[a:b].mean() for a, b in zip(cut[:-1], cut[1:])]), 0).values
+    xs = torch.cat([torch.tensor([0.0]), xs, torch.tensor([1.0])])
+    ys = torch.cat([torch.tensor([min(0.005, float(ys[0]))]), ys, torch.tensor([max(0.995, float(ys[-1]))])])
+    keep = torch.cat([torch.tensor([True]), xs[1:] > xs[:-1] + 1e-6])       # xs phải tăng hẳn
+    return xs[keep], ys[keep]
+
+
 def t80_loss(out, b):
     """(CE policy, CE WDL, trùng nước nhiều lượt thăm nhất), trung bình."""
     lp = F.log_softmax(out["policy_logits"].float(), -1)
@@ -214,7 +249,21 @@ def main():
     if not total or n_rows < bs:
         raise SystemExit("LỖI: ít data hơn một bước")
     warmup = min(args.warmup_steps, max(1, total // 10))
-    sig = {"limit": args.limit, "total": total, "eff": eff, "golden": args.golden_batch * args.grad_accum if args.golden else 0, "sf_weight": args.sf_weight, "deep": args.sf_deep}
+    calib = None
+    if args.w_value_leela and args.t80:
+        cpath = f"{args.out_dir}/calib.pt"
+        if os.path.exists(cpath):
+            calib = torch.load(cpath)
+        else:
+            model.eval()
+            calib = calibrate(model, rows, dev, lambda: torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp))
+            torch.save(calib, cpath)
+        xs, ys = calib
+        pts = ", ".join(f"{float(x):.2f}->{float(interp(torch.tensor([x]), xs, ys)[0]):.2f}" for x in (0.1, 0.3, 0.5, 0.7, 0.9))
+        print(f"Quy đổi điểm Leela -> thang Stockfish (head value học thêm nhãn Leela, trọng số {args.w_value_leela}): {pts}", flush=True)
+        calib = (xs.to(dev), ys.to(dev))
+    sig = {"limit": args.limit, "total": total, "eff": eff, "golden": args.golden_batch * args.grad_accum if args.golden else 0, "sf_weight": args.sf_weight, "deep": args.sf_deep,
+           **({"w_value_leela": args.w_value_leela} if args.w_value_leela else {})}
     print(f"Học {sum(p.numel() for p in live) / 1e6:.1f}M tham số, đóng băng {sum(p.numel() for p in model.parameters() if not p.requires_grad) / 1e6:.1f}M (Dynamics...) | "
           + (f"{n_rows:,} thế Leela ({rows.nbytes / 1e9:.1f} GB, nạp {time.time() - t:.0f}s) x {args.epochs} lượt = {total:,} bước | "
              f"mỗi bước {eff} thế Leela + {args.golden_batch * args.grad_accum if args.golden else 0} mẫu Stockfish" if args.t80 else
@@ -319,6 +368,11 @@ def main():
                     out = fwd(sq, rule, 1)
                 pol, wdl, top = t80_loss({k: v[0, :n] for k, v in out.items()}, b)
                 loss, log = pol + args.w_wdl * wdl, {"pol": pol.detach(), "wdl": wdl.detach(), "top1": top}
+                if calib is not None:                                    # head value học nhãn Leela, đã quy về thang Stockfish
+                    tgt = hl_gauss_target(interp(b["wdl"][:, 0] + 0.5 * b["wdl"][:, 1], *calib), cfg.num_value_bins, cfg.hl_gauss_sigma)
+                    lval = -(tgt * F.log_softmax(out["value_logits"][0, :n].float(), -1)).sum(-1).mean()
+                    loss = loss + args.w_value_leela * lval
+                    log["lval"] = lval.detach()
                 if golden:
                     gl, glog = play_loss({k: v[:, n:] for k, v in out.items()}, pos, g, cfg, w_wdl=0.0)
                     # trọng số theo số thế: 1024 thế Leela và 128 mẫu Stockfish (384 thế)

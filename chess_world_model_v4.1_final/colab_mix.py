@@ -4,8 +4,9 @@
 # Cứ 1000 bước so với G3 trên val golden CŨ và tập nóng. Runtime ngắt => chạy lại cell, train tiếp từ checkpoint.
 import glob, os, shutil, subprocess, sys
 
-LEELA_M = globals().get("LEELA_M", 50)         # triệu thế Leela = số mẫu Stockfish
-HOURS = globals().get("HOURS", 5.5)            # trần giờ train: đo tốc độ thật rồi tự rút số bước cho vừa
+RUN = globals().get("RUN", "bt4")             # "bt4": lượt 2, train tiếp từ model trộn trên data BT4 | "t80": lượt 1 (từ G3, data test80)
+LEELA_M = globals().get("LEELA_M", 100 if RUN == "bt4" else 50)         # triệu thế Leela = số mẫu Stockfish
+HOURS = globals().get("HOURS", 2.0 if RUN == "bt4" else 5.5)      # lượt 2: ~2 giờ A100 (~20 đơn vị); trainer tự tính học được bao nhiêu % data            # trần giờ train: đo tốc độ thật rồi tự rút số bước cho vừa
 TEST = globals().get("TEST", False)            # True: chạy thử ~60 bước bằng data đã có trên GPU MIỄN PHÍ (T4), kết quả bỏ đi
 DEEP = globals().get("DEEP", "refute")         # "refute": gốc + phản đòn cho 1/4 mẫu | "all": thêm cả PV, nặng gần gấp đôi | "none"
 MAX_STEPS = globals().get("MAX_STEPS", 0)     # vd 5000 = dừng sớm để xem; chạy lại với 0 = train tiếp, cùng lịch learning rate
@@ -13,8 +14,13 @@ AUTO_OFF = globals().get("AUTO_OFF", True)    # xong hoặc lỗi thì tắt má
 CODE = "/content/chess-mind/chess_world_model_v4.1_final"
 DRIVE = "/content/drive/MyDrive"
 CKPT = f"{DRIVE}/ckpt_v4_1_pro"
-BASE, MIX_OUT = f"{CKPT}/g3/run1/train/ckpt_g3_final.pt", globals().get("MIX_OUT", f"{CKPT}/mix/run1")
-T80, L_T80 = f"{CKPT}/t80/data", "/content/t80"
+W_VL = globals().get("W_VL", 0.5 if RUN == "bt4" else 0.0)    # head value học thêm nhãn Leela (quy về thang Stockfish); 0 = chỉ Stockfish
+if RUN == "bt4":
+    BASE, MIX_OUT, NAME = f"{CKPT}/mix/run1/ckpt_mix_final.pt", globals().get("MIX_OUT", f"{CKPT}/mix/run2"), "ckpt_mix2_final.pt"
+    T80, L_T80 = f"{CKPT}/bt4/data", "/content/bt4"
+else:
+    BASE, MIX_OUT, NAME = f"{CKPT}/g3/run1/train/ckpt_g3_final.pt", globals().get("MIX_OUT", f"{CKPT}/mix/run1"), "ckpt_mix_final.pt"
+    T80, L_T80 = f"{CKPT}/t80/data", "/content/t80"
 NEW, OLD, L_NEW, L_OLD = f"{DRIVE}/chess_wm_shards_gold_v5", f"{DRIVE}/chess_wm_shards_gold_v4", "/content/gold_v5", "/content/gold_v4_val"
 
 
@@ -58,7 +64,7 @@ sh("pip install -q maturin pyarrow python-chess")
 sh("rm -rf /content/wheels && cd rust/chess_wm_loader && maturin build --release -q -o /content/wheels && "
    "pip install -q --force-reinstall --no-deps /content/wheels/chess_wm_loader-*.whl")
 # Chạy thử: chỉ chép vài file
-t80_src = f"rsync -a {T80}/train_000[01].npy {T80}/val.npy" if TEST else f"rsync -a {T80}/*.npy"
+t80_src = ("rsync -a " + " ".join(sorted(glob.glob(f"{T80}/train_*.npy"))[:2]) + f" {T80}/val.npy") if TEST else f"rsync -a {T80}/*.npy"
 new_src = f"rsync -a {sorted(glob.glob(f'{NEW}/train_*.parquet'))[0]}" if TEST else f"rsync -a {NEW}/"
 if TEST:
     L_T80, L_NEW = L_T80 + "_test", L_NEW + "_test"
@@ -72,7 +78,7 @@ try:
             code = run([sys.executable, "train_t80.py", "--init-from", BASE, "--t80", L_T80, "--limit", str(LEELA_M * 10 ** 6),
                         "--golden", f"{L_NEW}/train_*.parquet", "--batch-size", str(bs), "--sf-weight", "1",
                         "--max-steps", str(MAX_STEPS), "--golden-batch", str(bs), "--grad-accum", str(acc),
-                        "--num-workers", str(max(2, (os.cpu_count() or 4) - 2)), "--out-dir", MIX_OUT, "--name", "ckpt_mix_final.pt",
+                        "--num-workers", str(max(2, (os.cpu_count() or 4) - 2)), "--out-dir", MIX_OUT, "--name", NAME, "--w-value-leela", str(W_VL),
                         "--val-every", "1000", "--compile", "--sf-deep", DEEP, "--hours", str(HOURS), "--save-every", "30" if TEST else "2000",
                         "--log-every", "10" if TEST else "50", *(["--allow-no-bf16", "--val-sf-rows", "2048"] if TEST else []), *val], f)
             bs, acc = bs // 2, acc * 2

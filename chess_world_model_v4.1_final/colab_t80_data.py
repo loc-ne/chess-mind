@@ -1,13 +1,18 @@
-# Colab cell 1/2: tải data test80 của Leela về Drive. Dùng runtime CPU (KHÔNG bật GPU, khỏi tốn đơn vị A100).
+# Colab cell 1/2: tải data tự chơi của Leela về Drive. Dùng runtime CPU (KHÔNG bật GPU, khỏi tốn đơn vị A100).
 #   from google.colab import drive; drive.mount('/content/drive')
 #   %run -i /content/chess-mind/chess_world_model_v4.1_final/colab_t80_data.py
-# 50M thế = ~60 GB tải về, ~7 GB trên Drive. Bị ngắt thì chạy lại: shard nào xong rồi thì bỏ qua.
+# SOURCE = "bt4" (mặc định): data của mạng BT4, 800 lượt thăm/nước, kết quả ván đã chấm lại bằng tablebase 7 quân. File toàn ván Chess960 tự bỏ.
+#          100M thế cần gần hết kho (~40 thế mỗi ván), tải ~80 GB, ~14 GB trên Drive.
+# SOURCE = "test80": data cũ (lượt trộn đầu tiên đã dùng 50M thế ở ckpt_v4_1_pro/t80/data).
+# Bị ngắt thì chạy lại: shard nào xong rồi (hoặc file đã bỏ) thì bỏ qua.
 import os, shutil, subprocess, sys
 
-MILLIONS = globals().get("MILLIONS", 50)      # tăng lên rồi chạy lại = tải thêm, giữ phần cũ
-WORKERS = globals().get("WORKERS", 4)         # số luồng tải; đừng tăng nhiều, đây là server cộng đồng
+SOURCE = globals().get("SOURCE", "bt4")
+MILLIONS = globals().get("MILLIONS", 100 if SOURCE == "bt4" else 50)      # tăng lên rồi chạy lại = tải thêm, giữ phần cũ
+WORKERS = globals().get("WORKERS", 8)         # số luồng tải; đừng tăng quá 8, đây là server cộng đồng
 CODE = "/content/chess-mind/chess_world_model_v4.1_final"
-OUT = globals().get("T80_DATA_OUT", "/content/drive/MyDrive/ckpt_v4_1_pro/t80/data")
+OUT = globals().get("T80_DATA_OUT", f"/content/drive/MyDrive/ckpt_v4_1_pro/{'bt4' if SOURCE == 'bt4' else 't80'}/data")
+PER_GAME, PER_SHARD = (40, 400_000) if SOURCE == "bt4" else (20, 500_000)
 
 if not os.path.isdir("/content/drive/MyDrive"):
     raise SystemExit("LỖI: chưa nối Drive")
@@ -30,7 +35,8 @@ def run(*cmd):
     return p.wait()
 
 
-if run("scripts/t80_build.py", "--out", OUT, "--shards", str(MILLIONS * 2), "--workers", str(WORKERS)):
+if run("scripts/t80_build.py", "--out", OUT, "--source", SOURCE, "--rows", str(MILLIONS * 10 ** 6), "--per-shard", str(PER_SHARD),
+       "--per-game", str(PER_GAME), "--workers", str(WORKERS)):
     raise SystemExit("LỖI: xem các dòng trên, rồi chạy lại cell này để tải tiếp")
 print("Đang kiểm định data...", flush=True)
 if run("scripts/t80_check.py", OUT, "--need", str(MILLIONS * 10 ** 6)):

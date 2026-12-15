@@ -13,7 +13,7 @@ TC = globals().get("TC", "60+1")                         # giây + giây cộng 
 GAMES = globals().get("GAMES", 200 if globals().get("NODES") else 60 if COLAB else 200)      # một T4: ~17 ván/giờ (ước lượng). Tăng lên rồi chạy lại = đánh thêm
 HOURS = globals().get("HOURS", 4 if COLAB else 10.5)      # hết giờ thì không mở cặp ván mới
 WDL = globals().get("WDL", 0.5)                          # phần value lấy từ head Thắng/Hòa/Thua
-CKPT = globals().get("CKPT", "")                         # "" = ckpt_mix_final.pt mới nhất, không có thì G3
+CKPT = globals().get("CKPT", "")                         # "" = model trộn mới nhất (ckpt_mix*_final.pt), không có thì G3
 MODULE = globals().get("MODULE", False)                  # True: thêm g4_module.pt. Chỉ hợp với G3 (bản trộn đã đổi Encoder)
 NODES = globals().get("NODES", 0)                        # > 0: chế độ NHANH, mọi ván chạy song song, mỗi nước số nodes cố định (thay đồng hồ)
 RATIO = globals().get("RATIO", 2.1)                      # chế độ nhanh: Leela được NODES x RATIO nodes = cùng thời gian (đo trên T4 1+1: 7310 / 3429)
@@ -64,7 +64,7 @@ def find(name):
     return max(hits, key=os.path.getmtime)
 
 
-mine = CKPT or max(glob.glob(f"{INPUT}/**/ckpt_mix_final.pt", recursive=True), key=os.path.getmtime, default="") or find("ckpt_g3_final.pt")
+mine = CKPT or max(glob.glob(f"{INPUT}/**/ckpt_mix*_final.pt", recursive=True), key=os.path.getmtime, default="") or find("ckpt_g3_final.pt")
 kind = "g3" if os.path.basename(mine) == "ckpt_g3_final.pt" else os.path.basename(mine).removeprefix("ckpt_").removesuffix(".pt").removesuffix("_final")
 if MODULE and kind != "g3":
     raise SystemExit("LỖI: module nghĩ lại chỉ dùng được với G3 (bản trộn đã đổi Encoder). Đặt MODULE = False")

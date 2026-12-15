@@ -1,8 +1,10 @@
 """
-Data tự chơi của Leela (test80, định dạng V6) -> bản ghi gọn 140 byte mỗi thế, cùng góc nhìn và cùng bảng nước đi với model.
+Data tự chơi của Leela (test80 định dạng V6, hoặc data của mạng BT4 định dạng V7) -> bản ghi gọn 140 byte mỗi thế, cùng góc nhìn và cùng bảng nước đi với model.
 
   policy : phân phối lượt thăm của search Leela (tối đa 24 nước nhiều nhất).
   q, d   : đánh giá của search Leela tại thế đó.   zq, zd: kết quả ván, đã bỏ phần bị nước lỗi ngẫu nhiên làm sai (deblunder).
+  V7 (thư mục *bt4tf13g-v7op1 trên storage.lczero.org): kết quả ván đã được chấm lại sẵn (tablebase đến 7 quân, deblunder, op1),
+  dùng thẳng thay cho deblunder() của mình. V7 = V6 + 40 byte ở cuối (README.txt của thư mục đó).
 Thang của q là thang Leela, KHÔNG phải thang Stockfish: chỉ dùng dạy head WDL, không dạy head value.
 """
 from __future__ import annotations
@@ -22,6 +24,8 @@ V6 = np.dtype([("version", "<u4"), ("fmt", "<u4"), ("pi", "<f4", 1858), ("planes
                ("orig_q", "<f4"), ("orig_d", "<f4"), ("orig_m", "<f4"), ("visits", "<u4"), ("played_idx", "<u2"), ("best_idx", "<u2"),
                ("kld", "<f4"), ("q_st", "<f4")])
 assert V6.itemsize == 8356
+V7 = np.dtype(V6.descr + [("d_st", "<f4"), ("opp_idx", "<u2"), ("next_idx", "<u2"), ("rsv", "<f4", 8)])
+assert V7.itemsize == 8396
 REC = np.dtype([("board", "u1", 32), ("aids", "<i2", TOP), ("probs", "<u2", TOP), ("flags", "u1"), ("ep", "u1"), ("r50", "u1"), ("n", "u1"),
                 ("q", "<f2"), ("d", "<f2"), ("zq", "<f2"), ("zd", "<f2")])      # flags: bit 0..3 nhập thành, bit 4 đang bị chiếu
 assert REC.itemsize == 140
@@ -148,16 +152,18 @@ def deblunder(g: np.ndarray, thr: float = 0.1) -> Tuple[np.ndarray, np.ndarray]:
 
 def read_game(gz: bytes) -> np.ndarray:
     raw = zlib.decompressobj(31).decompress(gz, 100_000_000)
-    if not raw or len(raw) % V6.itemsize:
-        raise ValueError("ván hỏng")
-    g = np.frombuffer(raw, V6)
-    if (g["version"] != 6).any() or (g["fmt"] != 1).any():
+    ver = int.from_bytes(raw[:4], "little") if len(raw) >= 4 else 0
+    dt = {6: V6, 7: V7}.get(ver)
+    if dt is None or len(raw) % dt.itemsize:
+        raise ValueError(f"ván hỏng hoặc định dạng lạ (V{ver})")
+    g = np.frombuffer(raw, dt)
+    if (g["version"] != ver).any() or (g["fmt"] != 1).any():
         raise ValueError(f"định dạng lạ: V{g['version'][0]}, input {g['fmt'][0]}")
     return g
 
 
 def is_standard(g: np.ndarray) -> bool:
-    """test80 lẫn nhiều ván Chess960: bỏ ván mà quyền nhập thành lúc đầu không phải Vua e, Xe a/h."""
+    """test80 lẫn nhiều ván Chess960 (data BT4: cả file toàn ván 960/DFRC): bỏ ván mà quyền nhập thành lúc đầu không phải Vua e, Xe a/h."""
     b, c = decode_planes(g["planes"][:1])[0][0], g["castle"][0] > 0
     need = ((c[0] or c[1], 4, 6), (c[0], 0, 4), (c[1], 7, 4), (c[2] or c[3], 60, 12), (c[2], 56, 10), (c[3], 63, 10))
     return all(b[sq] == pc for on, sq, pc in need if on)
@@ -170,7 +176,10 @@ def sample_game(g: np.ndarray, k: int, rng: np.random.Generator, min_visits: int
     if len(ok) > k:
         e = np.linspace(0, len(ok), k + 1)
         ok = ok[(e[:-1] + rng.random(k) * np.diff(e)).astype(np.int64)]
-    zq, zd = deblunder(g[["result_q", "result_d", "best_q", "best_d", "played_q"]])
+    if g.dtype == V7:                                                    # đã chấm lại sẵn: tablebase, deblunder, op1
+        zq, zd = g["result_q"].astype(np.float32), g["result_d"].astype(np.float32)
+    else:
+        zq, zd = deblunder(g[["result_q", "result_d", "best_q", "best_d", "played_q"]])
     return g[ok], zq[ok], zd[ok]
 
 

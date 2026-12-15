@@ -1,12 +1,15 @@
 """
-Tải data test80 của Leela theo luồng và đóng thành shard gọn (chess_wm/t80.py). Không cần GPU: chạy trên Colab CPU.
+Tải data tự chơi của Leela theo luồng và đóng thành shard gọn (chess_wm/t80.py). Không cần GPU: chạy trên Colab CPU.
 
-  python scripts/t80_build.py --out DIR [--shards 100 --per-shard 500000 --per-game 20 --workers 4]
+  python scripts/t80_build.py --out DIR [--source test80|bt4] [--shards 100 --per-shard 500000 --per-game 20 --workers 4]
+--source bt4: hai thư mục data của mạng BT4 (định dạng V7, 800 lượt thăm/nước). Các file ở đó xếp theo loại khai cuộc: cả file toàn ván
+Chess960/DFRC thì tự bỏ (ghi train_XXXX.skip) và lấy file kế tiếp.
 Mỗi shard lấy từ MỘT file tar khác nhau, thứ tự shard đã trộn theo thời gian => 10 shard đầu (5M thế) cũng trải khắp các tháng.
 Bị ngắt thì chạy lại đúng lệnh: shard xong rồi được bỏ qua. Danh sách file chốt ở lần chạy đầu (DIR/files.json).
 """
 from __future__ import annotations
 import argparse
+import http.client
 import json
 import os
 import random
@@ -21,7 +24,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chess_wm import t80  # noqa: E402
 
-URL = "https://storage.lczero.org/files/training_data/test80/"      # giấy phép ODbL; dự án Leela hướng dẫn tải từ đây
+BASE = "https://storage.lczero.org/files/training_data/"      # giấy phép ODbL; dự án Leela hướng dẫn tải từ đây
+SOURCES = {"test80": ["test80"], "bt4": ["cleanvisits-bt4tf13g-v7op1", "k2hybrid-bt4tf13g-v7op1"]}
+NET_ERR = (OSError, EOFError, http.client.HTTPException)
 
 
 def get(url: str):
@@ -53,20 +58,27 @@ def games_of(f):
             yield data
 
 
-def list_files(min_bytes: int):
-    with get(URL) as r:
-        html = r.read().decode()
-    return sorted(m[0] for m in re.findall(r'href="(training-run1-test80-\d{8}-\d{4}\.tar)">.*?</a>\s+\S+ \S+\s+(\d+)', html) if int(m[1]) >= min_bytes)
+def list_files(dirs, min_bytes: int):
+    out = []
+    for d in dirs:
+        with get(BASE + d + "/") as r:
+            html = r.read().decode()
+        out += [f"{d}/{m[0]}" for m in re.findall(r'href="(training-[\w.-]+\.tar)">.*?</a>\s+\S+ \S+\s+(\d+)', html) if int(m[1]) >= min_bytes]
+    return sorted(out)
+
+
+def url_of(name: str) -> str:
+    return BASE + (name if "/" in name else "test80/" + name)          # files.json cũ của test80 chỉ ghi tên file
 
 
 TICK = float(os.environ.get("T80_TICK", 30))      # giây giữa hai dòng tiến độ của mỗi luồng
 
 
 def build(name: str, out: str, rows: int, per_game: int, seed: int) -> dict:
-    """Một shard. Ghi file tạm rồi đổi tên: có file = shard trọn vẹn."""
+    """Một shard. Ghi file tạm rồi đổi tên: có file = shard trọn vẹn. File gần như toàn ván Chess960 => {"skip": True}."""
     for attempt in range(6):
         rng = np.random.default_rng([seed, attempt])
-        seen, parts, buf, n, games, bad, odd, t0 = set(), [], [], 0, 0, 0, 0, time.time()
+        seen, parts, buf, n, games, bad, odd, t0, full = set(), [], [], 0, 0, 0, 0, time.time(), True
 
         tick = t0
 
@@ -87,12 +99,14 @@ def build(name: str, out: str, rows: int, per_game: int, seed: int) -> dict:
                 tick = time.time()
                 print(f"  ... {os.path.basename(out)}: {n:,}/{rows:,} thế ({n / rows:.0%}), {n / (tick - t0):,.0f} thế/s", flush=True)
         try:
-            with get(URL + name) as f:
+            with get(url_of(name)) as f:
                 for gz in games_of(f):
                     try:
                         g = t80.read_game(gz)
                         if not t80.is_standard(g):
                             odd += 1
+                            if odd >= 300 and games < 0.05 * odd:      # file toàn ván 960: đừng tải hết
+                                return {"skip": True, "shard": os.path.basename(out), "chess960": odd, "games": games}
                             continue
                         buf.append(t80.sample_game(g, per_game, rng))
                         games += 1
@@ -103,17 +117,19 @@ def build(name: str, out: str, rows: int, per_game: int, seed: int) -> dict:
                     if len(buf) >= 128:
                         flush()
                         if n >= rows:
+                            full = False
                             break
             if buf:
                 flush()
-            if n < rows // 2:
-                raise EOFError(f"chỉ được {n} thế")
+            if n < min(rows, 20_000):                            # tải trọn file (luồng tar kết thúc bình thường) mà vẫn quá ít
+                return {"skip": True, "shard": os.path.basename(out), "chess960": odd, "games": games}
             r = np.concatenate(parts)[:rows]
             rng.shuffle(r)
             np.save(out + ".tmp.npy", r)
             os.replace(out + ".tmp.npy", out)
-            return {"shard": os.path.basename(out), "rows": len(r), "games": games, "chess960": odd, "bad": bad, "sec": round(time.time() - t0)}
-        except (OSError, EOFError) as e:
+            return {"shard": os.path.basename(out), "rows": len(r), "games": games, "chess960": odd, "bad": bad, "sec": round(time.time() - t0),
+                    "whole_file": full}
+        except NET_ERR as e:
             if attempt == 5:
                 raise RuntimeError(f"{name}: tải hỏng 6 lần ({e!r})")
             print(f"  {os.path.basename(out)}: đứt mạng ({e!r}), thử lại lần {attempt + 2}", flush=True)
@@ -124,50 +140,91 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--source", default="test80", choices=sorted(SOURCES))
     ap.add_argument("--shards", type=int, default=100)
     ap.add_argument("--per-shard", type=int, default=500_000)
     ap.add_argument("--per-game", type=int, default=20)
     ap.add_argument("--val-rows", type=int, default=200_000)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--rows", type=int, default=0, help="Dừng khi đủ ngần ấy thế (thay cho --shards); shard nhỏ hơn --per-shard nếu file nguồn hết ván")
+    ap.add_argument("--min-mb", type=float, default=0, help="Bỏ file tar nhỏ hơn (MB). 0 = theo cỡ shard (test80) / 100 (bt4)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    cfg = {"per_shard": a.per_shard, "per_game": a.per_game, "val_rows": a.val_rows}
+    cfg = {"per_shard": a.per_shard, "per_game": a.per_game, "val_rows": a.val_rows, "source": a.source}
     meta = f"{a.out}/files.json"
     if os.path.exists(meta):
         with open(meta) as f:
             m = json.load(f)
+        m["cfg"].setdefault("source", "test80")             # files.json cũ của test80 chưa ghi nguồn
         if m["cfg"] != cfg:
             raise SystemExit(f"LỖI: {a.out} đã có shard của cấu hình khác {m['cfg']}. Dùng thư mục khác.")
     else:                                                    # trộn cố định; muốn nhiều shard hơn về sau thì lấy tiếp trong danh sách
-        fs = list_files(int(a.per_shard / a.per_game * 22_000 * 1.3))
-        step = max(1, len(fs) // 1000)
-        fs = fs[::step]
+        mb = a.min_mb or (a.per_shard / a.per_game * 22_000 * 1.3 / 1e6 if a.source == "test80" else 100)
+        fs = list_files(SOURCES[a.source], int(mb * 1e6))
+        if a.source == "test80":
+            fs = fs[::max(1, len(fs) // 1000)]
         random.Random(80).shuffle(fs)
-        m = {"cfg": cfg, "val": fs[0], "train": fs[1:]}
+        m = {"cfg": cfg, "val": fs[:8], "train": fs[8:]}     # val: file đầu tiên không bị bỏ trong 8 file này
         with open(meta + ".tmp", "w") as f:
             json.dump(m, f)
         os.replace(meta + ".tmp", meta)
-    if len(m["train"]) < a.shards:
-        raise SystemExit(f"LỖI: chỉ có {len(m['train'])} file nguồn")
-    jobs = [(m["val"], f"{a.out}/val.npy", a.val_rows, a.per_game, 10 ** 6)]
-    jobs += [(m["train"][i], f"{a.out}/train_{i:04d}.npy", a.per_shard, a.per_game, i) for i in range(a.shards)]
-    todo = [j for j in jobs if not os.path.exists(j[1])]
-    print(f"{len(jobs) - len(todo)}/{len(jobs)} shard đã có, còn {len(todo)}. Mỗi luồng báo tiến độ ~{TICK:.0f} giây một lần", flush=True)
-    t0, done, rows, fail = time.time(), 0, 0, []
+    vals = [m["val"]] if isinstance(m["val"], str) else m["val"]
+    shard = lambda i: f"{a.out}/train_{i:04d}.npy"
+    skip_of = lambda path: path[:-4] + ".skip"
+    n_have = lambda: sum(os.path.exists(shard(i)) for i in range(len(m["train"])))
+    have_rows = lambda: sum(len(np.load(shard(i), mmap_mode="r")) for i in range(len(m["train"])) if os.path.exists(shard(i)))
+    enough = lambda busy: have_rows() + busy * a.per_shard >= a.rows if a.rows else n_have() + busy >= a.shards
+    print(f"{n_have()} shard ({have_rows() / 1e6:.1f}M thế) đã có, cần {f'{a.rows / 1e6:.1f}M thế' if a.rows else f'{a.shards} shard'}, {sum(os.path.exists(skip_of(shard(i))) for i in range(len(m['train'])))} file đã bỏ (Chess960). "
+          f"Mỗi luồng báo tiến độ ~{TICK:.0f} giây một lần", flush=True)
+    t0, done, rows, fail, nxt, running = time.time(), 0, 0, [], 0, {}
+
+    def next_job():
+        """(file, đích, số thế, thế/ván, seed, file đánh dấu bỏ) kế tiếp; None nếu đã đủ shard (kể cả đang chạy) hoặc hết file."""
+        nonlocal nxt
+        if not os.path.exists(f"{a.out}/val.npy") and not any(j[1].endswith("val.npy") for j in running.values()):
+            for k, v in enumerate(vals):
+                if not os.path.exists(f"{a.out}/val_{k}.skip"):
+                    return (v, f"{a.out}/val.npy", a.val_rows, a.per_game, 10 ** 6 + k, f"{a.out}/val_{k}.skip")
+            raise SystemExit("LỖI: cả 8 file val đều bị bỏ")
+        busy = sum(not j[1].endswith("val.npy") for j in running.values())
+        while nxt < len(m["train"]) and not enough(busy):
+            i, nxt = nxt, nxt + 1
+            if not os.path.exists(shard(i)) and not os.path.exists(skip_of(shard(i))):
+                return (m["train"][i], shard(i), a.per_shard, a.per_game, i, skip_of(shard(i)))
+        return None
+
     with ProcessPoolExecutor(a.workers) as ex:
-        fut = [ex.submit(build, *j) for j in todo]
-        for f in as_completed(fut):
+        def submit():
+            while len(running) < a.workers:
+                j = next_job()
+                if j is None:
+                    return
+                running[ex.submit(build, *j[:5])] = j
+        submit()
+        while running:
+            f = next(as_completed(list(running)))
+            j = running.pop(f)
             try:
                 r = f.result()
             except Exception as e:
                 fail.append(str(e))
                 print("HỎNG:", e, flush=True)
-                continue
-            done, rows = done + 1, rows + r["rows"]
-            h = (time.time() - t0) / 3600
-            print(f"{r['shard']}: {r['rows']:,} thế / {r['games']:,} ván (bỏ {r['chess960']:,} ván Chess960), {r['sec']}s | tổng {rows / 1e6:.1f}M trong {h:.2f} giờ, còn ~{h / done * (len(todo) - done):.1f} giờ", flush=True)
+            else:
+                if r.get("skip"):
+                    open(j[5], "w").close()
+                    print(f"{r['shard']}: bỏ file {j[0]} ({r['chess960']:,} ván Chess960, {r['games']:,} ván thường)", flush=True)
+                else:
+                    done, rows = done + 1, rows + r["rows"]
+                    h, tot = (time.time() - t0) / 3600, have_rows()
+                    left = max(0, a.rows - tot) / a.per_shard if a.rows else max(0, a.shards - n_have())
+                    print(f"{r['shard']}: {r['rows']:,} thế / {r['games']:,} ván (bỏ {r['chess960']:,} ván Chess960), {r['sec']}s | "
+                          f"đã có {tot / 1e6:.1f}M thế, lần này {rows / 1e6:.1f}M trong {h:.2f} giờ, còn ~{h / done * left:.1f} giờ", flush=True)
+            if not fail:
+                submit()
     if fail:
         raise SystemExit(f"LỖI: {len(fail)} shard hỏng, chạy lại để tải tiếp")
+    if not enough(0):
+        raise SystemExit(f"LỖI: hết file nguồn, chỉ có {n_have()} shard, {have_rows():,} thế")
     print("XONG", flush=True)
 
 

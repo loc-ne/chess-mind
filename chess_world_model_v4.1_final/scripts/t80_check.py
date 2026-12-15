@@ -5,6 +5,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 
 import chess
@@ -51,7 +52,7 @@ def main():
         ok = np.isfinite(x["q"]) & np.isfinite(x["zq"]) & (e <= 1.001) & (x["d"] >= -1e-3) & (x["d"] <= 1.001) & (x["n"] > 0) \
             & (np.abs(x["probs"].sum(1, dtype=np.int64) - 65535) < 64)
         bad_label += int((~ok).sum())
-        m = src["train"][int(os.path.basename(p)[6:10])].split("-")[3][:6]
+        m = re.search(r"-(\d{6})\d\d-", src["train"][int(os.path.basename(p)[6:10])]).group(1)
         months[m] = months.get(m, 0) + len(x)
         for r in x[rng.choice(len(x), min(a.legal_per_shard, len(x)), replace=False)]:
             b = np.stack([r["board"] & 15, r["board"] >> 4], 1).reshape(-1)
