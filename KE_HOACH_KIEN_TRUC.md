@@ -94,6 +94,27 @@ Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 no
 - **Mạng Leela tự "nhìn trước" bên trong** (arXiv 2406.00877): mạng biểu diễn nước đi tương lai trong attention dù không được dạy => có cơ sở để DẠY THẲNG việc này (ý Q).
 - Chưa kiểm: B (gương), C, D, F, I-P. Tìm 3 lượt, chưa đọc toàn văn bài nào.
 
+## Đọc Chessformer (arXiv 2605.19091, 5/2026; đọc phần lớn bài, Appendix C-F chưa trọn)
+- **GAB của họ khác GAB mình ở 2 chỗ quan trọng:**
+  1. Đầu vào: GHÉP cả 64 ô (64 x 32 số -> MLP), giữ vị trí từng quân. Mình lấy TRUNG BÌNH 64 ô (mất vị trí). Họ: thay ghép bằng trung bình mất ~0.2% độ chính xác.
+  2. Cơ sở: một ma trận HỌC ĐƯỢC 4096 x d3 (mọi cặp ô tự do), chung cả model. Mình: 18 mặt phẳng hình học cố định.
+  Ablation (model 4M, 1.4M bước, 1 A100): GAB +83 ±18 Elo so với vị trí tuyệt đối, bias tương đối 2D +40. Trong Lc0 (191M): +112 ±7 Elo so với CNN cũ.
+- **Lịch sử ván rất đáng giá:** 0 -> 7 thế trước: 54.0% -> 55.4% trùng nước (data người); 31 thế không hơn 7. Model mình KHÔNG có lịch sử.
+- **Thầy quan trọng hơn người sinh data:** data self-play của CNN hay của Chessformer cho ra model mạnh như nhau => chất lượng nhãn (search của thầy) mới là chính. Ủng hộ chưng cất BT4.
+- **Chọn nước bằng value của từng thế con mạnh hơn policy** (không search: 2466 so với 2374 Elo) => ủng hộ R và C.
+- **Họ KHÔNG dùng:** đối xứng (ghi là việc tương lai: "xác định đúng đối xứng của bài toán"), đoán tương lai, đoán nhiều nước, đặc trưng tấn công/đe dọa, head giá trị từng nước, head phụ nào khác ngoài WDL. => B, E, Q, A, F, R còn bỏ ngỏ ở model mạnh nhất hiện nay.
+- KataGo (arXiv 1902.10565): head phụ "nước tiếp theo của đối thủ" + ownership + score; hiệu quả hơn Leela Zero >= 10 lần (so cả hệ thống, không tách riêng từng head). => Q đã có trong cờ vây, CHƯA có trong cờ vua.
+- Gương trong cờ vua: chỉ thấy NNUE Leorik lật để đánh chỉ số đặc trưng (~+10 Elo), không phải nhân data.
+
+## Vòng 4 (V-W): rút từ Chessformer
+
+### V. Nâng GAB lên kiểu Chessformer, giữ phần hình học của mình — ưu tiên 1
+- Đầu vào ghép 64 ô (thay trung bình); cơ sở = 18 mặt phẳng cố định CỘNG ma trận học được 4096 x d3 khởi tạo 0 (bước 0 = model cũ). Riêng từng lớp nếu đủ rẻ.
+- Rồi chồng A (đồ thị tấn công) lên: hình học + vị trí quân + luật cờ chính xác, ba lớp thông tin họ chưa gộp.
+
+### W. Lịch sử: thật (7 thế) so với rẻ ([REG], ý S)
+- Bằng chứng mạnh cho lịch sử thật (+1.4 điểm). A/B 3 bản: không lịch sử / 7 thế trước / [REG] của thế trước. Đổi đầu vào => cần train từ đầu hoặc chưng cất từ mix2.
+
 ## Vòng 3 (Q-U)
 
 ### Q. Head đoán nhiều nước liền (biến chính) — mượn từ LLM
@@ -121,6 +142,8 @@ Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 no
 ## Bảng tóm tắt
 | Ý | Đổi lấy gì | Độ khó | Bằng chứng nơi khác | Ưu tiên |
 |---|---|---|---|---|
+| V. GAB kiểu Chessformer | Biểu diễn | Dễ-TB | Chessformer +83 Elo | 1 |
+| W. Lịch sử 7 thế | Thông tin | TB | Chessformer +1.4 điểm | 1 |
 | B. Đối xứng gương | x2 data | Dễ | Cờ vây | 1 |
 | E. Đoán tương lai | Khai thác hết ván | Dễ-TB | KataGo (mạnh) | 1 |
 | A. Đồ thị tấn công | Luật thay data | TB | GNN cờ | 1 |
@@ -145,7 +168,7 @@ Hiện tại: G3 ~3080 (thang UCI_Elo SF16); mix2 đấu Leela T1 (Leela x2.1 no
 
 ## Thứ tự làm
 1. Khung A/B: cell Kaggle train `compact` trên 5M/20M test91, so theo cặp (CE, trùng nước, regret, sai số value), vẽ đường học.
-2. B -> E -> Q -> A (mỗi ý: code, test model tí hon trên laptop, A/B trên Kaggle).
+2. V -> B -> E -> Q -> A, W khi train lại từ đầu (mỗi ý: code, test model tí hon trên laptop, A/B trên Kaggle).
 3. G, I, F, P. Rồi C, D, J, K. Cuối cùng nhóm tốc độ (M, N, O, H) khi đã chốt mạng.
 4. Gộp các ý thắng -> train tiếp từ mix2 (hoặc model mới chưng cất từ mix2 nếu đổi đầu vào) -> đấu Leela cùng nodes.
 
