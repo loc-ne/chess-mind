@@ -37,7 +37,8 @@ Shard hiện tại (`chess_wm/t80.py`, bản ghi 140 byte) chỉ lưu TỪNG TH�
 - Cùng seed, cùng thứ tự data giữa các bản => so theo cặp.
 - Ghi `ab/<tên_lượt>/metrics.json` + một dòng vào `ab/KET_QUA.md`.
 
-**0c. Thước đo** (`scripts/ab_eval.py`, chưa có; dựa trên `eval_offline.py`)
+**0c. Thước đo** (`scripts/ab_eval.py`, ĐÃ CÓ 16/12/2026: regret, đuôi, ngoài top-3, trùng PV1, ms/1024 trên tập nóng; val Leela do `train_ab.py` đo. Sai số value CHƯA vì head value chưa học. Cell chạy: `colab_ab.py`, mặc định = bước 0e)
+**Phần cứng (16/12/2026): CHỈ có Colab T4/L4** (không Kaggle, không A100). L4 = bf16, nên dùng. Bước 6 (pro-v2 50M) cũng phải chạy L4: thời gian cần đo lại.
 | Thước | Tập | Ý nghĩa |
 |---|---|---|
 | CE policy, trùng nước | val test91 (50k thế) | Học policy; ít nhiễu nhất, dùng để sàng lọc |
