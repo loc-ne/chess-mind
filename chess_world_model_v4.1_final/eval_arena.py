@@ -107,12 +107,14 @@ class V5Searcher:
 
     leaf_logger = None
 
-    def __init__(self, path: str, device, vl_batch: int, syzygy: Optional[str], prm: dict):
+    def __init__(self, path: str, device, vl_batch: int, syzygy: Optional[str], prm: dict, max_batch: Optional[int] = None):
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "chess_world_model_v5"))
         from search_v5 import PUCTv5
-        self.s = PUCTv5(path, device=device, vl_batch=vl_batch, syzygy_path=syzygy, **prm)
+        graphs = os.environ.get("V5_CUDA_GRAPHS", "0") == "1"
+        self.s = PUCTv5(path, device=device, vl_batch=vl_batch, syzygy_path=syzygy, cuda_graphs=graphs, **prm)
         self.pool = self.s.pool
-        self.s.warmup(log=lambda m: print(m, flush=True))
+        self.max_batch = max_batch
+        self.s.warmup(log=lambda m: print(m, flush=True), max_batch=max_batch)
 
     def search(self, boards, nodes=None, movetime=None):
         res = self.s.search_many(list(boards), nodes=nodes, movetime=movetime)
@@ -767,7 +769,8 @@ def make_search(args, side: str, model, device):
         if set(own) - {"c_puct", "fpu", "policy_temp", "q_init"}:
             raise SystemExit(f"--search-{side} (v5): chỉ nhận c_puct, fpu, policy_temp, q_init")
         prm = {"c_puct": args.c_puct, "fpu": args.fpu, "policy_temp": args.policy_temp, "q_init": 0.5, **own}
-        srch = V5Searcher(model.path, device, args.vl_batch, args.syzygy, prm)
+        n_par = args.parallel_games or args.games  # mọi ván song song: batch GPU tối đa = số ván x vl_batch
+        srch = V5Searcher(model.path, device, args.vl_batch, args.syzygy, prm, max_batch=n_par * args.vl_batch)
         print(f"Search {side.upper()}: v5 {'Rust' if srch.pool is not None else 'Python'} | {prm} | "
               f"{f'{nodes} nodes' if nodes else f'{movetime}s'}/nước", flush=True)
         return srch, {"nodes": nodes, "movetime": movetime, "stats": PuctStats()}

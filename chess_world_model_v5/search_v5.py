@@ -84,6 +84,17 @@ def move_aids(moves: List[chess.Move], black: bool) -> np.ndarray:
     return np.array([MOVE_TO_ACTION_ID[(m.from_square ^ x, m.to_square ^ x, _PROMO[m.promotion])] for m in moves], dtype=np.int64)
 
 
+B_BUCKETS = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048)
+M_BUCKETS = (32, 48, 64, 96, 128, 256)
+
+
+def _bucket(n: int, buckets) -> int:
+    for b in buckets:
+        if n <= b:
+            return b
+    return n
+
+
 # ---------------------------------------------------------------- cây
 class Node:
     __slots__ = ("moves", "P", "N", "W", "Qi", "children", "v", "enc")
@@ -136,7 +147,7 @@ class SearchResult:
 class PUCTv5:
     def __init__(self, ckpt: str, device: Optional[torch.device] = None, vl_batch: int = 32, c_puct: float = 1.75,
                  policy_temp: float = 1.0, q_init: float = 0.5, fpu: float = 0.15, syzygy_path: Optional[str] = None,
-                 compile_model: bool = False):
+                 compile_model: bool = False, cuda_graphs: bool = False):
         self.dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ck = torch.load(ckpt, map_location="cpu", weights_only=False)
         self.cfg = V5Config(**ck["cfg"])
@@ -146,7 +157,20 @@ class PUCTv5:
         if bad or unexpected:
             raise RuntimeError(f"checkpoint không khớp model: thiếu {bad[:5]}, thừa {list(unexpected)[:5]}")
         self.model = m.to(self.dev).eval()
-        if compile_model:
+        # Độn batch / số nước lên vài cỡ cố định khi compile: ít lần biên dịch lại, và CUDA graphs ghi được mỗi cỡ một lần.
+        self.cuda_graphs = bool(cuda_graphs) and self.dev.type == "cuda"
+        self.pad = bool(compile_model) or self.cuda_graphs
+        self._min_m = 0  # làm nóng: ép số cột nước tối thiểu để ghi graph cho mọi cỡ M
+        if self.cuda_graphs:
+            # reduce-overhead = CUDA graphs: mỗi cỡ (batch, số nước) ghi một graph, chạy lại bằng một lệnh thay cho hàng trăm kernel
+            # dynamic=True: biên dịch một lần cho mọi cỡ; mỗi cỡ mới chỉ ghi thêm một graph (nhanh), không biên dịch lại
+            try:
+                import torch._inductor.config as ic
+                ic.triton.cudagraph_dynamic_shape_warn_limit = None
+            except (ImportError, AttributeError):
+                pass
+            self.model = torch.compile(self.model, mode="reduce-overhead", dynamic=True)
+        elif compile_model:
             self.model = torch.compile(self.model, dynamic=True)
         self.amp = None
         if self.dev.type == "cuda":
@@ -184,8 +208,29 @@ class PUCTv5:
             rep_bits=t(rep, torch.float32) if uh else None,
             nhist=t(nhist, torch.long) if uh else None,
         )
+        return self._run_model(sq_cur, sq_hist, rule, ext)
+
+    def _run_model(self, sq_cur, sq_hist, rule, ext):
+        """Gọi model; khi self.pad thì độn batch (lặp hàng đầu) và số nước (nước rỗng, mask = False) lên cỡ cố định,
+        rồi cắt kết quả về đúng số thế thật. ext trả về đã cắt về số thế thật (cột nước có thể còn đệm, mask = False)."""
         mr = self.cfg.use_move_reasoning
-        with torch.autocast(dev.type, dtype=self.amp, enabled=self.amp is not None):
+        uh = self.cfg.use_history
+        n = sq_cur.shape[0]
+        mv_keys = ("move_aid", "move_src", "move_dst", "move_mask", "move_feats")
+        if self.pad:
+            M = ext["move_aid"].shape[1]
+            Mp = _bucket(max(M, self._min_m), M_BUCKETS)
+            if Mp > M:
+                for k in mv_keys:
+                    x = ext[k]
+                    ext[k] = F.pad(x, (0, 0, 0, Mp - M)) if x.dim() == 3 else F.pad(x, (0, Mp - M))
+            Bp = _bucket(n, B_BUCKETS)
+            if Bp > n:
+                pb = lambda x: torch.cat([x, x[:1].expand(Bp - n, *x.shape[1:])], 0)
+                sq_cur, rule = pb(sq_cur), pb(rule)
+                sq_hist = pb(sq_hist) if sq_hist is not None else None
+                ext = {k: pb(v) for k, v in ext.items()}
+        with torch.autocast(self.dev.type, dtype=self.amp, enabled=self.amp is not None):
             out = self.model(
                 sq_cur, rule, sq_hist=sq_hist if uh else None,
                 atk_bits=ext.get("atk_bits") if self.cfg.use_attack_bias else None,
@@ -193,6 +238,9 @@ class PUCTv5:
                 move_dst=ext["move_dst"] if mr else None, move_mask=ext["move_mask"] if mr else None,
                 move_feats=ext["move_feats"] if mr else None,
             )
+        if self.pad and out["wdl_logits"].shape[0] > n:
+            out = {k: v[:n] for k, v in out.items()}
+            ext = {k: v[:n] for k, v in ext.items()}
         return out, ext
 
     @torch.no_grad()
@@ -262,15 +310,7 @@ class PUCTv5:
             rep_bits=t(np.stack([e["rep"] for e in enc]), torch.float32) if self.cfg.use_history else None,
             nhist=t(np.array([e["nhist"] for e in enc]), torch.long) if self.cfg.use_history else None,
         )
-        mr = self.cfg.use_move_reasoning
-        with torch.autocast(dev.type, dtype=self.amp, enabled=self.amp is not None):
-            out = self.model(
-                sq_cur, rule, sq_hist=sq_hist if self.cfg.use_history else None,
-                atk_bits=ext.get("atk_bits") if self.cfg.use_attack_bias else None,
-                move_aid=ext["move_aid"] if mr else None, move_src=ext["move_src"] if mr else None,
-                move_dst=ext["move_dst"] if mr else None, move_mask=ext["move_mask"] if mr else None,
-                move_feats=ext["move_feats"] if mr else None,
-            )
+        out, ext = self._run_model(sq_cur, sq_hist, rule, ext)
         wdl = F.softmax(out["wdl_logits"].float(), -1).cpu().numpy()
         logits = out["policy_logits"].float().cpu().numpy()
         has_q = "q_wdl" in out
@@ -301,21 +341,33 @@ class PUCTv5:
         st.batches += 1
         return res
 
-    def warmup(self, log=print, max_rounds: int = 6) -> None:
+    def warmup(self, log=print, max_rounds: int = 6, max_batch: Optional[int] = None) -> None:
         """Chạy model với nhiều cỡ batch / số nước để torch.compile biên dịch xong TRƯỚC ván (tránh đứng 30 s giữa ván)."""
         fens = [chess.STARTING_FEN,
                 "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP3PPP/R2QKB1R w KQ - 0 9",
                 "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 9",
                 "8/5k2/8/3K4/8/8/4P3/8 w - - 0 1",
                 "1k6/8/8/8/3Q4/8/8/4K2R w K - 0 1"]
-        sizes = sorted({1, 2, 5, 13, 31, self.vl_batch // 2 + 3, self.vl_batch})
+        top = max_batch or self.vl_batch
+        if self.pad:  # mỗi cỡ batch đã độn một lần (CUDA graphs: ghi graph cho từng cỡ trước ván)
+            sizes = [b for b in B_BUCKETS if b <= _bucket(top, B_BUCKETS)]
+        else:
+            sizes = sorted({1, 2, 5, 13, 31, top // 2 + 3, top})
+        ms = M_BUCKETS if self.pad else (0,)
         for r in range(max_rounds):
             t, worst = time.time(), 0.0
-            for n in sizes:
-                bs = [chess.Board(fens[(i + n) % len(fens)]) for i in range(n)]
-                c = time.time()
-                self.evaluate(bs)
-                worst = max(worst, time.time() - c)
+            for m in ms:
+                self._min_m = m
+                for n in sizes:
+                    bs = [chess.Board(fens[(i + n) % len(fens)]) for i in range(n)]
+                    c = time.time()
+                    try:
+                        self.evaluate(bs)
+                    finally:
+                        self._min_m = 0
+                    self._min_m = m
+                    worst = max(worst, time.time() - c)
+            self._min_m = 0
             log(f"  làm nóng lượt {r + 1}: {time.time() - t:.1f}s (lần gọi chậm nhất {worst:.2f}s)")
             if worst < 0.5:
                 return

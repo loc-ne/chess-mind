@@ -15,6 +15,7 @@ GAMES = globals().get("GAMES", 200)                 # chẵn: mỗi khai cuộc 
 SEARCH_A = globals().get("SEARCH_A", "q_init=0.5")  # v5: c_puct, fpu, policy_temp, q_init
 SEARCH_B = globals().get("SEARCH_B", "q_init=0.5" if OPP == "self" else "")
 WDL_B = globals().get("WDL_B", 0.5)                 # v4.1: phần value lấy từ head WDL (như kaggle_solo)
+GRAPHS = globals().get("GRAPHS", True)             # v5: compile + CUDA graphs (làm nóng vài phút, chạy nhanh hơn)
 VL_BATCH = globals().get("VL_BATCH", 16)            # lá mỗi cây mỗi lượt; nhiều ván song song nên batch GPU = số ván x VL_BATCH
 CKPT = globals().get("CKPT", "")
 REPO = "/content/chess-mind"
@@ -90,7 +91,7 @@ if OPP == "leela":
     cmd += ["--net-b", "leela"]
 print("$", " ".join(cmd), flush=True)
 p = subprocess.Popen(cmd, cwd=V41, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                     env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"})
+                     env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1", "V5_CUDA_GRAPHS": "1" if GRAPHS else "0"})
 for line in p.stdout:
     print(line, end="", flush=True)
 rc = p.wait()

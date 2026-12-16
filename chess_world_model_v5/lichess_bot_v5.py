@@ -26,8 +26,9 @@ class EngineV5:
     def __init__(self, args):
         self.lock = threading.Lock()
         self.s = PUCTv5(args.ckpt, vl_batch=args.vl_batch, c_puct=args.c_puct, policy_temp=args.policy_temp,
-                        q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile)
-        lb.log("Làm nóng model" + (" (compile, vài phút)" if args.compile else ""))
+                        q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile,
+                        cuda_graphs=args.cuda_graphs)
+        lb.log("Làm nóng model" + (" (compile + ghi CUDA graphs, vài phút)" if args.compile or args.cuda_graphs else ""))
         self.s.warmup(log=lb.log)
         self.s.search(chess.Board(), 1.0)
         import torch
@@ -50,6 +51,7 @@ if __name__ == "__main__":
     def _parse(self, *a, **k):
         self.add_argument("--q-init", type=float, default=0.5, help="Trọng số q_wdl cho nước chưa thăm (0 = FPU kiểu cũ)")
         self.add_argument("--compile", action="store_true", help="torch.compile model (chậm lúc đầu, nhanh về sau)")
+        self.add_argument("--cuda-graphs", action="store_true", help="torch.compile + CUDA graphs (nhanh nhất với batch nhỏ)")
         return _orig(self, *a, **k)
 
     lb.argparse.ArgumentParser.parse_args = _parse
