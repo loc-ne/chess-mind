@@ -27,6 +27,7 @@ const NHIST: usize = 7;
 
 struct CacheEntry {
     v: f32,
+    d: f32, // xác suất hòa (cho contempt)
     p: Box<[f32]>,
     q: Box<[f32]>,
 }
@@ -162,6 +163,7 @@ struct Params {
     tb: Option<Tablebase<Chess>>,
     tb_max: usize,
     cache: Cache,
+    contempt: f64, // hòa kém hơn bao nhiêu với bên đi ở GỐC (dương = gốc không muốn hòa); hòa của đối phương tốt lên tương ứng
 }
 
 enum Descend {
@@ -332,7 +334,11 @@ impl Tree {
         best as u32
     }
 
-    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64) {
+    /// leaf_value theo bên đi tại lá; draw = xác suất hòa của lá. Contempt: lá cùng bên với gốc (đường đi chẵn) thì hòa
+    /// bị trừ contempt, lá của đối phương thì hòa được cộng.
+    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64, draw: f64, contempt: f64) {
+        let s = if path.len() % 2 == 0 { 1.0 } else { -1.0 };
+        let leaf_value = leaf_value - s * contempt * draw;
         let mut v = 1.0 - leaf_value;
         for &(_, e) in path.iter().rev() {
             self.e_w[e as usize] += v;
@@ -410,7 +416,7 @@ impl Tree {
                 self.stats.nodes += 1;
                 self.stats.terminal_hits += 1;
                 self.depth(path.len());
-                self.backup(&path, v);
+                self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt);
                 return Descend::Revisit;
             }
             node = child;
@@ -429,7 +435,7 @@ impl Tree {
             self.stats.tb_hits += from_tb as u64;
             self.stats.nodes += 1;
             self.stats.terminal_hits += 1;
-            self.backup(&path, v);
+            self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt);
             return Descend::New;
         }
         let hmc = pos.halfmoves();
@@ -439,7 +445,7 @@ impl Tree {
                 self.expand(id, &legal, &hit.p, &hit.q, hit.v as f64);
                 self.stats.nodes += 1;
                 self.stats.cache_hits += 1;
-                self.backup(&path, hit.v as f64);
+                self.backup(&path, hit.v as f64, hit.d as f64, prm.contempt);
                 return Descend::New;
             }
         }
@@ -608,20 +614,21 @@ impl Tree {
         b
     }
 
-    fn apply(&mut self, values: &[f32], priors: &[f32], qinit: &[f32], l: usize, prm: &Params) {
+    fn apply(&mut self, values: &[f32], draws: &[f32], priors: &[f32], qinit: &[f32], l: usize, prm: &Params) {
         for (k, j) in self.batches.pop_front().unwrap_or_default().into_iter().enumerate() {
             let v = values[k];
+            let d = draws.get(k).copied().unwrap_or(0.0);
             let n = j.moves.len();
             let p = &priors[k * l..k * l + n];
             let q = &qinit[k * l..k * l + n];
             self.expand(j.node, &j.moves, p, q, v as f64);
             if let Some(key) = j.key {
-                prm.cache.put(key, CacheEntry { v, p: p.into(), q: q.into() });
+                prm.cache.put(key, CacheEntry { v, d, p: p.into(), q: q.into() });
             }
             if j.node == 0 {
                 self.root_v_raw = v as f64;
             }
-            self.backup(&j.path, v as f64);
+            self.backup(&j.path, v as f64, d as f64, prm.contempt);
             self.stats.nodes += 1;
             self.stats.gpu_evals += 1;
         }
@@ -652,7 +659,7 @@ impl PuctPoolV5 {
             None => None,
         };
         Ok(Self {
-            prm: Params { c_puct, fpu, q_init, vl_batch: vl_batch.max(1), tb, tb_max, cache: Cache::new(cache_size) },
+            prm: Params { c_puct, fpu, q_init, vl_batch: vl_batch.max(1), tb, tb_max, cache: Cache::new(cache_size), contempt: 0.0 },
             trees: Vec::new(),
             counts: VecDeque::new(),
         })
@@ -783,15 +790,27 @@ impl PuctPoolV5 {
         Ok(Some(d))
     }
 
+    /// Contempt cho các search sau (theo bên đi ở gốc): 0.1 = hòa của gốc được chấm 0.4 thay vì 0.5.
+    fn set_contempt(&mut self, contempt: f64) {
+        self.prm.contempt = contempt;
+    }
+
     /// values (N,), priors (N,L), qinit (N,L) cùng thứ tự với aids của collect(); qinit NaN = không có q_wdl.
+    /// draws (N,): xác suất hòa của từng lá (cho contempt; bỏ trống = 0).
+    #[pyo3(signature = (values, priors, qinit, draws=None))]
     fn apply(
         &mut self,
         py: Python<'_>,
         values: PyReadonlyArray1<'_, f32>,
         priors: PyReadonlyArray2<'_, f32>,
         qinit: PyReadonlyArray2<'_, f32>,
+        draws: Option<PyReadonlyArray1<'_, f32>>,
     ) -> PyResult<()> {
         let v = values.as_slice()?;
+        let dr: &[f32] = match &draws {
+            Some(a) => a.as_slice()?,
+            None => &[],
+        };
         let p = priors.as_slice()?;
         let q = qinit.as_slice()?;
         let Some(counts) = self.counts.front() else {
@@ -807,7 +826,7 @@ impl PuctPoolV5 {
         let prm = &self.prm;
         let trees = &mut self.trees;
         // mọi cây bỏ lượt cũ nhất (cây không có lá ở lượt đó: lượt rỗng)
-        py.allow_threads(|| trees.par_iter_mut().zip(offs).for_each(|(t, o)| t.apply(&v[o..], &p[o * l..], &q[o * l..], l, prm)));
+        py.allow_threads(|| trees.par_iter_mut().zip(offs).for_each(|(t, o)| t.apply(&v[o..], if dr.is_empty() { &[] } else { &dr[o..] }, &p[o * l..], &q[o * l..], l, prm)));
         self.counts.pop_front();
         Ok(())
     }

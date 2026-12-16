@@ -183,7 +183,8 @@ class PUCTv5:
             self.amp = torch.bfloat16 if torch.cuda.get_device_capability(self.dev)[0] >= 8 else torch.float16
         self.vl_batch, self.c_puct, self.temp, self.q_init, self.fpu = vl_batch, c_puct, policy_temp, q_init, fpu
         self.cache: Dict[tuple, tuple] = {}
-        self.stop = threading.Event()   # đặt từ luồng khác để dừng search đang chạy (ponder)
+        self.stop = threading.Event()
+        self.contempt = 0.0  # hòa kém hơn bao nhiêu với bên mình (bot); đặt từ ngoài   # đặt từ luồng khác để dừng search đang chạy (ponder)
         self.pool = None
         try:
             import chess_v5_rust
@@ -277,7 +278,7 @@ class PUCTv5:
 
     @torch.no_grad()
     def eval_jobs(self, d: dict, st: SearchStats):
-        """Lá từ PuctPoolV5.collect() -> (values (N,), priors (N,L), qinit (N,L) NaN = không có), numpy float32."""
+        """Lá từ PuctPoolV5.collect() -> (values (N,), priors (N,L), qinit (N,L) NaN = không có, draws (N,)), numpy float32."""
         return self.finish(self.launch(d, st), st)
 
     @torch.no_grad()
@@ -311,7 +312,7 @@ class PUCTv5:
         else:
             q = torch.full_like(p, float("nan"))
         st.t_gpu += time.perf_counter() - c2
-        return v, p, q
+        return v, p, q, wdl[:, 1]
 
     def finish(self, h, st: SearchStats):
         c = time.perf_counter()
@@ -464,6 +465,8 @@ class PUCTv5:
         if r is not None:
             return r
         if self.pool is not None:
+            # ponder: gốc là lượt đối thủ => contempt đổi dấu (hòa với đối thủ "tốt hơn")
+            self.pool.set_contempt(-self.contempt if ponder else self.contempt)
             st.reused = self.pool.start([(board.root().fen(), [m.uci() for m in board.move_stack])], nodes)
             self._run_pool(None if nodes is not None and not ponder else t0 + movetime, st, budget=nodes,
                            hard=t0 + hard if hard and hard > movetime else None, prev_q=prev_q, early=not ponder,
@@ -510,9 +513,9 @@ class PUCTv5:
         t_start, n0 = time.time(), self.pool.total_nodes()
 
         def apply_oldest():
-            v, p, q = self.finish(pend.pop(0), st)
+            v, p, q, dr = self.finish(pend.pop(0), st)
             c = time.perf_counter()
-            self.pool.apply(v, p, q)
+            self.pool.apply(v, p, q, dr)
             st.t_tree += time.perf_counter() - c
             st.batches += 1
 

@@ -57,6 +57,7 @@ class EngineV5:
         self.s = PUCTv5(args.ckpt, vl_batch=args.vl_batch, c_puct=args.c_puct, policy_temp=args.policy_temp,
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile,
                         cuda_graphs=args.cuda_graphs)
+        self.s.contempt = args.contempt
         lb.log("Làm nóng model" + (" (compile + ghi CUDA graphs, vài phút)" if args.compile or args.cuda_graphs else ""))
         self.s.warmup(log=lb.log)
         self.s.search(chess.Board(), 1.0)
@@ -114,7 +115,10 @@ class EngineV5:
             lb.log(f"    search: {r.stats.timing()} | {r.stats.seconds:.1f}s (mềm {soft:.1f}"
                    + (f", cứng {hard:.1f}" if hard else "") + ")"
                    + (f" | ponder trước đó {self.ponder_nodes} nodes" if pondered else ""))
-        self.last = (board.ply(), r.root_q)
+        self.last = (board.ply(), r.root_q)  # điểm thô (có contempt), cùng thang với root_status
+        # điểm có contempt thấp hơn thật ~contempt ở thế hòa: trả lại để bot v4.1 không nhận hòa khi đang nhỉnh hơn
+        if r.source == "search" and self.args.contempt:
+            r.root_q = min(1.0, r.root_q + self.args.contempt)
         if self.args.ponder and r.source != "tablebase":
             self.start_ponder(board, r.move)
         return r
@@ -131,6 +135,8 @@ if __name__ == "__main__":
         self.add_argument("--no-ponder", dest="ponder", action="store_false", help="Không nghĩ trong giờ của đối thủ")
         self.add_argument("--hard-mult", type=float, default=2.5, help="Hạn cứng = hệ số x hạn mềm (khi search chưa ổn định)")
         self.add_argument("--min-frac", type=float, default=0.4, help="Từ nước 8, không dừng sớm trước phần này của hạn mềm")
+        self.add_argument("--contempt", type=float, default=0.1,
+                          help="Hòa kém hơn bao nhiêu với bot (0.1: hòa = 0.4 thay vì 0.5) => tránh đổi quân hòa nhạt")
         self.add_argument("--hard-frac", type=float, default=0.2, help="Hạn cứng không quá phần này của đồng hồ còn lại")
         return _orig(self, *a, **k)
 
