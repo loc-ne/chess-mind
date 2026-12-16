@@ -699,6 +699,33 @@ impl PuctPoolV5 {
         self.trees.iter().map(|t| t.stats.nodes).sum()
     }
 
+    /// Quản lý thời gian (cây đầu tiên): (nước nhiều lượt thăm nhất, q của nó, nước q cao nhất trong các nước được thăm
+    /// >= 10% số lượt của nước dẫn đầu, tổng lượt thăm ở gốc). None = gốc chưa mở.
+    fn root_status(&self) -> Option<(String, f64, String, f64)> {
+        let t = self.trees.first()?;
+        let nd = &t.nodes[0];
+        if !nd.expanded || nd.n_moves == 0 {
+            return None;
+        }
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let qn = |i: usize| t.e_w[i] / t.e_n[i].max(1.0);
+        let mut b = r.start;
+        for i in r.clone() {
+            if t.e_n[i] > t.e_n[b] || (t.e_n[i] == t.e_n[b] && qn(i) > qn(b)) {
+                b = i;
+            }
+        }
+        let floor = (0.1 * t.e_n[b]).max(1.0);
+        let mut bq = b;
+        for i in r.clone() {
+            if t.e_n[i] >= floor && qn(i) > qn(bq) {
+                bq = i;
+            }
+        }
+        let total: f64 = r.map(|i| t.e_n[i]).sum();
+        Some((move_uci(&t.e_move[b]), qn(b), move_uci(&t.e_move[bq]), total))
+    }
+
     /// Số lượt collect() đang chờ apply().
     fn pending(&self) -> usize {
         self.counts.len()

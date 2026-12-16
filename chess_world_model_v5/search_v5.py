@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -120,6 +121,7 @@ class SearchStats:
     trees: int = 1
     reused: int = 0           # lượt thăm giữ lại từ cây của nước trước
     early_stop: bool = False  # dừng trước hạn vì nước dẫn đầu không thể bị vượt
+    extended: bool = False    # nghĩ quá hạn mềm vì search chưa ổn định
     t_tree: float = 0.0       # chọn nước, đi xuống cây, luật, backup (CPU)
     t_enc: float = 0.0        # mã hóa thế + sinh nước python-chess (CPU)
     t_rust: float = 0.0       # extract_all_batch (Rust, CPU) + chép lên GPU
@@ -131,7 +133,7 @@ class SearchStats:
         tot = max(self.seconds, 1e-9)
         parts = [("tree", self.t_tree), ("enc", self.t_enc), ("rust", self.t_rust), ("gpu", self.t_gpu), ("post", self.t_post)]
         return (f"{self.nodes / tot:.0f} nodes/s, {self.gpu_evals / max(self.batches, 1):.0f} thế/batch, giữ lại {self.reused}"
-                + (", dừng sớm" if self.early_stop else "") + " | "
+                + (", dừng sớm" if self.early_stop else "") + (", nghĩ thêm" if self.extended else "") + " | "
                 + " ".join(f"{k} {100 * v / tot:.0f}%" for k, v in parts))
 
 
@@ -181,6 +183,7 @@ class PUCTv5:
             self.amp = torch.bfloat16 if torch.cuda.get_device_capability(self.dev)[0] >= 8 else torch.float16
         self.vl_batch, self.c_puct, self.temp, self.q_init, self.fpu = vl_batch, c_puct, policy_temp, q_init, fpu
         self.cache: Dict[tuple, tuple] = {}
+        self.stop = threading.Event()   # đặt từ luồng khác để dừng search đang chạy (ponder)
         self.pool = None
         try:
             import chess_v5_rust
@@ -426,14 +429,21 @@ class PUCTv5:
             v = 1.0 - v
 
     # ------------------------------------------------------------ search
-    def search(self, board: chess.Board, movetime: float = 1.0, nodes: Optional[int] = None) -> SearchResult:
+    def search(self, board: chess.Board, movetime: float = 1.0, nodes: Optional[int] = None, hard: Optional[float] = None,
+               prev_q: Optional[float] = None, ponder: bool = False) -> SearchResult:
+        """movetime = hạn mềm (giây). hard > movetime: quá hạn mềm mà search chưa ổn định (nước nhiều lượt thăm nhất khác
+        nước q cao nhất, hoặc q tụt > 0.04 so với prev_q của nước trước) thì nghĩ tiếp tới hard.
+        ponder: nghĩ trong giờ đối thủ: không dừng sớm, chạy tới khi self.stop được đặt (hoặc hết movetime / nodes)."""
         t0 = time.time()
         st = SearchStats()
         r = self._root_special(board, t0, st)
         if r is not None:
             return r
         if self.pool is not None:
-            return self._search_rust(board, movetime, nodes, t0, st)
+            st.reused = self.pool.start([(board.root().fen(), [m.uci() for m in board.move_stack])], nodes)
+            self._run_pool(None if nodes is not None and not ponder else t0 + movetime, st, budget=nodes,
+                           hard=t0 + hard if hard and hard > movetime else None, prev_q=prev_q, early=not ponder)
+            return self._result(self.pool.results()[0], time.time() - t0, st)
         return self._search_py(board, movetime, nodes, t0, st)
 
     def search_many(self, boards: List[chess.Board], nodes: Optional[int] = None, movetime: Optional[float] = None) -> List[SearchResult]:
@@ -459,7 +469,15 @@ class PUCTv5:
             out[i] = self._result(r, sec, st, len(todo))
         return out
 
-    def _run_pool(self, deadline: Optional[float], st: SearchStats, budget: Optional[int] = None) -> None:
+    def _unstable(self, prev_q: Optional[float]) -> bool:
+        rs = self.pool.root_status()
+        if rs is None:
+            return True
+        best, q, best_q, _ = rs
+        return best != best_q or (prev_q is not None and q < prev_q - 0.04)
+
+    def _run_pool(self, deadline: Optional[float], st: SearchStats, budget: Optional[int] = None,
+                  hard: Optional[float] = None, prev_q: Optional[float] = None, early: bool = True) -> None:
         """Vòng search Rust. Hai lượt gối nhau: CPU gom lượt sau trong lúc GPU chấm lượt trước.
         Dừng sớm khi nước dẫn đầu không thể bị vượt trong số lượt thăm còn lại (theo budget, hoặc ước theo tốc độ tới deadline)."""
         pend = []
@@ -483,17 +501,23 @@ class PUCTv5:
                 apply_oldest()
             if h is not None:
                 pend.append(h)
-            now = time.time()
-            if deadline is not None and now >= deadline:
+            if self.stop.is_set():
                 break
+            now = time.time()
+            end = deadline
+            if deadline is not None and now >= deadline:
+                if hard is None or now >= hard or not self._unstable(prev_q):
+                    break
+                st.extended = True
+                end = hard
             done_n = self.pool.total_nodes()
             if budget is not None:
                 rem = budget - done_n
-            elif deadline is not None:
-                rem = (done_n - n0) / max(now - t_start, 1e-3) * (deadline - now)
+            elif end is not None:
+                rem = (done_n - n0) / max(now - t_start, 1e-3) * (end - now)
             else:
                 rem = float("inf")
-            if done_n > 0 and self.pool.can_stop(rem):
+            if early and done_n > 0 and self.pool.can_stop(rem):
                 st.early_stop = True
                 break
         while pend:
@@ -501,7 +525,7 @@ class PUCTv5:
 
     @staticmethod
     def _result(r: dict, sec: float, st: SearchStats, n_trees: int = 1) -> SearchResult:
-        s = SearchStats(**{k: getattr(st, k) for k in ("t_tree", "t_enc", "t_rust", "t_gpu", "t_post", "batches", "early_stop")})
+        s = SearchStats(**{k: getattr(st, k) for k in ("t_tree", "t_enc", "t_rust", "t_gpu", "t_post", "batches", "early_stop", "extended")})
         s.reused = int(r.get("reused", 0))
         for k in ("nodes", "gpu_evals", "cache_hits", "tb_hits", "terminal_hits", "collisions", "depth_sum", "max_depth"):
             setattr(s, k, int(r[k]))

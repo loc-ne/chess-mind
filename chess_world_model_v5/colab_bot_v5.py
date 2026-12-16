@@ -10,6 +10,8 @@ HOURS = globals().get("HOURS", 2)
 Q_INIT = globals().get("Q_INIT", 0.5)       # 0 = FPU kiểu cũ, 1 = tin hẳn q_wdl cho nước chưa thăm
 COMPILE = globals().get("COMPILE", "graphs")  # "graphs": compile + CUDA graphs (nhanh nhất) | True: chỉ compile | False: không
 VL_BATCH = globals().get("VL_BATCH", 64)    # số lá chấm cùng một lần trên GPU
+PONDER = globals().get("PONDER", True)      # nghĩ trong giờ của đối thủ (cây được giữ lại cho nước sau)
+HARD_MULT = globals().get("HARD_MULT", 2.5)  # search chưa ổn định: nghĩ tới hệ số này x thời gian dự định
 EXTRA = globals().get("EXTRA", [])          # vd ["--bots-only", "--range", "400"]
 CKPT = globals().get("CKPT", "")
 REPO = "/content/chess-mind"
@@ -52,7 +54,7 @@ if sh(f"cd {REPO}/chess_world_model_v4.1_final && {sys.executable} scripts/downl
     syz = ["--syzygy", f"{TMP}/syzygy"]
 
 cmd = [sys.executable, "-u", "lichess_bot_v5.py", "--ckpt", ck, "--tc", TC, "--hours", str(HOURS), "--q-init", str(Q_INIT), "--vl-batch", str(VL_BATCH),
-       *(["--cuda-graphs"] if COMPILE == "graphs" else ["--compile"] if COMPILE else []), *syz, *EXTRA]
+       *(["--cuda-graphs"] if COMPILE == "graphs" else ["--compile"] if COMPILE else []), *([] if PONDER else ["--no-ponder"]), "--hard-mult", str(HARD_MULT), *syz, *EXTRA]
 p = subprocess.Popen(cmd, cwd=CODE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                      env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 stopped = False

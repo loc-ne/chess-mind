@@ -2,10 +2,16 @@
 Bot Lichess cho v5: dùng lại nguyên phần Lichess API + Bot của v4.1 (`../chess_world_model_v4.1_final/lichess_bot.py`),
 chỉ thay Engine bằng PUCTv5 (search theo WDL, Q khởi tạo từ q_wdl).
 
+Quản lý thời gian:
+  - Hạn mềm = think_time của v4.1 (đồng hồ / số nước còn lại dự kiến + phần lớn giây cộng). Dừng sớm nếu nước dẫn đầu
+    không thể bị vượt; quá hạn mềm mà search chưa ổn định (nước nhiều lượt thăm nhất khác nước q cao nhất, hoặc điểm tụt
+    so với nước trước) thì nghĩ tiếp tới hạn cứng (--hard-mult x hạn mềm, không quá --hard-frac đồng hồ).
+  - Ponder: đi xong thì nghĩ tiếp trên thế đối thủ phải đi; đối thủ đi xong, cây (giữ lại) được dùng cho nước của mình.
+
 Chuẩn bị token / nâng tài khoản BOT: xem đầu file lichess_bot.py của v4.1.
 Cần module Rust chess_v5_rust đã build (README: maturin develop --release).
 
-Chạy:  python lichess_bot_v5.py --ckpt ckpt_best_infer.pt [--tc 300+3] [--syzygy DIR] [--q-init 0.5] [--compile]
+Chạy:  python lichess_bot_v5.py --ckpt ckpt_best_infer.pt [--tc 300+3] [--syzygy DIR] [--q-init 0.5] [--cuda-graphs] [--no-ponder]
 """
 from __future__ import annotations
 import os
@@ -21,10 +27,26 @@ sys.path.insert(1, os.path.join(os.path.dirname(HERE), "chess_world_model_v4.1_f
 import lichess_bot as lb  # noqa: E402  (v4.1: Lichess, Bot, main)
 from search_v5 import PUCTv5  # noqa: E402
 
+CLOCK = {"clock": None, "inc": 0.0, "lag": 0.3}   # đồng hồ của nước đang tính (think_time của v4.1 ghi vào)
+_think_time_v41 = lb.think_time
+
+
+def _think_time(clock: float, inc: float, ply: int, max_think: float, lag: float = 0.3) -> float:
+    CLOCK.update(clock=clock, inc=inc, lag=lag)
+    return _think_time_v41(clock, inc, ply, max_think, lag)
+
 
 class EngineV5:
+    PONDER_SECONDS = 120.0    # chặn trên một lượt ponder (ván kết thúc / đối thủ bỏ đi mà không ai dừng)
+    PONDER_NODES = 300_000    # chặn bộ nhớ cây khi ponder lâu
+
     def __init__(self, args):
+        self.args = args
         self.lock = threading.Lock()
+        self.ponder_thread = None
+        self.ponder_board = None
+        self.ponder_nodes = 0
+        self.last = None          # (ply, root_q) của nước trước, để thấy điểm tụt
         self.s = PUCTv5(args.ckpt, vl_batch=args.vl_batch, c_puct=args.c_puct, policy_temp=args.policy_temp,
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile,
                         cuda_graphs=args.cuda_graphs)
@@ -33,27 +55,84 @@ class EngineV5:
         self.s.search(chess.Board(), 1.0)
         import torch
         gpu = torch.cuda.get_device_name(self.s.dev) if self.s.dev.type == "cuda" else "cpu"
-        lb.log(f"Model v5 sẵn sàng trên {gpu} ({self.s.amp}), vl_batch {self.s.vl_batch}")
+        lb.log(f"Model v5 sẵn sàng trên {gpu} ({self.s.amp}), vl_batch {self.s.vl_batch}, "
+               f"ponder {'bật' if args.ponder else 'tắt'}, hạn cứng x{args.hard_mult}")
 
+    # ------------------------------------------------------------ ponder
+    def stop_ponder(self) -> None:
+        t = self.ponder_thread
+        if t is None:
+            return
+        self.s.stop.set()
+        t.join()
+        self.s.stop.clear()
+        self.ponder_thread = None
+
+    def _ponder(self, board: chess.Board) -> None:
+        with self.lock:
+            try:
+                r = self.s.search(board, movetime=self.PONDER_SECONDS, nodes=self.PONDER_NODES, ponder=True)
+                self.ponder_nodes = r.stats.nodes
+            except Exception as e:  # ponder hỏng không được làm hỏng ván
+                lb.log(f"    ponder lỗi: {type(e).__name__}: {e}")
+
+    def start_ponder(self, board: chess.Board, move: chess.Move) -> None:
+        b = board.copy()
+        b.push(move)
+        if b.is_game_over() or b.legal_moves.count() < 2:
+            return
+        self.s.stop.clear()
+        self.ponder_board = b
+        self.ponder_nodes = 0
+        self.ponder_thread = threading.Thread(target=self._ponder, args=(b,), daemon=True)
+        self.ponder_thread.start()
+
+    # ------------------------------------------------------------ nước đi
     def search(self, board: chess.Board, seconds: float):
         t = time.time()
+        pondered = self.ponder_thread is not None
+        self.stop_ponder()
+        soft = max(0.03, seconds - (time.time() - t))
+        clock, lag = CLOCK["clock"], CLOCK["lag"]
+        hard = None
+        if clock is not None:
+            hard = min(self.args.hard_mult * soft, self.args.hard_frac * clock, clock - 3 * lag - 1.0)
+            hard = hard if hard > soft else None
+        prev_q = self.last[1] if self.last is not None and board.ply() == self.last[0] + 2 else None
         with self.lock:
-            r = self.s.search(board, movetime=max(0.03, seconds - (time.time() - t)))
+            r = self.s.search(board, movetime=soft, hard=hard, prev_q=prev_q)
         if r.source == "search":
-            lb.log(f"    search: {r.stats.timing()}")
+            lb.log(f"    search: {r.stats.timing()} | {r.stats.seconds:.1f}s (mềm {soft:.1f}"
+                   + (f", cứng {hard:.1f}" if hard else "") + ")"
+                   + (f" | ponder trước đó {self.ponder_nodes} nodes" if pondered else ""))
+        self.last = (board.ply(), r.root_q)
+        if self.args.ponder and r.source != "tablebase":
+            self.start_ponder(board, r.move)
         return r
 
 
 if __name__ == "__main__":
-    # Thêm tham số riêng của v5 vào parser của v4.1, rồi thay Engine.
+    # Thêm tham số riêng của v5 vào parser của v4.1, rồi thay Engine, think_time (ghi đồng hồ) và finish (dừng ponder).
     _orig = lb.argparse.ArgumentParser.parse_args
 
     def _parse(self, *a, **k):
         self.add_argument("--q-init", type=float, default=0.5, help="Trọng số q_wdl cho nước chưa thăm (0 = FPU kiểu cũ)")
         self.add_argument("--compile", action="store_true", help="torch.compile model (chậm lúc đầu, nhanh về sau)")
         self.add_argument("--cuda-graphs", action="store_true", help="torch.compile + CUDA graphs (nhanh nhất với batch nhỏ)")
+        self.add_argument("--no-ponder", dest="ponder", action="store_false", help="Không nghĩ trong giờ của đối thủ")
+        self.add_argument("--hard-mult", type=float, default=2.5, help="Hạn cứng = hệ số x hạn mềm (khi search chưa ổn định)")
+        self.add_argument("--hard-frac", type=float, default=0.2, help="Hạn cứng không quá phần này của đồng hồ còn lại")
         return _orig(self, *a, **k)
 
+    _finish = lb.Bot.finish
+
+    def _finish_and_stop_ponder(self, *a, **k):
+        if isinstance(self.engine, EngineV5):
+            self.engine.stop_ponder()
+        return _finish(self, *a, **k)
+
     lb.argparse.ArgumentParser.parse_args = _parse
+    lb.think_time = _think_time
+    lb.Bot.finish = _finish_and_stop_ponder
     lb.Engine = EngineV5
     lb.main()
