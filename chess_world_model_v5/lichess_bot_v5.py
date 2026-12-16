@@ -29,7 +29,9 @@ class EngineV5:
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile)
         self.search(chess.Board(), 1.0)  # làm nóng GPU (+ compile)
         r = self.search(chess.Board(), 1.0)
-        lb.log(f"Model v5 sẵn sàng trên {self.s.dev} ({self.s.amp}), vl_batch {self.s.vl_batch}")
+        import torch
+        gpu = torch.cuda.get_device_name(self.s.dev) if self.s.dev.type == "cuda" else "cpu"
+        lb.log(f"Model v5 sẵn sàng trên {gpu} ({self.s.amp}), vl_batch {self.s.vl_batch}")
 
     def search(self, board: chess.Board, seconds: float):
         t = time.time()

@@ -146,7 +146,8 @@ class PUCTv5:
             self.model = torch.compile(self.model, dynamic=True)
         self.amp = None
         if self.dev.type == "cuda":
-            self.amp = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            # bf16 chỉ có phần cứng từ Ampere (8.x); T4 (7.5) giả lập bf16 rất chậm => fp16
+            self.amp = torch.bfloat16 if torch.cuda.get_device_capability(self.dev)[0] >= 8 else torch.float16
         self.vl_batch, self.c_puct, self.temp, self.q_init, self.fpu = vl_batch, c_puct, policy_temp, q_init, fpu
         self.cache: Dict[tuple, tuple] = {}
         self.tb, self.tb_max = None, 0
