@@ -32,8 +32,15 @@ _think_time_v41 = lb.think_time
 
 
 def _think_time(clock: float, inc: float, ply: int, max_think: float, lag: float = 0.3) -> float:
+    """Hạn mềm: đồng hồ / số nước còn lại thực tế (~40 giảm dần, tối thiểu 18) + phần lớn giây cộng, nhân hệ số theo
+    giai đoạn: khai cuộc ít (model thuộc), trung cuộc nhiều (nơi có nước vi tế), tàn cuộc vừa. Hạn cứng (nghĩ thêm khi
+    search chưa ổn định) tính ở EngineV5.search."""
     CLOCK.update(clock=clock, inc=inc, lag=lag)
-    return _think_time_v41(clock, inc, ply, max_think, lag)
+    move_no = ply // 2 + 1
+    left = max(18.0, 40.0 - 0.4 * move_no)
+    phase = 0.6 if move_no <= 6 else 0.9 if move_no <= 10 else 1.35 if move_no <= 35 else 1.0
+    t = (clock / left + 0.8 * inc) * phase - lag
+    return max(0.05, min(t, max_think, 0.12 * clock, clock - 1.5 - 3 * lag))
 
 
 class EngineV5:
