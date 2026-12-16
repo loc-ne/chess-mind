@@ -27,6 +27,7 @@ sys.path.insert(1, os.path.join(os.path.dirname(HERE), "chess_world_model_v4.1_f
 import lichess_bot as lb  # noqa: E402  (v4.1: Lichess, Bot, main)
 from search_v5 import PUCTv5  # noqa: E402
 
+ENGINE, BOT_ID = [None], [None]   # cho hook đọc rating trong luồng ván
 CLOCK = {"clock": None, "inc": 0.0, "lag": 0.3}   # đồng hồ của nước đang tính (think_time của v4.1 ghi vào)
 _think_time_v41 = lb.think_time
 
@@ -65,6 +66,14 @@ class EngineV5:
         gpu = torch.cuda.get_device_name(self.s.dev) if self.s.dev.type == "cuda" else "cpu"
         lb.log(f"Model v5 sẵn sàng trên {gpu} ({self.s.amp}), vl_batch {self.s.vl_batch}, "
                f"ponder {'bật' if args.ponder else 'tắt'}, hạn cứng x{args.hard_mult}")
+
+    def set_opponent(self, mine, opp) -> None:
+        """Contempt theo chênh rating: đối thủ yếu hơn => ghét hòa hơn (ép tới cùng); mạnh hơn => bớt liều."""
+        c = self.args.contempt
+        if self.args.contempt_auto and isinstance(mine, int) and isinstance(opp, int):
+            c = min(self.args.contempt_max, max(0.0, c + (mine - opp) / 2000.0))
+        self.s.contempt = c
+        lb.log(f"    contempt {c:.2f} (bot {mine}, đối thủ {opp})")
 
     # ------------------------------------------------------------ ponder
     def stop_ponder(self) -> None:
@@ -117,8 +126,8 @@ class EngineV5:
                    + (f" | ponder trước đó {self.ponder_nodes} nodes" if pondered else ""))
         self.last = (board.ply(), r.root_q)  # điểm thô (có contempt), cùng thang với root_status
         # điểm có contempt thấp hơn thật ~contempt ở thế hòa: trả lại để bot v4.1 không nhận hòa khi đang nhỉnh hơn
-        if r.source == "search" and self.args.contempt:
-            r.root_q = min(1.0, r.root_q + self.args.contempt)
+        if r.source == "search" and self.s.contempt:
+            r.root_q = min(1.0, r.root_q + self.s.contempt)
         if self.args.ponder and r.source != "tablebase":
             self.start_ponder(board, r.move)
         return r
@@ -137,6 +146,9 @@ if __name__ == "__main__":
         self.add_argument("--min-frac", type=float, default=0.4, help="Từ nước 8, không dừng sớm trước phần này của hạn mềm")
         self.add_argument("--contempt", type=float, default=0.1,
                           help="Hòa kém hơn bao nhiêu với bot (0.1: hòa = 0.4 thay vì 0.5) => tránh đổi quân hòa nhạt")
+        self.add_argument("--no-contempt-auto", dest="contempt_auto", action="store_false",
+                          help="Không chỉnh contempt theo rating (mặc định: + chênh rating / 2000, trong [0, --contempt-max])")
+        self.add_argument("--contempt-max", type=float, default=0.25)
         self.add_argument("--hard-frac", type=float, default=0.2, help="Hạn cứng không quá phần này của đồng hồ còn lại")
         return _orig(self, *a, **k)
 
@@ -147,6 +159,25 @@ if __name__ == "__main__":
             self.engine.stop_ponder()
         return _finish(self, *a, **k)
 
+    # Lấy rating hai bên từ sự kiện gameFull (luồng ván) => contempt theo đối thủ
+    _stream = lb.Lichess.stream
+
+    def _stream_with_ratings(self, path, *a, **k):
+        for ev in _stream(self, path, *a, **k):
+            if ev and ev.get("type") == "gameFull" and isinstance(ENGINE[0], EngineV5) and BOT_ID[0]:
+                white = ev.get("white", {}).get("id") == BOT_ID[0]
+                me, o = ev.get("white" if white else "black", {}), ev.get("black" if white else "white", {})
+                ENGINE[0].set_opponent(me.get("rating"), o.get("rating"))
+            yield ev
+
+    _play = lb.Bot.play
+
+    def _play_track(self, *a, **k):
+        ENGINE[0], BOT_ID[0] = self.engine, self.me
+        return _play(self, *a, **k)
+
+    lb.Lichess.stream = _stream_with_ratings
+    lb.Bot.play = _play_track
     lb.argparse.ArgumentParser.parse_args = _parse
     lb.think_time = _think_time
     lb.Bot.finish = _finish_and_stop_ponder
