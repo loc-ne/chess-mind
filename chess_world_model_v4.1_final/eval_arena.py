@@ -95,8 +95,42 @@ class V3Player:
         return moves[max(range(len(moves)), key=scores.__getitem__)]
 
 
+class V5Player:
+    """Checkpoint v5 (chess_world_model_v5): chỉ chơi bằng search (PUCTv5, Rust), tạo trong make_search."""
+
+    def __init__(self, path: str, n_params: int):
+        self.path, self.n_params = path, n_params
+
+
+class V5Searcher:
+    """Vỏ của PUCTv5 cho play_match: cùng giao diện GroundedPUCT.search(boards, nodes, movetime)."""
+
+    leaf_logger = None
+
+    def __init__(self, path: str, device, vl_batch: int, syzygy: Optional[str], prm: dict):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "chess_world_model_v5"))
+        from search_v5 import PUCTv5
+        self.s = PUCTv5(path, device=device, vl_batch=vl_batch, syzygy_path=syzygy, **prm)
+        self.pool = self.s.pool
+        self.s.warmup(log=lambda m: print(m, flush=True))
+
+    def search(self, boards, nodes=None, movetime=None):
+        res = self.s.search_many(list(boards), nodes=nodes, movetime=movetime)
+        for rr in res:  # thống kê kiểu grounded_search để PuctStats cộng dồn
+            st = SearchStats(**{k: getattr(rr.stats, k) for k in ("nodes", "gpu_evals", "cache_hits", "tb_hits", "terminal_hits",
+                                                                 "collisions", "depth_sum", "max_depth")})
+            st.seconds = rr.stats.seconds
+            rr.v5_stats, rr.stats = rr.stats, st
+        done = [rr for rr in res if getattr(rr, "v5_stats", None) is not None]
+        if done and random.random() < 0.05:  # thỉnh thoảng in phân bổ thời gian của search v5
+            print(f"    v5: {done[0].v5_stats.timing()}", flush=True)
+        return res
+
+
 def detect_arch(ckpt: dict) -> str:
     cfg = ckpt.get("cfg") if isinstance(ckpt, dict) else None
+    if isinstance(cfg, dict) and "use_move_reasoning" in cfg:
+        return "v5"
     if isinstance(cfg, dict) and "voc_std_thresh" in cfg:
         return "v4"
     return "v3"
@@ -129,7 +163,10 @@ def load_player(path: str, arch: str, device: torch.device, voc_json: Optional[s
     if arch == "auto":
         arch = detect_arch(ckpt)
     step = ckpt.get("step", "?") if isinstance(ckpt, dict) else "?"
-    if arch == "v3":
+    if arch == "v5":
+        player = V5Player(path, sum(v.numel() for v in ckpt["model"].values()))
+        n_params = player.n_params
+    elif arch == "v3":
         player = V3Player(ckpt, device)
         n_params = sum(p.numel() for p in player.model.parameters())
     else:
@@ -726,6 +763,14 @@ def make_search(args, side: str, model, device):
     if args.leaf_dump and side == "a":
         logger = LeafDump(args.leaf_dump, args.leaf_dump_rate)
     own = {k: float(v) for k, v in (x.split("=") for x in getattr(args, f"search_{side}").split(",") if x)}
+    if isinstance(model, V5Player):
+        if set(own) - {"c_puct", "fpu", "policy_temp", "q_init"}:
+            raise SystemExit(f"--search-{side} (v5): chỉ nhận c_puct, fpu, policy_temp, q_init")
+        prm = {"c_puct": args.c_puct, "fpu": args.fpu, "policy_temp": args.policy_temp, "q_init": 0.5, **own}
+        srch = V5Searcher(model.path, device, args.vl_batch, args.syzygy, prm)
+        print(f"Search {side.upper()}: v5 {'Rust' if srch.pool is not None else 'Python'} | {prm} | "
+              f"{f'{nodes} nodes' if nodes else f'{movetime}s'}/nước", flush=True)
+        return srch, {"nodes": nodes, "movetime": movetime, "stats": PuctStats()}
     if set(own) - {"c_puct", "fpu_reduction", "policy_temp"}:
         raise SystemExit(f"--search-{side}: chỉ nhận c_puct, fpu_reduction, policy_temp")
     prm = {"c_puct": args.c_puct, "fpu_reduction": args.fpu, "policy_temp": args.policy_temp, **own}
@@ -798,8 +843,8 @@ def main():
     p = argparse.ArgumentParser(description="Chess World Model v4.1 Arena (v4 vs v4, or v4 vs v3.1)")
     p.add_argument("--ckpt-a", type=str, default=DEFAULT_CKPT_V4)
     p.add_argument("--ckpt-b", type=str, default=DEFAULT_CKPT_V3)
-    p.add_argument("--arch-a", type=str, default="auto", choices=["auto", "v3", "v4"])
-    p.add_argument("--arch-b", type=str, default="auto", choices=["auto", "v3", "v4"])
+    p.add_argument("--arch-a", type=str, default="auto", choices=["auto", "v3", "v4", "v5"])
+    p.add_argument("--arch-b", type=str, default="auto", choices=["auto", "v3", "v4", "v5"])
     p.add_argument("--mode-a", type=str, default="0-search", choices=["0-search", "voc", "mcts", "puct"])
     p.add_argument("--mode-b", type=str, default="0-search", choices=["0-search", "voc", "mcts", "puct"])
     p.add_argument("--voc-config-a", type=str, default=None)
@@ -886,6 +931,9 @@ def main():
     model_b, arch_b = load_player(args.ckpt_b, args.arch_b, device, voc_json=args.voc_config_b)
     model_b.play_rounds = args.rounds_b
     for arch, side in ((arch_a, "a"), (arch_b, "b")):
+        if arch == "v5" and getattr(args, f"mode_{side}") != "puct":
+            print(f"Note: v5 bên {side.upper()} chỉ chơi bằng search: dùng --mode-{side} puct", flush=True)
+            setattr(args, f"mode_{side}", "puct")
         if arch == "v3" and getattr(args, f"mode_{side}") != "0-search":
             print(f"Note: v3 model on side {side.upper()} supports only 0-search; using --mode-{side} 0-search")
             setattr(args, f"mode_{side}", "0-search")

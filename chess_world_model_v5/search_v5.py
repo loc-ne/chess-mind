@@ -101,8 +101,12 @@ class SearchStats:
     gpu_evals: int = 0
     cache_hits: int = 0
     tb_hits: int = 0
+    terminal_hits: int = 0
+    collisions: int = 0
+    depth_sum: int = 0
     max_depth: int = 0
     seconds: float = 0.0
+    trees: int = 1
     t_tree: float = 0.0       # chọn nước, đi xuống cây, luật, backup (CPU)
     t_enc: float = 0.0        # mã hóa thế + sinh nước python-chess (CPU)
     t_rust: float = 0.0       # extract_all_batch (Rust, CPU) + chép lên GPU
@@ -359,6 +363,64 @@ class PUCTv5:
     def search(self, board: chess.Board, movetime: float = 1.0, nodes: Optional[int] = None) -> SearchResult:
         t0 = time.time()
         st = SearchStats()
+        r = self._root_special(board, t0, st)
+        if r is not None:
+            return r
+        if self.pool is not None:
+            return self._search_rust(board, movetime, nodes, t0, st)
+        return self._search_py(board, movetime, nodes, t0, st)
+
+    def search_many(self, boards: List[chess.Board], nodes: Optional[int] = None, movetime: Optional[float] = None) -> List[SearchResult]:
+        """Nhiều ván cùng lúc (mỗi ván một cây Rust, lá của mọi cây chung một batch GPU). Dùng cho arena."""
+        t0 = time.time()
+        out: List[Optional[SearchResult]] = [None] * len(boards)
+        todo = []
+        for i, b in enumerate(boards):
+            out[i] = self._root_special(b, t0, SearchStats())
+            if out[i] is None:
+                todo.append(i)
+        if not todo:
+            return out
+        if self.pool is None:
+            for i in todo:
+                out[i] = self._search_py(boards[i], movetime or 1.0, nodes, t0, SearchStats())
+            return out
+        st = SearchStats()
+        self.pool.start([(boards[i].root().fen(), [m.uci() for m in boards[i].move_stack]) for i in todo], nodes)
+        self._run_pool(t0 + movetime if movetime else None, st)
+        sec = time.time() - t0
+        for i, r in zip(todo, self.pool.results()):
+            out[i] = self._result(r, sec, st, len(todo))
+        return out
+
+    def _run_pool(self, deadline: Optional[float], st: SearchStats) -> None:
+        while True:
+            c0 = time.perf_counter()
+            d = self.pool.collect()
+            st.t_tree += time.perf_counter() - c0
+            if d is None:
+                return
+            if d["board"].shape[0]:
+                v, p, q = self.eval_jobs(d, st)
+                c1 = time.perf_counter()
+                self.pool.apply(v, p, q)
+                st.t_tree += time.perf_counter() - c1
+                st.batches += 1
+            if deadline is not None and time.time() >= deadline:
+                return
+
+    @staticmethod
+    def _result(r: dict, sec: float, st: SearchStats, n_trees: int = 1) -> SearchResult:
+        s = SearchStats(**{k: getattr(st, k) for k in ("t_tree", "t_enc", "t_rust", "t_gpu", "t_post", "batches")})
+        for k in ("nodes", "gpu_evals", "cache_hits", "tb_hits", "terminal_hits", "collisions", "depth_sum", "max_depth"):
+            setattr(s, k, int(r[k]))
+        s.seconds = sec
+        s.trees = n_trees
+        return SearchResult(chess.Move.from_uci(r["move"]), float(r["q"]), float(r["v_raw"]), dict(r["visits"]), list(r["pv"]),
+                            s, "search", chess.Move.from_uci(r["raw_move"]))
+
+    def _root_special(self, board: chess.Board, t0: float, st: SearchStats) -> Optional[SearchResult]:
+        """Gốc chỉ có 1 nước, hoặc tra được tablebase: không cần search."""
         legal = list(board.legal_moves)
         if len(legal) == 1:
             st.seconds = time.time() - t0
@@ -381,9 +443,9 @@ class PUCTv5:
                 return SearchResult(best, q, q, {best.uci(): 1}, [best.uci()], st, "tablebase")
             except (KeyError, IndexError, ValueError):
                 pass
+        return None
 
-        if self.pool is not None:
-            return self._search_rust(board, movetime, nodes, t0, st)
+    def _search_py(self, board: chess.Board, movetime: float, nodes: Optional[int], t0: float, st: SearchStats) -> SearchResult:
         if len(self.cache) > 400_000:
             self.cache.clear()
         root = Node(*self.evaluate([board], st=st)[0])
@@ -477,26 +539,6 @@ class PUCTv5:
         return None
 
     def _search_rust(self, board: chess.Board, movetime: float, nodes: Optional[int], t0: float, st: SearchStats) -> SearchResult:
-        root = board.root()
-        self.pool.start([(root.fen(), [m.uci() for m in board.move_stack])], nodes)
-        deadline = t0 + movetime
-        while True:
-            c0 = time.perf_counter()
-            d = self.pool.collect()
-            st.t_tree += time.perf_counter() - c0
-            if d is None:
-                break
-            if d["board"].shape[0]:
-                v, p, q = self.eval_jobs(d, st)
-                c1 = time.perf_counter()
-                self.pool.apply(v, p, q)
-                st.t_tree += time.perf_counter() - c1
-                st.batches += 1
-            if nodes is None and time.time() >= deadline:
-                break
-        r = self.pool.results()[0]
-        for k in ("nodes", "gpu_evals", "cache_hits", "tb_hits", "max_depth"):
-            setattr(st, k, int(r[k]))
-        st.seconds = time.time() - t0
-        return SearchResult(chess.Move.from_uci(r["move"]), float(r["q"]), float(r["v_raw"]), dict(r["visits"]), list(r["pv"]),
-                            st, "search", chess.Move.from_uci(r["raw_move"]))
+        self.pool.start([(board.root().fen(), [m.uci() for m in board.move_stack])], nodes)
+        self._run_pool(None if nodes is not None else t0 + movetime, st)
+        return self._result(self.pool.results()[0], time.time() - t0, st)
