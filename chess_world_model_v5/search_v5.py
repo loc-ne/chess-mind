@@ -225,6 +225,8 @@ class PUCTv5:
         c3 = time.perf_counter()
         st.t_gpu += c3 - c2
         return res
+
+    @torch.no_grad()
     def evaluate(self, boards: List[chess.Board], enc: Optional[List[dict]] = None, st: Optional[SearchStats] = None):
         """Mỗi thế: (nước hợp lệ, prior, q_init từng nước [win prob của bên đi], v = W + 0.5D, mã hóa)."""
         st = st or SearchStats()
