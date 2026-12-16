@@ -24,14 +24,14 @@ Shard hiện tại (`chess_wm/t80.py`, bản ghi 140 byte) chỉ lưu TỪNG TH�
 
 ## Bước 0 — Hạ tầng (làm một lần)
 
-**0a. Model mới có công tắc cho từng ý** (`chess_wm/model_v5.py`, chưa có)
+**0a. Model mới có công tắc cho từng ý** (`chess_wm/model_v5.py`, ĐÃ CÓ 16/12/2026: cờ AC, AD, V; mini 5.68M, pro_v2 27.66M; µP CHƯA; test `tests/test_model_v5.py`)
 - Khối: RMSNorm, SwiGLU, QK-Norm, [REG], GAB; bỏ Dynamics / VoC / Brain vòng 2.
 - Mỗi ý là một cờ cấu hình (`use_gated_attn`, `use_value_residual`, `gab_mode`, `attack_bias`, `aux_future`, ...). Tắt hết = bản gốc.
 - µP + depth-µP (ý AG): thông số tốt ở model nhỏ chuyển sang pro-v2.
 - Hai cỡ: **mini** (d=256, 8 lớp, 8 head x 32, FFN 512, ~4M tham số, giống cỡ ablation của Chessformer để so được với số của họ) và **pro-v2** (d=512, 10 lớp, 16 head x 32, FFN 1024, ~28M).
 - Test: tắt hết cờ thì chạy đúng; mỗi cờ khởi tạo 0 ra đúng kết quả bản gốc ở bước 0 (khi ý cho phép).
 
-**0b. Script train A/B** (`train_ab.py`, chưa có; dựa trên `train_t80.py`)
+**0b. Script train A/B** (`train_ab.py`, ĐÃ CÓ 16/12/2026: chỉ shard Leela, policy + WDL, bf16/fp16 tự chọn, chạy tiếp được; CHƯA đọc parquet golden / data đặc biệt; đường fp16 CHƯA chạy trên GPU; test `tests/test_train_ab.py` trên data giả)
 - Train từ đầu (không cần `--init-from`), đọc shard t80 + parquet golden (cho R, AL) + data đặc biệt (G, J, ngữ cảnh ván).
 - **fp16 + GradScaler**: `train_t80.py` đòi bf16, mà Kaggle T4 không có bf16. Kaggle T4 là nơi chạy chính (miễn phí).
 - Cùng seed, cùng thứ tự data giữa các bản => so theo cặp.
