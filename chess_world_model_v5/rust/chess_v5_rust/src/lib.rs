@@ -13,6 +13,7 @@ pub mod action;
 pub mod attack;
 pub mod concepts;
 pub mod minimal_pairs;
+pub mod search;
 pub mod see;
 pub mod step;
 pub mod syzygy_gen;
@@ -451,6 +452,7 @@ fn chess_v5_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(step_batch_positions, m)?)?;
     m.add_function(wrap_pyfunction!(probe_syzygy_batch, m)?)?;
     m.add_function(wrap_pyfunction!(mutate_minimal_pairs, m)?)?;
+    m.add_class::<search::PuctPoolV5>()?;
     Ok(())
 }
 

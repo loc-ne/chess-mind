@@ -150,6 +150,13 @@ class PUCTv5:
             self.amp = torch.bfloat16 if torch.cuda.get_device_capability(self.dev)[0] >= 8 else torch.float16
         self.vl_batch, self.c_puct, self.temp, self.q_init, self.fpu = vl_batch, c_puct, policy_temp, q_init, fpu
         self.cache: Dict[tuple, tuple] = {}
+        self.pool = None
+        try:
+            import chess_v5_rust
+            if hasattr(chess_v5_rust, "PuctPoolV5"):
+                self.pool = chess_v5_rust.PuctPoolV5(c_puct, fpu, q_init, vl_batch, 400_000, syzygy_path)
+        except ImportError:
+            pass
         self.tb, self.tb_max = None, 0
         if syzygy_path:
             import chess.syzygy
@@ -158,6 +165,66 @@ class PUCTv5:
 
     # ------------------------------------------------------------ model
     @torch.no_grad()
+    def _forward(self, bd, fl, ep, cast, chk, hist, rep, nhist, st: SearchStats):
+        """Mảng numpy (đã mã hóa) -> (out của model, ext Rust). Cập nhật t_rust / t_gpu (phần trước .cpu())."""
+        dev = self.dev
+        c1 = time.perf_counter()
+        ext = extract_all_batch(bd, fl, ep, max_moves=256, with_concepts=False, device=dev)
+        c2 = time.perf_counter()
+        st.t_rust += c2 - c1
+        t = lambda a, dt: torch.from_numpy(np.ascontiguousarray(a)).to(dev, dt)
+        uh = self.cfg.use_history
+        sq_cur, sq_hist, rule = build_features(
+            t(bd, torch.uint8), t(cast, torch.uint8), t(ep, torch.uint8), t(chk, torch.uint8),
+            hist_boards=t(hist, torch.uint8) if uh else None,
+            rep_bits=t(rep, torch.float32) if uh else None,
+            nhist=t(nhist, torch.long) if uh else None,
+        )
+        mr = self.cfg.use_move_reasoning
+        with torch.autocast(dev.type, dtype=self.amp, enabled=self.amp is not None):
+            out = self.model(
+                sq_cur, rule, sq_hist=sq_hist if uh else None,
+                atk_bits=ext.get("atk_bits") if self.cfg.use_attack_bias else None,
+                move_aid=ext["move_aid"] if mr else None, move_src=ext["move_src"] if mr else None,
+                move_dst=ext["move_dst"] if mr else None, move_mask=ext["move_mask"] if mr else None,
+                move_feats=ext["move_feats"] if mr else None,
+            )
+        return out, ext
+
+    @torch.no_grad()
+    def eval_jobs(self, d: dict, st: SearchStats):
+        """Lá từ PuctPoolV5.collect() -> (values (N,), priors (N,L), qinit (N,L) NaN = không có), numpy float32."""
+        c0 = time.perf_counter()
+        bd, fl, ep = d["board"], d["flags"], d["ep"]
+        cast = ((fl[:, None] >> np.arange(4, dtype=np.uint8)) & 1).astype(np.uint8)
+        chk = (fl >> 4) & 1
+        rep = ((d["rep"][:, None] >> np.arange(8, dtype=np.uint8)) & 1).astype(np.float32)
+        c1 = time.perf_counter()
+        st.t_enc += c1 - c0
+        r0 = st.t_rust
+        out, ext = self._forward(bd, fl, ep, cast, chk, d["hist"], rep, d["nhist"], st)
+        c2 = c1 + (st.t_rust - r0)              # gpu = từ sau Rust tới khi kết quả về CPU
+        dev = self.dev
+        aids = torch.from_numpy(d["aids"]).to(dev)
+        valid = aids >= 0
+        a = aids.clamp(min=0)
+        wdl = F.softmax(out["wdl_logits"].float(), -1)
+        v = wdl[:, 0] + 0.5 * wdl[:, 1]
+        lg = (out["policy_logits"].float().gather(1, a) / self.temp).masked_fill(~valid, -1e9)
+        p = F.softmax(lg, -1) * valid
+        if "q_wdl" in out:
+            qw = F.softmax(out["q_wdl"].float(), -1)
+            qv = qw[..., 0] + 0.5 * qw[..., 1]
+            B = qv.shape[0]
+            idx = torch.where(ext["move_mask"].bool(), ext["move_aid"].clamp(0, 1857), torch.full_like(ext["move_aid"], 1858))
+            qfull = torch.full((B, 1859), float("nan"), device=dev).scatter_(1, idx, qv)
+            q = qfull.gather(1, a)
+        else:
+            q = torch.full_like(p, float("nan"))
+        res = tuple(x.contiguous().cpu().numpy().astype(np.float32) for x in (v, p, q))
+        c3 = time.perf_counter()
+        st.t_gpu += c3 - c2
+        return res
     def evaluate(self, boards: List[chess.Board], enc: Optional[List[dict]] = None, st: Optional[SearchStats] = None):
         """Mỗi thế: (nước hợp lệ, prior, q_init từng nước [win prob của bên đi], v = W + 0.5D, mã hóa)."""
         st = st or SearchStats()
@@ -313,6 +380,8 @@ class PUCTv5:
             except (KeyError, IndexError, ValueError):
                 pass
 
+        if self.pool is not None:
+            return self._search_rust(board, movetime, nodes, t0, st)
         if len(self.cache) > 400_000:
             self.cache.clear()
         root = Node(*self.evaluate([board], st=st)[0])
@@ -404,3 +473,28 @@ class PUCTv5:
         seen.add(sk)
         pend.append((path, b.copy(stack=False), k))
         return None
+
+    def _search_rust(self, board: chess.Board, movetime: float, nodes: Optional[int], t0: float, st: SearchStats) -> SearchResult:
+        root = board.root()
+        self.pool.start([(root.fen(), [m.uci() for m in board.move_stack])], nodes)
+        deadline = t0 + movetime
+        while True:
+            c0 = time.perf_counter()
+            d = self.pool.collect()
+            st.t_tree += time.perf_counter() - c0
+            if d is None:
+                break
+            if d["board"].shape[0]:
+                v, p, q = self.eval_jobs(d, st)
+                c1 = time.perf_counter()
+                self.pool.apply(v, p, q)
+                st.t_tree += time.perf_counter() - c1
+                st.batches += 1
+            if nodes is None and time.time() >= deadline:
+                break
+        r = self.pool.results()[0]
+        for k in ("nodes", "gpu_evals", "cache_hits", "tb_hits", "max_depth"):
+            setattr(st, k, int(r[k]))
+        st.seconds = time.time() - t0
+        return SearchResult(chess.Move.from_uci(r["move"]), float(r["q"]), float(r["v_raw"]), dict(r["visits"]), list(r["pv"]),
+                            st, "search", chess.Move.from_uci(r["raw_move"]))
