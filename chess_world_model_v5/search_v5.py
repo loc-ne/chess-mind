@@ -118,6 +118,8 @@ class SearchStats:
     max_depth: int = 0
     seconds: float = 0.0
     trees: int = 1
+    reused: int = 0           # lượt thăm giữ lại từ cây của nước trước
+    early_stop: bool = False  # dừng trước hạn vì nước dẫn đầu không thể bị vượt
     t_tree: float = 0.0       # chọn nước, đi xuống cây, luật, backup (CPU)
     t_enc: float = 0.0        # mã hóa thế + sinh nước python-chess (CPU)
     t_rust: float = 0.0       # extract_all_batch (Rust, CPU) + chép lên GPU
@@ -128,7 +130,8 @@ class SearchStats:
     def timing(self) -> str:
         tot = max(self.seconds, 1e-9)
         parts = [("tree", self.t_tree), ("enc", self.t_enc), ("rust", self.t_rust), ("gpu", self.t_gpu), ("post", self.t_post)]
-        return (f"{self.nodes / tot:.0f} nodes/s, {self.gpu_evals / max(self.batches, 1):.0f} thế/batch | "
+        return (f"{self.nodes / tot:.0f} nodes/s, {self.gpu_evals / max(self.batches, 1):.0f} thế/batch, giữ lại {self.reused}"
+                + (", dừng sớm" if self.early_stop else "") + " | "
                 + " ".join(f"{k} {100 * v / tot:.0f}%" for k, v in parts))
 
 
@@ -230,6 +233,8 @@ class PUCTv5:
                 sq_cur, rule = pb(sq_cur), pb(rule)
                 sq_hist = pb(sq_hist) if sq_hist is not None else None
                 ext = {k: pb(v) for k, v in ext.items()}
+        if self.cuda_graphs:
+            torch.compiler.cudagraph_mark_step_begin()
         with torch.autocast(self.dev.type, dtype=self.amp, enabled=self.amp is not None):
             out = self.model(
                 sq_cur, rule, sq_hist=sq_hist if uh else None,
@@ -246,6 +251,11 @@ class PUCTv5:
     @torch.no_grad()
     def eval_jobs(self, d: dict, st: SearchStats):
         """Lá từ PuctPoolV5.collect() -> (values (N,), priors (N,L), qinit (N,L) NaN = không có), numpy float32."""
+        return self.finish(self.launch(d, st), st)
+
+    @torch.no_grad()
+    def launch(self, d: dict, st: SearchStats):
+        """Đưa lượt lá lên GPU (không chờ): trả tensor GPU (v, p, q). finish() mới chép về CPU."""
         c0 = time.perf_counter()
         bd, fl, ep = d["board"], d["flags"], d["ep"]
         cast = ((fl[:, None] >> np.arange(4, dtype=np.uint8)) & 1).astype(np.uint8)
@@ -273,9 +283,13 @@ class PUCTv5:
             q = qfull.gather(1, a)
         else:
             q = torch.full_like(p, float("nan"))
-        res = tuple(x.contiguous().cpu().numpy().astype(np.float32) for x in (v, p, q))
-        c3 = time.perf_counter()
-        st.t_gpu += c3 - c2
+        st.t_gpu += time.perf_counter() - c2
+        return v, p, q
+
+    def finish(self, h, st: SearchStats):
+        c = time.perf_counter()
+        res = tuple(x.contiguous().float().cpu().numpy() for x in h)
+        st.t_gpu += time.perf_counter() - c
         return res
 
     @torch.no_grad()
@@ -438,32 +452,57 @@ class PUCTv5:
                 out[i] = self._search_py(boards[i], movetime or 1.0, nodes, t0, SearchStats())
             return out
         st = SearchStats()
-        self.pool.start([(boards[i].root().fen(), [m.uci() for m in boards[i].move_stack]) for i in todo], nodes)
-        self._run_pool(t0 + movetime if movetime else None, st)
+        st.reused = self.pool.start([(boards[i].root().fen(), [m.uci() for m in boards[i].move_stack]) for i in todo], nodes)
+        self._run_pool(t0 + movetime if movetime else None, st, budget=nodes * len(todo) if nodes else None)
         sec = time.time() - t0
         for i, r in zip(todo, self.pool.results()):
             out[i] = self._result(r, sec, st, len(todo))
         return out
 
-    def _run_pool(self, deadline: Optional[float], st: SearchStats) -> None:
+    def _run_pool(self, deadline: Optional[float], st: SearchStats, budget: Optional[int] = None) -> None:
+        """Vòng search Rust. Hai lượt gối nhau: CPU gom lượt sau trong lúc GPU chấm lượt trước.
+        Dừng sớm khi nước dẫn đầu không thể bị vượt trong số lượt thăm còn lại (theo budget, hoặc ước theo tốc độ tới deadline)."""
+        pend = []
+        t_start, n0 = time.time(), self.pool.total_nodes()
+
+        def apply_oldest():
+            v, p, q = self.finish(pend.pop(0), st)
+            c = time.perf_counter()
+            self.pool.apply(v, p, q)
+            st.t_tree += time.perf_counter() - c
+            st.batches += 1
+
         while True:
             c0 = time.perf_counter()
             d = self.pool.collect()
             st.t_tree += time.perf_counter() - c0
             if d is None:
-                return
-            if d["board"].shape[0]:
-                v, p, q = self.eval_jobs(d, st)
-                c1 = time.perf_counter()
-                self.pool.apply(v, p, q)
-                st.t_tree += time.perf_counter() - c1
-                st.batches += 1
-            if deadline is not None and time.time() >= deadline:
-                return
+                break
+            h = self.launch(d, st) if d["board"].shape[0] else None
+            if pend:
+                apply_oldest()
+            if h is not None:
+                pend.append(h)
+            now = time.time()
+            if deadline is not None and now >= deadline:
+                break
+            done_n = self.pool.total_nodes()
+            if budget is not None:
+                rem = budget - done_n
+            elif deadline is not None:
+                rem = (done_n - n0) / max(now - t_start, 1e-3) * (deadline - now)
+            else:
+                rem = float("inf")
+            if done_n > 0 and self.pool.can_stop(rem):
+                st.early_stop = True
+                break
+        while pend:
+            apply_oldest()
 
     @staticmethod
     def _result(r: dict, sec: float, st: SearchStats, n_trees: int = 1) -> SearchResult:
-        s = SearchStats(**{k: getattr(st, k) for k in ("t_tree", "t_enc", "t_rust", "t_gpu", "t_post", "batches")})
+        s = SearchStats(**{k: getattr(st, k) for k in ("t_tree", "t_enc", "t_rust", "t_gpu", "t_post", "batches", "early_stop")})
+        s.reused = int(r.get("reused", 0))
         for k in ("nodes", "gpu_evals", "cache_hits", "tb_hits", "terminal_hits", "collisions", "depth_sum", "max_depth"):
             setattr(s, k, int(r[k]))
         s.seconds = sec
@@ -591,6 +630,6 @@ class PUCTv5:
         return None
 
     def _search_rust(self, board: chess.Board, movetime: float, nodes: Optional[int], t0: float, st: SearchStats) -> SearchResult:
-        self.pool.start([(board.root().fen(), [m.uci() for m in board.move_stack])], nodes)
-        self._run_pool(None if nodes is not None else t0 + movetime, st)
+        st.reused = self.pool.start([(board.root().fen(), [m.uci() for m in board.move_stack])], nodes)
+        self._run_pool(None if nodes is not None else t0 + movetime, st, budget=nodes)
         return self._result(self.pool.results()[0], time.time() - t0, st)

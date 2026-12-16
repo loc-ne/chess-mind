@@ -19,7 +19,7 @@ use shakmaty::uci::UciMove;
 use shakmaty::zobrist::{Zobrist64, ZobristHash};
 use shakmaty::{CastlingMode, Chess, Color, EnPassantMode, Move, MoveList, Position};
 use shakmaty_syzygy::{Tablebase, Wdl};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const SHARDS: usize = 64;
@@ -63,6 +63,7 @@ impl Cache {
     }
 }
 
+#[derive(Clone)]
 struct Node {
     first: u32,
     n_moves: u16,
@@ -129,6 +130,8 @@ struct Stats {
 }
 
 struct Tree {
+    fen: String,
+    ucis: Vec<String>,
     root_pos: Chess,
     history: Vec<u64>,  // hash các thế của ván, tính cả gốc
     h_abs: Vec<Abs>,    // tối đa 8 thế cuối của ván (tính cả gốc), cũ -> mới
@@ -143,7 +146,9 @@ struct Tree {
     e_child: Vec<u32>,
     budget: Option<u64>,
     stats: Stats,
-    jobs: Vec<Job>,
+    batches: VecDeque<Vec<Job>>, // lá chờ GPU theo lượt collect (tối đa 2 lượt cùng lúc: CPU gom lượt sau khi GPU chấm lượt trước)
+    root_sent: bool,
+    reused: u64, // số lượt thăm giữ lại từ cây của nước trước
     root_v_raw: f64,
     idle: u32,
     done: bool,
@@ -221,6 +226,8 @@ impl Tree {
         let h_rep: Vec<u8> = (k0..n).map(|i| repeated_in(&history[..=i], hmcs[i]) as u8).collect();
         let h = history[n - 1];
         let mut t = Tree {
+            fen: fen.to_string(),
+            ucis: ucis.to_vec(),
             root_pos: pos,
             history,
             h_abs,
@@ -235,7 +242,9 @@ impl Tree {
             e_child: Vec::new(),
             budget,
             stats: Stats::default(),
-            jobs: Vec::new(),
+            batches: VecDeque::new(),
+            root_sent: false,
+            reused: 0,
             root_v_raw: 0.5,
             idle: 0,
             done: false,
@@ -436,7 +445,7 @@ impl Tree {
         }
         // gốc là thế "1 nửa nước trước" của con đầu tiên: line chỉ chứa thế trong cây sau gốc
         let job = self.make_job(&pos, &line, legal, id, path, key, 0);
-        self.jobs.push(job);
+        self.batches.back_mut().expect("collect() mở lượt trước khi descend").push(job);
         Descend::New
     }
 
@@ -446,10 +455,15 @@ impl Tree {
     }
 
     fn collect(&mut self, prm: &Params) {
+        self.batches.push_back(Vec::new());
         if self.done {
             return;
         }
         if !self.nodes[0].expanded {
+            if self.root_sent {
+                return; // gốc đang chờ GPU ở lượt trước
+            }
+            self.root_sent = true;
             let legal = self.root_pos.legal_moves();
             let rep0 = *self.h_rep.last().unwrap();
             // gốc: thế trước nó đều thuộc lịch sử ván => line rỗng, và bỏ chính gốc khỏi h_abs
@@ -465,7 +479,7 @@ impl Tree {
                 j.rep |= self.h_rep[i] << k;
             }
             j.nhist = nh as u8;
-            self.jobs.push(j);
+            self.batches.back_mut().unwrap().push(j);
             return;
         }
         for _ in 0..64 {
@@ -493,10 +507,93 @@ impl Tree {
                     self.done = true;
                 }
             }
-            if self.done || !self.jobs.is_empty() {
+            if self.done || !self.batches.back().unwrap().is_empty() {
                 return;
             }
         }
+    }
+
+    /// Giữ lại cây: đi theo `extra` (các nửa nước đã đi từ gốc cũ) trong cây `old`; nhánh tới được và đã mở thì chép
+    /// cả nhánh (N, W, prior, q) làm cây của gốc mới. Trả số lượt thăm giữ lại (0 = không dùng lại được).
+    fn graft_from(&mut self, old: &Tree, extra: &[String]) -> u64 {
+        let mut node = 0usize;
+        for u in extra {
+            let nd = &old.nodes[node];
+            if !nd.expanded {
+                return 0;
+            }
+            let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+            let Some(e) = r.into_iter().find(|&e| move_uci(&old.e_move[e]) == *u) else { return 0 };
+            let c = old.e_child[e] as usize;
+            if c == 0 {
+                return 0;
+            }
+            node = c;
+        }
+        let rn = &old.nodes[node];
+        if !rn.expanded || rn.terminal || rn.hash != self.nodes[0].hash {
+            return 0;
+        }
+        self.nodes.clear();
+        self.e_move.clear();
+        self.e_p.clear();
+        self.e_q.clear();
+        self.e_n.clear();
+        self.e_w.clear();
+        self.e_child.clear();
+        self.nodes.push(rn.clone());
+        let mut q: VecDeque<(usize, usize)> = VecDeque::from([(node, 0usize)]);
+        while let Some((o, ni)) = q.pop_front() {
+            let on = &old.nodes[o];
+            let first = self.e_move.len() as u32;
+            for e in on.first as usize..on.first as usize + on.n_moves as usize {
+                self.e_move.push(old.e_move[e].clone());
+                self.e_p.push(old.e_p[e]);
+                self.e_q.push(old.e_q[e]);
+                self.e_n.push(old.e_n[e]);
+                self.e_w.push(old.e_w[e]);
+                let c = old.e_child[e] as usize;
+                let child = if c != 0 && !old.nodes[c].pending {
+                    let id = self.nodes.len();
+                    self.nodes.push(old.nodes[c].clone());
+                    q.push_back((c, id));
+                    id as u32
+                } else {
+                    0
+                };
+                self.e_child.push(child);
+            }
+            self.nodes[ni].first = first;
+        }
+        let r = 0..self.nodes[0].n_moves as usize;
+        let n: f64 = r.map(|i| self.e_n[self.nodes[0].first as usize + i]).sum();
+        self.root_sent = true;
+        self.root_v_raw = self.nodes[0].v;
+        self.reused = n as u64;
+        self.reused
+    }
+
+    /// Dừng sớm: nước nhiều lượt thăm nhất ở gốc không thể bị vượt dù `remaining` lượt thăm nữa đều dồn cho nước thứ hai.
+    fn unbeatable(&self, remaining: f64) -> bool {
+        let nd = &self.nodes[0];
+        if !nd.expanded {
+            return false; // gốc chưa được chấm
+        }
+        if nd.n_moves < 2 {
+            return true;
+        }
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let (mut a, mut b) = (0.0f64, 0.0f64);
+        for i in r {
+            let n = self.e_n[i];
+            if n > a {
+                b = a;
+                a = n;
+            } else if n > b {
+                b = n;
+            }
+        }
+        a - b > remaining
     }
 
     fn most_visited(&self) -> usize {
@@ -512,7 +609,7 @@ impl Tree {
     }
 
     fn apply(&mut self, values: &[f32], priors: &[f32], qinit: &[f32], l: usize, prm: &Params) {
-        for (k, j) in std::mem::take(&mut self.jobs).into_iter().enumerate() {
+        for (k, j) in self.batches.pop_front().unwrap_or_default().into_iter().enumerate() {
             let v = values[k];
             let n = j.moves.len();
             let p = &priors[k * l..k * l + n];
@@ -536,7 +633,7 @@ impl Tree {
 pub struct PuctPoolV5 {
     prm: Params,
     trees: Vec<Tree>,
-    counts: Vec<usize>,
+    counts: VecDeque<Vec<usize>>, // số lá mỗi cây của từng lượt đang chờ apply (cũ -> mới)
 }
 
 #[pymethods]
@@ -557,34 +654,77 @@ impl PuctPoolV5 {
         Ok(Self {
             prm: Params { c_puct, fpu, q_init, vl_batch: vl_batch.max(1), tb, tb_max, cache: Cache::new(cache_size) },
             trees: Vec::new(),
-            counts: Vec::new(),
+            counts: VecDeque::new(),
         })
     }
 
     /// positions: [(FEN đầu ván, [uci...])]. Thế cuối phải còn >= 2 nước hợp lệ.
-    #[pyo3(signature = (positions, nodes=None))]
-    fn start(&mut self, py: Python<'_>, positions: Vec<(String, Vec<String>)>, nodes: Option<u64>) -> PyResult<()> {
-        let r: Result<Vec<Tree>, String> =
-            py.allow_threads(|| positions.par_iter().map(|(f, m)| Tree::new(f, m, nodes)).collect());
+    /// reuse: ván nào là đi tiếp (tối đa 8 nửa nước) của một cây cũ thì giữ lại nhánh tương ứng. Trả tổng lượt thăm giữ lại.
+    #[pyo3(signature = (positions, nodes=None, reuse=true))]
+    fn start(&mut self, py: Python<'_>, positions: Vec<(String, Vec<String>)>, nodes: Option<u64>, reuse: bool) -> PyResult<u64> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("start() khi còn lượt chưa apply()"));
+        }
+        let old = std::mem::take(&mut self.trees);
+        let index: HashMap<(&str, &[String]), usize> =
+            old.iter().enumerate().map(|(i, t)| ((t.fen.as_str(), t.ucis.as_slice()), i)).collect();
+        let r: Result<Vec<Tree>, String> = py.allow_threads(|| {
+            positions
+                .par_iter()
+                .map(|(f, m)| {
+                    let mut t = Tree::new(f, m, nodes)?;
+                    if reuse {
+                        for d in 0..=m.len().min(8) {
+                            if let Some(&i) = index.get(&(f.as_str(), &m[..m.len() - d])) {
+                                t.graft_from(&old[i], &m[m.len() - d..]);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(t)
+                })
+                .collect()
+        });
         self.trees = r.map_err(PyValueError::new_err)?;
-        self.counts.clear();
-        Ok(())
+        Ok(self.trees.iter().map(|t| t.reused).sum())
+    }
+
+    /// Mọi cây đã xong, hoặc nước dẫn đầu của mọi cây không thể bị vượt trong `remaining` lượt thăm nữa.
+    fn can_stop(&self, remaining: f64) -> bool {
+        self.trees.iter().all(|t| t.done || t.unbeatable(remaining))
+    }
+
+    /// Tổng lá mới đã chấm (mọi cây) từ lần start() gần nhất.
+    fn total_nodes(&self) -> u64 {
+        self.trees.iter().map(|t| t.stats.nodes).sum()
+    }
+
+    /// Số lượt collect() đang chờ apply().
+    fn pending(&self) -> usize {
+        self.counts.len()
     }
 
     /// None = mọi cây xong. Ngược lại dict: board (N,64), flags (N,), ep (N,), hist (N,7,64), rep (N,) bit k = thế k nửa nước trước lặp,
     /// nhist (N,), aids (N,L) -1 = đệm. N có thể = 0: gọi lại.
     fn collect<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        if !self.counts.is_empty() {
-            return Err(PyRuntimeError::new_err("collect() khi chưa apply() lượt trước"));
+        if self.counts.len() >= 2 {
+            return Err(PyRuntimeError::new_err("collect(): đã có 2 lượt chờ apply()"));
         }
         let prm = &self.prm;
         let trees = &mut self.trees;
         py.allow_threads(|| trees.par_iter_mut().for_each(|t| t.collect(prm)));
-        let n: usize = self.trees.iter().map(|t| t.jobs.len()).sum();
-        if n == 0 && self.trees.iter().all(|t| t.done) {
-            return Ok(None);
+        let n: usize = self.trees.iter().map(|t| t.batches.back().map_or(0, |b| b.len())).sum();
+        if n == 0 {
+            // lượt rỗng: bỏ, không cần apply (lượt đang chờ trước đó vẫn giữ nguyên)
+            for t in self.trees.iter_mut() {
+                t.batches.pop_back();
+            }
+            if self.trees.iter().all(|t| t.done) {
+                return Ok(None);
+            }
         }
-        let jobs: Vec<&Job> = self.trees.iter().flat_map(|t| t.jobs.iter()).collect();
+        let jobs: Vec<&Job> = self.trees.iter().flat_map(|t| t.batches.back().into_iter().flatten()).collect();
+        let jobs: Vec<&Job> = if n == 0 { Vec::new() } else { jobs };
         let l = jobs.iter().map(|j| j.aids.len()).max().unwrap_or(1).max(1);
         let mut aids = Array2::<i64>::from_elem((n, l), -1);
         let mut board = Array2::<u8>::zeros((n, 64));
@@ -602,9 +742,8 @@ impl PuctPoolV5 {
         let ep: Array1<u8> = jobs.iter().map(|j| j.ep).collect();
         let rep: Array1<u8> = jobs.iter().map(|j| j.rep).collect();
         let nhist: Array1<u8> = jobs.iter().map(|j| j.nhist).collect();
-        self.counts = self.trees.iter().map(|t| t.jobs.len()).collect();
-        if n == 0 {
-            self.counts.clear();
+        if n > 0 {
+            self.counts.push_back(self.trees.iter().map(|t| t.batches.back().map_or(0, |b| b.len())).collect());
         }
         let d = PyDict::new_bound(py);
         d.set_item("aids", aids.into_pyarray_bound(py))?;
@@ -628,23 +767,21 @@ impl PuctPoolV5 {
         let v = values.as_slice()?;
         let p = priors.as_slice()?;
         let q = qinit.as_slice()?;
-        let total: usize = self.counts.iter().sum();
+        let Some(counts) = self.counts.front() else {
+            return Err(PyRuntimeError::new_err("apply() khi không có lượt nào chờ"));
+        };
+        let total: usize = counts.iter().sum();
         let l = priors.shape()[1];
         if v.len() != total || priors.shape()[0] != total || qinit.shape() != priors.shape() {
             return Err(PyValueError::new_err(format!("cần {total} thế, nhận {} / {:?} / {:?}", v.len(), priors.shape(), qinit.shape())));
         }
         let mut off = 0;
-        let offs: Vec<usize> = self.counts.iter().map(|c| { let o = off; off += c; o }).collect();
+        let offs: Vec<usize> = counts.iter().map(|c| { let o = off; off += c; o }).collect();
         let prm = &self.prm;
         let trees = &mut self.trees;
-        py.allow_threads(|| {
-            trees
-                .par_iter_mut()
-                .zip(offs)
-                .filter(|(t, _)| !t.jobs.is_empty())
-                .for_each(|(t, o)| t.apply(&v[o..], &p[o * l..], &q[o * l..], l, prm))
-        });
-        self.counts.clear();
+        // mọi cây bỏ lượt cũ nhất (cây không có lá ở lượt đó: lượt rỗng)
+        py.allow_threads(|| trees.par_iter_mut().zip(offs).for_each(|(t, o)| t.apply(&v[o..], &p[o * l..], &q[o * l..], l, prm)));
+        self.counts.pop_front();
         Ok(())
     }
 
@@ -676,14 +813,16 @@ impl PuctPoolV5 {
                 d.set_item("raw_move", move_uci(&t.e_move[raw]))?;
                 d.set_item("q", if t.e_n[best] > 0.0 { qn(best) } else { nd.v })?;
                 d.set_item("v_raw", t.root_v_raw)?;
+                d.set_item("reused", t.reused)?;
                 let visits = PyDict::new_bound(py);
                 for i in r.filter(|&i| t.e_n[i] > 0.0) {
                     visits.set_item(move_uci(&t.e_move[i]), t.e_n[i] as u64)?;
                 }
                 d.set_item("visits", visits)?;
-                let mut pv = Vec::new();
-                let mut cur = 0usize;
-                while pv.len() < 12 && t.nodes[cur].expanded {
+                // PV bắt đầu bằng đúng nước được chọn (bằng lượt thăm thì nước chọn theo q), sau đó theo lượt thăm
+                let mut pv = vec![move_uci(&t.e_move[best])];
+                let mut cur = t.e_child[best] as usize;
+                while cur != 0 && pv.len() < 12 && t.nodes[cur].expanded {
                     let nd = &t.nodes[cur];
                     let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
                     let mut b = r.start;
@@ -743,6 +882,12 @@ mod tests {
         }
         assert_eq!(j.hist[6], [0u8; 64]);
         assert_eq!(j.board, canon_of(&abs_board(leaf), leaf.turn()));
+    }
+
+    #[test]
+    fn unbeatable_needs_expanded_root() {
+        let t = Tree::new("4k3/8/8/3q4/8/8/8/3RK3 w - - 0 1", &[], None).unwrap();
+        assert!(!t.unbeatable(0.0));
     }
 
     #[test]
