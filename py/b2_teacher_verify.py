@@ -25,11 +25,9 @@ API_KEYS = [
     "AQ.Ab8RN6JhcI5irnK2txVBeiJ6IinNwtwlDzZy4Wwr-sgbAC5nNQ",
     "AQ.Ab8RN6JDulS4hsumidZRTOAhT-w1ynbIu2Y3JtgJ6PkKYK5OFw",
     "AQ.Ab8RN6KPe5z9NjqradrPyRcpgSNK_sruNqqWfmwKcLrZwzfFXw",
-    "AQ.Ab8RN6J0KkSWNUhByF0YOI6a860h_wnjACRBYrWVZ3FD89IEdA",
-    "AQ.Ab8RN6IJs15i6hezEtudZPAgBakM7DyW0Ur4c3LoD5M0SIOMbw",
-    "AQ.Ab8RN6LdH5RwolbqBds-pdbWek9zzBHq8LiFzecXxIkF-JZNug",
+    "AQ.Ab8RN6J--KgbSKOsL-NL-lyqQuDT5U2Lx1fXrw7LqGmkwQb2Zg",
 ]
-MODEL = "gemini-flash-lite-latest"
+MODEL = "gemini-3-flash-preview"
 
 SYSTEM_PROMPT = """Bạn là Đại Kiện Tướng và Huấn luyện viên Cờ vua chuyên nghiệp (ChessMind). Nhiệm vụ của bạn là viết câu trả lời phân tích thế cờ bằng tiếng Việt tự nhiên, sắc bén và chính xác tuyệt đối dựa DUY NHẤT vào dữ liệu sự thật (ground-truth) từ Stockfish 19 và bộ phân tích bàn cờ (shakmaty) được cung cấp trong JSON đầu vào.
 
