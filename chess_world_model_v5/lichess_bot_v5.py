@@ -27,8 +27,9 @@ class EngineV5:
         self.lock = threading.Lock()
         self.s = PUCTv5(args.ckpt, vl_batch=args.vl_batch, c_puct=args.c_puct, policy_temp=args.policy_temp,
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile)
-        self.search(chess.Board(), 1.0)  # làm nóng GPU (+ compile)
-        r = self.search(chess.Board(), 1.0)
+        lb.log("Làm nóng model" + (" (compile, vài phút)" if args.compile else ""))
+        self.s.warmup(log=lb.log)
+        self.s.search(chess.Board(), 1.0)
         import torch
         gpu = torch.cuda.get_device_name(self.s.dev) if self.s.dev.type == "cuda" else "cpu"
         lb.log(f"Model v5 sẵn sàng trên {gpu} ({self.s.amp}), vl_batch {self.s.vl_batch}")

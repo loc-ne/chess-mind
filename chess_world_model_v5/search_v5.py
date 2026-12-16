@@ -228,6 +228,25 @@ class PUCTv5:
         st.batches += 1
         return res
 
+    def warmup(self, log=print, max_rounds: int = 6) -> None:
+        """Chạy model với nhiều cỡ batch / số nước để torch.compile biên dịch xong TRƯỚC ván (tránh đứng 30 s giữa ván)."""
+        fens = [chess.STARTING_FEN,
+                "r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N1PN2/PP3PPP/R2QKB1R w KQ - 0 9",
+                "r3k2r/pppq1ppp/2npbn2/2b1p3/2B1P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 9",
+                "8/5k2/8/3K4/8/8/4P3/8 w - - 0 1",
+                "1k6/8/8/8/3Q4/8/8/4K2R w K - 0 1"]
+        sizes = sorted({1, 2, 5, 13, 31, self.vl_batch // 2 + 3, self.vl_batch})
+        for r in range(max_rounds):
+            t, worst = time.time(), 0.0
+            for n in sizes:
+                bs = [chess.Board(fens[(i + n) % len(fens)]) for i in range(n)]
+                c = time.time()
+                self.evaluate(bs)
+                worst = max(worst, time.time() - c)
+            log(f"  làm nóng lượt {r + 1}: {time.time() - t:.1f}s (lần gọi chậm nhất {worst:.2f}s)")
+            if worst < 0.5:
+                return
+
     # ------------------------------------------------------------ luật
     def _terminal(self, b: chess.Board) -> Optional[float]:
         if b.is_checkmate():
