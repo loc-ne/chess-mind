@@ -18,7 +18,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from chess_v5.action_space import uci_to_action_id  # noqa: E402
+from chess_v5.action_space import MOVE_TO_ACTION_ID  # noqa: E402
 from chess_v5.chess_ops import extract_all_batch  # noqa: E402
 from chess_v5.config import V5Config  # noqa: E402
 from chess_v5.features import build_features  # noqa: E402
@@ -35,7 +35,7 @@ def _canon(b: chess.Board, stm: bool) -> np.ndarray:
     return arr
 
 
-def encode_board(board: chess.Board) -> dict:
+def encode_board(board: chess.Board, with_history: bool = True) -> dict:
     stm = board.turn
     cast = np.array([
         board.has_kingside_castling_rights(stm), board.has_queenside_castling_rights(stm),
@@ -48,8 +48,8 @@ def encode_board(board: chess.Board) -> dict:
     # Lịch sử 7 nửa nước (kiểu Leela: mọi thế cũ đều nhìn theo bên đi HIỆN TẠI), bit lặp lại cho 8 thế.
     hist = np.zeros((7, 64), dtype=np.uint8)
     rep = np.zeros(8, dtype=np.float32)
-    rep[0] = float(board.is_repetition(2))
-    nhist = min(len(board.move_stack), 7)
+    rep[0] = float(board.is_repetition(2)) if with_history else 0.0
+    nhist = min(len(board.move_stack), 7) if with_history else 0
     if nhist:
         b = board.copy()
         for k in range(1, nhist + 1):
@@ -60,12 +60,36 @@ def encode_board(board: chess.Board) -> dict:
             "hist": hist, "rep": rep, "nhist": nhist}
 
 
+_FLIP_CODE = np.array([0, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6], dtype=np.uint8)
+_PROMO = {None: 0, chess.QUEEN: 0, chess.KNIGHT: 1, chess.BISHOP: 2, chess.ROOK: 3}
+
+
+def _flip(a: np.ndarray) -> np.ndarray:
+    """Đổi góc nhìn sang bên kia: lật dọc + đổi quân mình/đối thủ."""
+    return _FLIP_CODE[a.reshape(-1, 8, 8)[:, ::-1].reshape(a.shape)]
+
+
+def encode_child(parent: dict, b: chess.Board) -> dict:
+    """Mã hóa thế `b` (đi 1 nước từ thế cha) từ mã hóa của cha, không cần lịch sử ván.
+    Lá không phải điểm kết thúc thì chưa lặp lại (lặp = hòa, đã xử lý trước) => rep[0] = 0."""
+    e = encode_board(b, with_history=False)
+    e["hist"] = _flip(np.concatenate([parent["board"][None], parent["hist"][:6]], 0))
+    e["rep"] = np.concatenate([[0.0], parent["rep"][:7]]).astype(np.float32)
+    e["nhist"] = min(parent["nhist"] + 1, 7)
+    return e
+
+
+def move_aids(moves: List[chess.Move], black: bool) -> np.ndarray:
+    x = 56 if black else 0
+    return np.array([MOVE_TO_ACTION_ID[(m.from_square ^ x, m.to_square ^ x, _PROMO[m.promotion])] for m in moves], dtype=np.int64)
+
+
 # ---------------------------------------------------------------- cây
 class Node:
-    __slots__ = ("moves", "P", "N", "W", "Qi", "children", "v")
+    __slots__ = ("moves", "P", "N", "W", "Qi", "children", "v", "enc")
 
-    def __init__(self, moves: List[chess.Move], P: np.ndarray, Qi: np.ndarray, v: float):
-        self.moves, self.P, self.Qi, self.v = moves, P, Qi, v
+    def __init__(self, moves: List[chess.Move], P: np.ndarray, Qi: np.ndarray, v: float, enc: dict):
+        self.moves, self.P, self.Qi, self.v, self.enc = moves, P, Qi, v, enc
         self.N = np.zeros(len(moves), dtype=np.float64)
         self.W = np.zeros(len(moves), dtype=np.float64)
         self.children: Dict[int, "Node"] = {}
@@ -79,6 +103,18 @@ class SearchStats:
     tb_hits: int = 0
     max_depth: int = 0
     seconds: float = 0.0
+    t_tree: float = 0.0       # chọn nước, đi xuống cây, luật, backup (CPU)
+    t_enc: float = 0.0        # mã hóa thế + sinh nước python-chess (CPU)
+    t_rust: float = 0.0       # extract_all_batch (Rust, CPU) + chép lên GPU
+    t_gpu: float = 0.0        # forward model (đã đồng bộ GPU) + chép kết quả về
+    t_post: float = 0.0       # ghép prior / q_wdl theo nước (CPU)
+    batches: int = 0
+
+    def timing(self) -> str:
+        tot = max(self.seconds, 1e-9)
+        parts = [("tree", self.t_tree), ("enc", self.t_enc), ("rust", self.t_rust), ("gpu", self.t_gpu), ("post", self.t_post)]
+        return (f"{self.nodes / tot:.0f} nodes/s, {self.gpu_evals / max(self.batches, 1):.0f} thế/batch | "
+                + " ".join(f"{k} {100 * v / tot:.0f}%" for k, v in parts))
 
 
 @dataclass
@@ -121,9 +157,16 @@ class PUCTv5:
 
     # ------------------------------------------------------------ model
     @torch.no_grad()
-    def evaluate(self, boards: List[chess.Board]) -> List[Tuple[List[chess.Move], np.ndarray, np.ndarray, float]]:
-        """Mỗi thế: (nước hợp lệ, prior, q_init từng nước [win prob của bên đi], v = W + 0.5D)."""
-        enc = [encode_board(b) for b in boards]
+    def evaluate(self, boards: List[chess.Board], enc: Optional[List[dict]] = None, st: Optional[SearchStats] = None):
+        """Mỗi thế: (nước hợp lệ, prior, q_init từng nước [win prob của bên đi], v = W + 0.5D, mã hóa)."""
+        st = st or SearchStats()
+        c0 = time.perf_counter()
+        if enc is None:
+            enc = [encode_board(b) for b in boards]
+        legal = [list(b.legal_moves) for b in boards]
+        aids_l = [move_aids(mv, b.turn == chess.BLACK) for mv, b in zip(legal, boards)]
+        c1 = time.perf_counter()
+        st.t_enc += c1 - c0
         dev = self.dev
         bd = np.stack([e["board"] for e in enc])
         fl = np.array([e["flags"] for e in enc], dtype=np.uint8)
@@ -135,6 +178,8 @@ class PUCTv5:
         if M and bool(msk[:, :M].sum() == msk.sum()):
             for k in ("move_aid", "move_src", "move_dst", "move_mask", "move_feats"):
                 ext[k] = ext[k][:, :M]
+        c2 = time.perf_counter()
+        st.t_rust += c2 - c1
         t = lambda a, dt: torch.from_numpy(np.ascontiguousarray(a)).to(dev, dt)
         sq_cur, sq_hist, rule = build_features(
             t(bd, torch.uint8), t(np.stack([e["cast"] for e in enc]), torch.uint8), t(ep, torch.uint8),
@@ -160,12 +205,12 @@ class PUCTv5:
             qv = (qw[..., 0] + 0.5 * qw[..., 1]).cpu().numpy()
             maid = ext["move_aid"].cpu().numpy()
             mm = ext["move_mask"].bool().cpu().numpy()
+        c3 = time.perf_counter()
+        st.t_gpu += c3 - c2
 
         res = []
         for i, b in enumerate(boards):
-            moves = list(b.legal_moves)
-            black = b.turn == chess.BLACK
-            aids = np.array([uci_to_action_id(m.uci(), is_black_turn=black) for m in moves], dtype=np.int64)
+            moves, aids = legal[i], aids_l[i]
             lg = logits[i, aids] / self.temp
             p = np.exp(lg - lg.max())
             p /= p.sum()
@@ -177,7 +222,9 @@ class PUCTv5:
                     j = pos.get(int(a))
                     if j is not None:
                         qi[k] = qv[i, j]
-            res.append((moves, p, qi, v))
+            res.append((moves, p, qi, v, enc[i]))
+        st.t_post += time.perf_counter() - c3
+        st.batches += 1
         return res
 
     # ------------------------------------------------------------ luật
@@ -248,19 +295,20 @@ class PUCTv5:
 
         if len(self.cache) > 400_000:
             self.cache.clear()
-        root = Node(*self.evaluate([board])[0])
+        root = Node(*self.evaluate([board], st=st)[0])
         root_v = root.v
         st.gpu_evals += 1
         deadline = t0 + movetime
+        b = board.copy()                                   # bàn làm việc: push/pop, không copy cả ván mỗi lần
         while True:
             if nodes is not None and root.N.sum() >= nodes:
                 break
             if nodes is None and time.time() >= deadline:
                 break
-            pend: List[Tuple[List[Tuple[Node, int]], chess.Board]] = []
+            c0 = time.perf_counter()
+            pend: List[Tuple[List[Tuple[Node, int]], chess.Board, Optional[tuple]]] = []
             seen = set()
             for _ in range(self.vl_batch):
-                b = board.copy()
                 node, path = root, []
                 while True:
                     i = self._select(node)
@@ -272,44 +320,30 @@ class PUCTv5:
                         break
                     node = ch
                 st.max_depth = max(st.max_depth, len(path))
-                val = self._terminal(b)
-                if val is None:
-                    val = self._tb(b)
-                    if val is not None:
-                        st.tb_hits += 1
-                if val is not None:
-                    self._backup(path, val)
-                    st.nodes += 1
-                    continue
-                k = self._key(b)
-                if k is not None and k in self.cache:
-                    o = self.cache[k]
-                    path[-1][0].children[path[-1][1]] = Node(*o)
-                    self._backup(path, o[3])
-                    st.nodes += 1
-                    st.cache_hits += 1
-                    continue
-                sk = k if k is not None else b.fen()
-                if sk in seen:                             # đụng lá đang chờ: bỏ, trả virtual loss
-                    for nd, j in path:
-                        nd.N[j] -= 1.0
-                    continue
-                seen.add(sk)
-                pend.append((path, b))
+                try:
+                    self._leaf(b, path, pend, seen, st)
+                finally:
+                    for _ in path:
+                        b.pop()
                 if nodes is not None and root.N.sum() >= nodes:
                     break
+            c1 = time.perf_counter()
+            st.t_tree += c1 - c0
             if pend:
-                outs = self.evaluate([b for _, b in pend])
+                encs = [encode_child(p[-1][0].enc, lb) for p, lb, _ in pend]
+                st.t_enc += time.perf_counter() - c1
+                outs = self.evaluate([lb for _, lb, _ in pend], encs, st)
+                c2 = time.perf_counter()
                 st.gpu_evals += len(pend)
-                for (path, b), o in zip(pend, outs):
-                    k = self._key(b)
+                for (path, _, k), o in zip(pend, outs):
                     if k is not None:
-                        self.cache[k] = o
+                        self.cache[k] = o[:4]
                     nd, i = path[-1]
                     if i not in nd.children:
                         nd.children[i] = Node(*o)
                     self._backup(path, o[3])
                     st.nodes += 1
+                st.t_tree += time.perf_counter() - c2
 
         best = int(np.argmax(root.N + 1e-6 * root.P))
         pv, n = [root.moves[best].uci()], root.children.get(best)
@@ -321,3 +355,32 @@ class PUCTv5:
         q = float(root.W[best] / max(root.N[best], 1.0))
         return SearchResult(root.moves[best], q, root_v, {m.uci(): int(c) for m, c in zip(root.moves, root.N) if c},
                             pv, st, "search", root.moves[int(np.argmax(root.P))])
+
+    def _leaf(self, b: chess.Board, path, pend, seen, st: SearchStats):
+        """Xử lý lá vừa tới (b đang ở lá): luật/tablebase/cache thì backup ngay, còn lại đưa vào hàng chờ GPU."""
+        val = self._terminal(b)
+        if val is None:
+            val = self._tb(b)
+            if val is not None:
+                st.tb_hits += 1
+        if val is not None:
+            self._backup(path, val)
+            st.nodes += 1
+            return None
+        k = self._key(b)
+        if k is not None and k in self.cache:
+            nd, i = path[-1]
+            o = self.cache[k]
+            nd.children[i] = Node(*o, encode_child(nd.enc, b))
+            self._backup(path, o[3])
+            st.nodes += 1
+            st.cache_hits += 1
+            return None
+        sk = k if k is not None else b.fen()
+        if sk in seen:                             # đụng lá đang chờ: bỏ, trả virtual loss
+            for nd, j in path:
+                nd.N[j] -= 1.0
+            return None
+        seen.add(sk)
+        pend.append((path, b.copy(stack=False), k))
+        return None

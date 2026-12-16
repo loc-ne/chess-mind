@@ -29,12 +29,15 @@ class EngineV5:
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile)
         self.search(chess.Board(), 1.0)  # làm nóng GPU (+ compile)
         r = self.search(chess.Board(), 1.0)
-        lb.log(f"Model v5 sẵn sàng trên {self.s.dev} ({self.s.amp}) | {r.stats.nodes / max(r.stats.seconds, 1e-6):.0f} nodes/s")
+        lb.log(f"Model v5 sẵn sàng trên {self.s.dev} ({self.s.amp}), vl_batch {self.s.vl_batch}")
 
     def search(self, board: chess.Board, seconds: float):
         t = time.time()
         with self.lock:
-            return self.s.search(board, movetime=max(0.03, seconds - (time.time() - t)))
+            r = self.s.search(board, movetime=max(0.03, seconds - (time.time() - t)))
+        if r.source == "search":
+            lb.log(f"    search: {r.stats.timing()}")
+        return r
 
 
 if __name__ == "__main__":
