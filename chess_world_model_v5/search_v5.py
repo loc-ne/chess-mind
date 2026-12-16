@@ -454,7 +454,7 @@ class PUCTv5:
 
     # ------------------------------------------------------------ search
     def search(self, board: chess.Board, movetime: float = 1.0, nodes: Optional[int] = None, hard: Optional[float] = None,
-               prev_q: Optional[float] = None, ponder: bool = False) -> SearchResult:
+               prev_q: Optional[float] = None, ponder: bool = False, min_time: float = 0.0) -> SearchResult:
         """movetime = hạn mềm (giây). hard > movetime: quá hạn mềm mà search chưa ổn định (nước nhiều lượt thăm nhất khác
         nước q cao nhất, hoặc q tụt > 0.04 so với prev_q của nước trước) thì nghĩ tiếp tới hard.
         ponder: nghĩ trong giờ đối thủ: không dừng sớm, chạy tới khi self.stop được đặt (hoặc hết movetime / nodes)."""
@@ -466,7 +466,8 @@ class PUCTv5:
         if self.pool is not None:
             st.reused = self.pool.start([(board.root().fen(), [m.uci() for m in board.move_stack])], nodes)
             self._run_pool(None if nodes is not None and not ponder else t0 + movetime, st, budget=nodes,
-                           hard=t0 + hard if hard and hard > movetime else None, prev_q=prev_q, early=not ponder)
+                           hard=t0 + hard if hard and hard > movetime else None, prev_q=prev_q, early=not ponder,
+                           no_stop_before=t0 + min_time)
             return self._result(self.pool.results()[0], time.time() - t0, st)
         return self._search_py(board, movetime, nodes, t0, st)
 
@@ -501,7 +502,8 @@ class PUCTv5:
         return best != best_q or (prev_q is not None and q < prev_q - 0.04)
 
     def _run_pool(self, deadline: Optional[float], st: SearchStats, budget: Optional[int] = None,
-                  hard: Optional[float] = None, prev_q: Optional[float] = None, early: bool = True) -> None:
+                  hard: Optional[float] = None, prev_q: Optional[float] = None, early: bool = True,
+                  no_stop_before: float = 0.0) -> None:
         """Vòng search Rust. Hai lượt gối nhau: CPU gom lượt sau trong lúc GPU chấm lượt trước.
         Dừng sớm khi nước dẫn đầu không thể bị vượt trong số lượt thăm còn lại (theo budget, hoặc ước theo tốc độ tới deadline)."""
         pend = []
@@ -541,7 +543,7 @@ class PUCTv5:
                 rem = (done_n - n0) / max(now - t_start, 1e-3) * (end - now)
             else:
                 rem = float("inf")
-            if early and done_n > 0 and self.pool.can_stop(rem):
+            if early and done_n > 0 and now >= no_stop_before and self.pool.can_stop(rem):
                 st.early_stop = True
                 break
         while pend:

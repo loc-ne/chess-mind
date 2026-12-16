@@ -107,7 +107,9 @@ class EngineV5:
             hard = hard if hard > soft else None
         prev_q = self.last[1] if self.last is not None and board.ply() == self.last[0] + 2 else None
         with self.lock:
-            r = self.s.search(board, movetime=soft, hard=hard, prev_q=prev_q)
+            # từ nước 8: không dừng sớm trước min_frac x hạn mềm (kể cả khi ponder đoán trúng) => cây sâu hơn, dùng hết giờ
+            min_t = self.args.min_frac * soft if board.ply() >= 14 else 0.0
+            r = self.s.search(board, movetime=soft, hard=hard, prev_q=prev_q, min_time=min_t)
         if r.source == "search":
             lb.log(f"    search: {r.stats.timing()} | {r.stats.seconds:.1f}s (mềm {soft:.1f}"
                    + (f", cứng {hard:.1f}" if hard else "") + ")"
@@ -128,6 +130,7 @@ if __name__ == "__main__":
         self.add_argument("--cuda-graphs", action="store_true", help="torch.compile + CUDA graphs (nhanh nhất với batch nhỏ)")
         self.add_argument("--no-ponder", dest="ponder", action="store_false", help="Không nghĩ trong giờ của đối thủ")
         self.add_argument("--hard-mult", type=float, default=2.5, help="Hạn cứng = hệ số x hạn mềm (khi search chưa ổn định)")
+        self.add_argument("--min-frac", type=float, default=0.4, help="Từ nước 8, không dừng sớm trước phần này của hạn mềm")
         self.add_argument("--hard-frac", type=float, default=0.2, help="Hạn cứng không quá phần này của đồng hồ còn lại")
         return _orig(self, *a, **k)
 
