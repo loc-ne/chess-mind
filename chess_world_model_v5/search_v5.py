@@ -163,18 +163,18 @@ class PUCTv5:
             raise RuntimeError(f"checkpoint không khớp model: thiếu {bad[:5]}, thừa {list(unexpected)[:5]}")
         self.model = m.to(self.dev).eval()
         # Độn batch / số nước lên vài cỡ cố định khi compile: ít lần biên dịch lại, và CUDA graphs ghi được mỗi cỡ một lần.
+        # Hằng số GPU mà model tạo lười (features._dev_tensor, vd bit_shifts_8 trong unpack_atk_bits_gpu) phải có sẵn
+        # TRƯỚC khi compile: tạo bên trong CUDA graph thì vùng nhớ của nó bị lần chạy sau ghi đè.
+        from chess_v5.features import unpack_atk_bits_gpu
+        unpack_atk_bits_gpu(torch.zeros((1, 7, 64), dtype=torch.int64, device=self.dev))
         self.cuda_graphs = bool(cuda_graphs) and self.dev.type == "cuda"
         self.pad = bool(compile_model) or self.cuda_graphs
         self._min_m = 0  # làm nóng: ép số cột nước tối thiểu để ghi graph cho mọi cỡ M
+        self.graphs: Dict[tuple, tuple] = {}
         if self.cuda_graphs:
-            # reduce-overhead = CUDA graphs: mỗi cỡ (batch, số nước) ghi một graph, chạy lại bằng một lệnh thay cho hàng trăm kernel
-            # dynamic=True: biên dịch một lần cho mọi cỡ; mỗi cỡ mới chỉ ghi thêm một graph (nhanh), không biên dịch lại
-            try:
-                import torch._inductor.config as ic
-                ic.triton.cudagraph_dynamic_shape_warn_limit = None
-            except (ImportError, AttributeError):
-                pass
-            self.model = torch.compile(self.model, mode="reduce-overhead", dynamic=True)
+            # CUDA graphs tự ghi trên model thường (không qua torch.compile, không cần Triton): mỗi cỡ (batch, số nước) một graph,
+            # chạy lại bằng một lệnh thay cho hàng trăm kernel nhỏ. Mọi graph dùng chung một vùng nhớ (chạy lần lượt).
+            self.graph_pool = torch.cuda.graph_pool_handle()
         elif compile_model:
             self.model = torch.compile(self.model, dynamic=True)
         self.amp = None
@@ -216,6 +216,35 @@ class PUCTv5:
         )
         return self._run_model(sq_cur, sq_hist, rule, ext)
 
+    def _eager(self, inp: dict) -> dict:
+        with torch.autocast(self.dev.type, dtype=self.amp, enabled=self.amp is not None):
+            return self.model(**inp)
+
+    def _graph_run(self, inp: dict) -> dict:
+        """Chạy model qua CUDA graph của đúng cỡ đầu vào (ghi lần đầu gặp cỡ đó). Kết quả nằm trong bộ nhớ của graph:
+        lần chạy sau ghi đè, nên phải dùng (hoặc tính tiếp ra tensor khác) trước lần chạy kế."""
+        key = tuple((k, tuple(v.shape)) for k, v in inp.items() if v is not None)
+        g = self.graphs.get(key)
+        if g is None:
+            static = {k: (v.clone() if v is not None else None) for k, v in inp.items()}
+            side = torch.cuda.Stream(self.dev)
+            side.wait_stream(torch.cuda.current_stream(self.dev))
+            with torch.cuda.stream(side):  # chạy thử trên stream phụ trước khi ghi (theo hướng dẫn của PyTorch)
+                for _ in range(2):
+                    self._eager(static)
+            torch.cuda.current_stream(self.dev).wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self.graph_pool):
+                out = self._eager(static)
+            g = (graph, static, out)
+            self.graphs[key] = g
+        graph, static, out = g
+        for k, v in inp.items():
+            if v is not None:
+                static[k].copy_(v)
+        graph.replay()
+        return out
+
     def _run_model(self, sq_cur, sq_hist, rule, ext):
         """Gọi model; khi self.pad thì độn batch (lặp hàng đầu) và số nước (nước rỗng, mask = False) lên cỡ cố định,
         rồi cắt kết quả về đúng số thế thật. ext trả về đã cắt về số thế thật (cột nước có thể còn đệm, mask = False)."""
@@ -236,16 +265,11 @@ class PUCTv5:
                 sq_cur, rule = pb(sq_cur), pb(rule)
                 sq_hist = pb(sq_hist) if sq_hist is not None else None
                 ext = {k: pb(v) for k, v in ext.items()}
-        if self.cuda_graphs:
-            torch.compiler.cudagraph_mark_step_begin()
-        with torch.autocast(self.dev.type, dtype=self.amp, enabled=self.amp is not None):
-            out = self.model(
-                sq_cur, rule, sq_hist=sq_hist if uh else None,
-                atk_bits=ext.get("atk_bits") if self.cfg.use_attack_bias else None,
-                move_aid=ext["move_aid"] if mr else None, move_src=ext["move_src"] if mr else None,
-                move_dst=ext["move_dst"] if mr else None, move_mask=ext["move_mask"] if mr else None,
-                move_feats=ext["move_feats"] if mr else None,
-            )
+        inp = {"sq_cur": sq_cur, "rule_feats": rule, "sq_hist": sq_hist if uh else None,
+               "atk_bits": ext.get("atk_bits") if self.cfg.use_attack_bias else None}
+        for k in mv_keys:
+            inp[k] = ext[k] if mr else None
+        out = self._graph_run(inp) if self.cuda_graphs else self._eager(inp)
         if self.pad and out["wdl_logits"].shape[0] > n:
             out = {k: v[:n] for k, v in out.items()}
             ext = {k: v[:n] for k, v in ext.items()}
