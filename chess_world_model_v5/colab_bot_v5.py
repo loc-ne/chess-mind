@@ -8,7 +8,7 @@ import glob, os, shutil, subprocess, sys
 TC = globals().get("TC", "60+1,180+0,180+2")
 HOURS = globals().get("HOURS", 2)
 Q_INIT = globals().get("Q_INIT", 0.5)       # 0 = FPU kiểu cũ, 1 = tin hẳn q_wdl cho nước chưa thăm
-COMPILE = globals().get("COMPILE", "graphs")  # "graphs": compile + CUDA graphs (nhanh nhất) | True: chỉ compile | False: không
+COMPILE = globals().get("COMPILE", True)  # True: torch.compile (nhanh nhất trên T4, ~2x) | "graphs": CUDA graphs tự ghi | False: không
 VL_BATCH = globals().get("VL_BATCH", 64)    # số lá chấm cùng một lần trên GPU
 PONDER = globals().get("PONDER", True)      # nghĩ trong giờ của đối thủ (cây được giữ lại cho nước sau)
 HARD_MULT = globals().get("HARD_MULT", 2.5)  # search chưa ổn định: nghĩ tới hệ số này x thời gian dự định
