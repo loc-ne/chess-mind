@@ -38,6 +38,9 @@ def speed_of(limit: int, inc: int) -> str:
     return "bullet" if t < 180 else "blitz" if t < 480 else "rapid" if t < 1500 else "classical"
 
 
+OPP_CLOCK = {"t": None}   # đồng hồ đối thủ lúc mình đang tính (move() ghi vào)
+
+
 def think_time(clock: float, inc: float, ply: int, max_think: float, lag: float = 0.3) -> float:
     """Số giây nghĩ cho một nước: chia đồng hồ cho số nước còn lại dự kiến, cộng phần lớn giây cộng thêm, chừa độ trễ mạng."""
     if inc < 1:  # không có giây cộng: mọi nước đều mất thêm độ trễ, phải để dành cho cả ván dài
@@ -373,6 +376,7 @@ class Bot:
             return
         ms = lambda k: state[k] / 1000.0
         me, inc = (ms("wtime"), ms("winc")) if white else (ms("btime"), ms("binc"))
+        OPP_CLOCK["t"] = ms("btime") if white else ms("wtime")   # cho bot v5: dư giờ hơn đối thủ thì nghĩ lâu hơn
         t = think_time(me, inc, board.ply(), self.args.max_think, self.lag)
         r = self.engine.search(board, max(0.03, t / max(1, len(self.games))))  # lỡ có nhiều ván thì chia nhau thời gian
         if state.get("bdraw" if white else "wdraw") and r.root_q <= 0.5:

@@ -38,10 +38,15 @@ def _think_time(clock: float, inc: float, ply: int, max_think: float, lag: float
     search chưa ổn định) tính ở EngineV5.search."""
     CLOCK.update(clock=clock, inc=inc, lag=lag)
     move_no = ply // 2 + 1
-    left = max(18.0, 40.0 - 0.4 * move_no)
+    # trước đây giả định ~40 nước còn lại (tối thiểu 18) và trần 12% đồng hồ: bullet cuối ván bot còn 40s, đối thủ 8s => phí giờ
+    left = max(12.0, 30.0 - 0.35 * move_no)
     phase = 0.6 if move_no <= 6 else 0.9 if move_no <= 10 else 1.35 if move_no <= 35 else 1.0
     t = (clock / left + 0.8 * inc) * phase - lag
-    return max(0.05, min(t, max_think, 0.12 * clock, clock - 1.5 - 3 * lag))
+    # dư giờ hơn đối thủ: nghĩ lâu hơn (tối đa x2), vì đối thủ hết giờ trước thì giờ dư của mình vô ích
+    opp = lb.OPP_CLOCK.get("t")
+    if opp is not None and opp > 0 and clock > 1.2 * opp:
+        t *= min(2.0, 1.0 + 0.5 * (clock / opp - 1.0))
+    return max(0.05, min(t, max_think, 0.15 * clock, clock - 1.5 - 3 * lag))
 
 
 class EngineV5:
@@ -144,7 +149,7 @@ if __name__ == "__main__":
         self.add_argument("--cuda-graphs", action="store_true", help="torch.compile + CUDA graphs (nhanh nhất với batch nhỏ)")
         self.add_argument("--no-ponder", dest="ponder", action="store_false", help="Không nghĩ trong giờ của đối thủ")
         self.add_argument("--hard-mult", type=float, default=2.5, help="Hạn cứng = hệ số x hạn mềm (khi search chưa ổn định)")
-        self.add_argument("--min-frac", type=float, default=0.4, help="Từ nước 8, không dừng sớm trước phần này của hạn mềm")
+        self.add_argument("--min-frac", type=float, default=0.7, help="Từ nước 8, không dừng sớm trước phần này của hạn mềm")
         self.add_argument("--contempt", type=float, default=0.1,
                           help="Hòa kém hơn bao nhiêu với bot (0.1: hòa = 0.4 thay vì 0.5; là mức SÀN với mọi đối thủ. 0.2+ làm bot thí quân ẩu) => tránh đổi quân hòa nhạt")
         self.add_argument("--no-contempt-auto", dest="contempt_auto", action="store_false",
