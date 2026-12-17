@@ -249,6 +249,9 @@ class Bot:
             reason = "onlyBot"
         elif self.games or self.stop:
             reason = "later"
+        elif (self.args.decline_below is not None and isinstance(who.get("rating"), int)
+              and who["rating"] < self.rating() - self.args.decline_below):
+            reason = "generic"   # đối thủ yếu hơn quá nhiều: để dành lượt cho bot mạnh
         if reason:
             self.api.call("POST", f"/api/challenge/{ch['id']}/decline", {"reason": reason})
             return
@@ -281,16 +284,23 @@ class Bot:
                     continue
                 perf = b.get("perfs", {}).get(self.speed, {})
                 r = perf.get("rating", 0)
-                if perf.get("games", 0) >= 20 and abs(r - mine) <= self.args.range and self.avoid.get(b["id"], 0) < now:
+                lo = mine - (self.args.range_down if self.args.range_down is not None else self.args.range)
+                hi = mine + (self.args.range_up if self.args.range_up is not None else self.args.range)
+                if perf.get("games", 0) >= 20 and lo <= r <= hi and self.avoid.get(b["id"], 0) < now:
                     bots.append((b["username"], r))
         except (requests.RequestException, ValueError) as e:
             log(f"Không lấy được danh sách bot ({type(e).__name__})")
             return
         if not bots:
-            log(f"Không có bot nào quanh {mine} ± {self.args.range} đang rảnh, thử lại sau 5 phút")
+            log(f"Không có bot nào trong khoảng điểm đặt quanh {mine} đang rảnh, thử lại sau 5 phút")
             self.next_challenge = now + 300
             return
-        name, r = random.choice(bots)
+        # --hunt: ưu tiên bot điểm CAO hơn mình (trọng số tăng theo chênh lệch), bot thấp hơn chỉ là dự phòng
+        if self.args.hunt:
+            wts = [max(0.05, 1.0 + (r - mine) / 100.0) if r >= mine else 0.05 for _, r in bots]
+            name, r = random.choices(bots, weights=wts, k=1)[0]
+        else:
+            name, r = random.choice(bots)
         code, res = self.api.call("POST", f"/api/challenge/{name}", {
             "rated": "false" if self.args.casual else "true", "clock.limit": self.limit, "clock.increment": self.inc,
             "color": "random", "variant": "standard"}, tries=1)
@@ -393,6 +403,10 @@ def main():
     ap.add_argument("--upgrade", action="store_true", help="Nâng tài khoản lên BOT (không đảo ngược được)")
     ap.add_argument("--tc", default="300+3", help="Đồng hồ khi đi thách đấu: giây+giây cộng; nhiều loại cách nhau dấu phẩy => bốc ngẫu nhiên")
     ap.add_argument("--range", type=int, default=250, help="Chỉ thách bot có điểm trong khoảng này quanh mình")
+    ap.add_argument("--range-up", type=int, default=None, help="Thách bot điểm cao hơn mình tối đa ngần này (mặc định = --range)")
+    ap.add_argument("--range-down", type=int, default=None, help="Thách bot điểm thấp hơn mình tối đa ngần này (mặc định = --range)")
+    ap.add_argument("--decline-below", type=int, default=None, help="Từ chối lời thách từ đối thủ yếu hơn mình quá ngần này điểm")
+    ap.add_argument("--hunt", action="store_true", help="Ưu tiên thách bot điểm cao hơn mình (thấp hơn chỉ khi không còn ai)")
     ap.add_argument("--challenge-every", type=float, default=20, help="Giây tối thiểu giữa hai lần thách đấu")
     ap.add_argument("--no-challenge", action="store_true", help="Chỉ ngồi chờ người khác thách")
     ap.add_argument("--bots-only", action="store_true", help="Từ chối người thật")

@@ -573,16 +573,28 @@ class PUCTv5:
             try:
                 best, bk = None, None
                 for m in legal:
+                    zeroing = board.is_zeroing(m)          # ăn quân / đi tốt: đồng hồ 50 nước về 0
                     board.push(m)
                     try:
-                        w = -self.tb.probe_wdl(board)      # góc nhìn bên mình
-                        d = abs(self.tb.probe_dtz(board))
+                        if board.is_checkmate():
+                            key = (3, 0, 0)                # chiếu hết ngay
+                        else:
+                            w = -self.tb.probe_wdl(board)  # góc nhìn bên mình
+                            d = abs(self.tb.probe_dtz(board))
+                            rep = board.is_repetition(2)
+                            if w > 0:
+                                # DTZ của thế CON sau nước ăn/đi tốt là của giai đoạn MỚI (thường lớn) => trước đây bị né,
+                                # bot đi vua qua lại (Kf4 Kg4 Kf4...) rồi hòa lặp. Nước zeroing còn thắng = tiến triển tốt nhất.
+                                key = (w, 2 if zeroing else 0 if rep else 1, 0 if zeroing else -d)
+                            elif w < 0:
+                                key = (w, 0, d)            # thua: kéo dài nhất
+                            else:
+                                key = (0, 0, 0)
                     finally:
                         board.pop()
-                    key = (w, -d if w > 0 else d if w < 0 else 0)   # thắng: nhanh nhất; thua: lâu nhất
                     if bk is None or key > bk:
                         best, bk = m, key
-                q = {2: 1.0, 1: 0.5, 0: 0.5, -1: 0.5, -2: 0.0}[bk[0]]
+                q = {3: 1.0, 2: 1.0, 1: 0.5, 0: 0.5, -1: 0.5, -2: 0.0}[bk[0]]
                 st.tb_hits, st.seconds = 1, time.time() - t0
                 return SearchResult(best, q, q, {best.uci(): 1}, [best.uci()], st, "tablebase")
             except (KeyError, IndexError, ValueError):
