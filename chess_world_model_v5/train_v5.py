@@ -58,6 +58,7 @@ def parse_args(argv=None):
     p.add_argument("--val-npy", default="", help="Path to val.npy (default: <first --t80>/val.npy)")
     p.add_argument("--t80-960", action="append", default=[], help="[I] Chess960 castling==0 shard dir(s)")
     p.add_argument("--subtle", action="append", default=[], help="Subtle positional mined REC_CTX shard dir(s) (policy-only value mask)")
+    p.add_argument("--skip-rows", type=int, default=0, help="Bỏ qua trọn các shard chứa N dòng đầu (data lượt trước đã học)")
     p.add_argument("--subtle-frac", type=float, default=0.25, help="Fraction of batch replaced with subtle mined positions")
     p.add_argument("--init-from", default="", help="Initialize model + EMA weights from a checkpoint (strict=False) for fine-tuning")
     p.add_argument("--syzygy-shard", default="", help="[G] Syzygy endgame .npy shard path")
@@ -115,7 +116,7 @@ def parse_flags(items: List[str]) -> dict:
     return out
 
 
-def discover_shards(dirs: List[str], limit: int) -> Tuple[List[Tuple[str, int]], int, int]:
+def discover_shards(dirs: List[str], limit: int, skip_rows: int = 0) -> Tuple[List[Tuple[str, int]], int, int]:
     """Collect (path, count) across shard dirs up to `limit` rows, ensuring uniform record width."""
     files: List[str] = []
     for d in dirs:
@@ -125,10 +126,14 @@ def discover_shards(dirs: List[str], limit: int) -> Tuple[List[Tuple[str, int]],
 
     take: List[Tuple[str, int]] = []
     n, width = 0, None
+    skipped = 0
     for f in files:
         if n >= limit:
             break
         arr = np.load(f, mmap_mode="r")
+        if skipped < skip_rows:          # bỏ TRỌN shard (kể cả shard vắt qua mốc) => không dòng nào đã học lọt vào
+            skipped += len(arr)
+            continue
         w = arr.dtype.itemsize
         if width is None:
             width = w
@@ -632,7 +637,9 @@ def main(argv=None):
     criterion = V5LossSuite().to(dev)
     params = list(model.parameters())
 
-    take, n_rows, width = discover_shards(args.t80, args.limit)
+    take, n_rows, width = discover_shards(args.t80, args.limit, args.skip_rows)
+    if args.skip_rows:
+        print(f"[{args.name}] bỏ qua {args.skip_rows:,} dòng đầu (đã học) => dùng {len(take)} shard từ {os.path.basename(take[0][0])}", flush=True)
     use_mmap = (n_rows * width) > (args.in_ram_gb * (1024 ** 3))
     rows_ram = None if use_mmap else load_shards_in_ram(take, n_rows, width)
 

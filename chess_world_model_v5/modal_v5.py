@@ -208,3 +208,56 @@ def profile(source: str = "test91", preset: str = "pro_v2", batch_size: int = 10
     """Đo thời gian từng phần của một bước train. flags: các cờ cách nhau bởi dấu phẩy, vd "threat_mode=none,use_move_reasoning=0"."""
     fl = [x for f in flags.split(",") if f for x in ("--flag", f)]
     _run(["python", "scripts/profile_step.py", "--t80", _data_dir(source), "--preset", preset, "--batch-size", str(batch_size), *fl, *(["--compile"] if compile else [])], cwd=V5)
+
+
+# ---------------------------------------------------------------- 5. lọc thế vi tế + fine-tune
+@app.function(volumes={"/data": data_vol, "/runs": runs_vol}, gpu="L4", cpu=4.0, memory=16384, timeout=6 * 3600, retries=0)
+def mine(millions: float = 40.0, max_keep_m: float = 3.0, source: str = "test91", ckpt: str = "/runs/v5_main/ckpt_best.pt",
+         skip_m: float = 115.0):
+    """Lọc thế yên lặng + 6..28 quân + nước #1 Leela rõ ràng mà v5 1-ply bỏ sót => /data/subtle/train_*.npy (L4, rẻ)."""
+    out = "/data/subtle"
+    import shutil
+    shutil.rmtree(out, ignore_errors=True)            # xoá shard cũ (vd lần thử trên data đã học) để không lẫn vào
+    code = _run(["python", "scripts/mine_subtle_v5.py", "--ckpt", ckpt, "--t80", _data_dir(source), "--out-dir", out,
+                 "--limit", str(int(millions * 1e6)), "--max-keep", str(int(max_keep_m * 1e6)), "--batch-size", "1024",
+                 "--precision", "bf16", "--skip-rows", str(int(skip_m * 1e6))], cwd=V5, vols=(data_vol,))
+    data_vol.commit()
+    if os.path.exists(f"{out}/mine_stats.json"):
+        print(open(f"{out}/mine_stats.json").read(), flush=True)
+    if code:
+        raise SystemExit(f"LỖI: mã thoát {code}")
+
+
+@app.function(volumes={"/data": data_vol, "/runs": runs_vol}, gpu=GPU, cpu=8.0, memory=32768, timeout=6 * 3600, retries=1)
+def finetune(millions: float = 8.0, name: str = "v5_subtle_ft1", frac: float = 0.25, lr_muon: float = 2e-3, lr_adam: float = 2e-4,
+             source: str = "test91", init: str = "/runs/v5_main/ckpt_best.pt", skip_m: float = 115.0):
+    """Fine-tune ngắn từ v5 cuối: frac thế vi tế (chỉ dạy policy) + phần còn lại Leela, LR 1/5. Chạy lại đúng lệnh = tiếp từ checkpoint."""
+    if not glob_any("/data/subtle/train_*.npy"):
+        raise SystemExit("LỖI: chưa có /data/subtle: chạy mine trước")
+    st = json.load(open("/data/subtle/mine_stats.json"))
+    if int(st["args"].get("skip_rows", 0)) < int(skip_m * 1e6):
+        raise SystemExit(f"LỖI: /data/subtle lọc với skip_rows={st['args'].get('skip_rows', 0)}, chưa phải data mới. Chạy lại mine")
+    have = _rows(_data_dir(source))
+    if have - skip_m * 1e6 < millions * 1e6:
+        raise SystemExit(f"LỖI: sau khi bỏ {skip_m}M chỉ còn {(have - skip_m * 1e6) / 1e6:.1f}M thế mới, cần {millions}M")
+    code = _train(name, source, int(millions * 1e6), "pro_v2", 2048, val_every=1000, save_every=500,
+                  extra=["--subtle", "/data/subtle", "--subtle-frac", str(frac), "--init-from", init,
+                         "--lr-muon", str(lr_muon), "--lr-adam", str(lr_adam), "--skip-rows", str(int(skip_m * 1e6))])
+    if code:
+        raise SystemExit(f"LỖI: mã thoát {code}. Chạy lại đúng lệnh để tiếp từ checkpoint")
+
+
+def glob_any(pat: str) -> bool:
+    import glob
+    return bool(glob.glob(pat))
+
+
+@app.function(volumes={"/runs": runs_vol}, gpu="L4", cpu=4.0, memory=16384, timeout=3 * 3600, retries=0)
+def duel(a: str = "/runs/v5_subtle_ft1/ckpt_best_infer.pt", b: str = "/runs/v5_main/ckpt_best_infer.pt", nodes: int = 400, games: int = 100):
+    """Đấu hai checkpoint v5 (mặc định: bản fine-tune A vs bản gốc B) trên L4."""
+    out = "/runs/duel_" + os.path.basename(os.path.dirname(a)) + "_vs_" + os.path.basename(os.path.dirname(b)) + f"_n{nodes}.json"
+    code = _run(["python", "scripts/duel_v5.py", "--a", a, "--b", b, "--nodes", str(nodes), "--games", str(games), "--out", out],
+                cwd=V5, vols=(runs_vol,))
+    runs_vol.commit()
+    if code:
+        raise SystemExit(f"LỖI: mã thoát {code}")

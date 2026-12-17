@@ -43,6 +43,7 @@ def parse_args(argv=None):
     p.add_argument("--t80", action="append", required=True, help="Input Leela shard dir(s) with train_*.npy (repeatable)")
     p.add_argument("--out-dir", required=True, help="Output directory for mined REC_CTX train_XXXX.npy shards")
     p.add_argument("--limit", type=int, default=115_000_000, help="Max source positions to scan")
+    p.add_argument("--skip-rows", type=int, default=0, help="Skip whole shards covering the first N rows (already trained on)")
     p.add_argument("--max-keep", type=int, default=5_000_000, help="Stop early once this many subtle positions are mined")
     p.add_argument("--shard-size", type=int, default=500_000, help="Positions per output train_XXXX.npy shard")
     p.add_argument("--chunk-size", type=int, default=16_384, help="Rows read per mmap chunk")
@@ -304,10 +305,14 @@ def main(argv=None) -> Dict[str, object]:
         flush=True,
     )
 
+    skipped = 0
     for fp in files:
         if scanned >= args.limit or pass_l4 >= args.max_keep:
             break
         mm = np.load(fp, mmap_mode="r")
+        if skipped < args.skip_rows:
+            skipped += len(mm)
+            continue
         if mm.dtype.itemsize != REC_CTX.itemsize:
             raise SystemExit(f"ERROR: expected REC_CTX ({REC_CTX.itemsize}B) in {fp}, got {mm.dtype.itemsize}B")
 

@@ -145,11 +145,11 @@ if __name__ == "__main__":
         self.add_argument("--no-ponder", dest="ponder", action="store_false", help="Không nghĩ trong giờ của đối thủ")
         self.add_argument("--hard-mult", type=float, default=2.5, help="Hạn cứng = hệ số x hạn mềm (khi search chưa ổn định)")
         self.add_argument("--min-frac", type=float, default=0.4, help="Từ nước 8, không dừng sớm trước phần này của hạn mềm")
-        self.add_argument("--contempt", type=float, default=0.2,
-                          help="Hòa kém hơn bao nhiêu với bot (0.2: hòa = 0.3 thay vì 0.5; là mức SÀN với mọi đối thủ) => tránh đổi quân hòa nhạt")
+        self.add_argument("--contempt", type=float, default=0.1,
+                          help="Hòa kém hơn bao nhiêu với bot (0.1: hòa = 0.4 thay vì 0.5; là mức SÀN với mọi đối thủ. 0.2+ làm bot thí quân ẩu) => tránh đổi quân hòa nhạt")
         self.add_argument("--no-contempt-auto", dest="contempt_auto", action="store_false",
                           help="Không chỉnh contempt theo rating (mặc định: + chênh rating / 2000 khi đối thủ yếu hơn, trong [--contempt, --contempt-max])")
-        self.add_argument("--contempt-max", type=float, default=0.35)
+        self.add_argument("--contempt-max", type=float, default=0.15)
         self.add_argument("--hard-frac", type=float, default=0.2, help="Hạn cứng không quá phần này của đồng hồ còn lại")
         return _orig(self, *a, **k)
 

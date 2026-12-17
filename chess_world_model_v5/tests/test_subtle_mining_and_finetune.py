@@ -284,3 +284,13 @@ def test_train_v5_init_from_rejects_infer_checkpoint(tmp_path):
     with pytest.raises(SystemExit, match="aux_heads"):
         train_v5.main(["--t80", str(t80_dir), "--init-from", str(ck), "--preset", "tiny", "--name", "x", "--ab-dir", str(tmp_path / "r"),
                        "--batch-size", "4", "--max-steps", "1", "--precision", "fp32"])
+
+
+def test_discover_shards_skip_rows_skips_whole_shards(tmp_path):
+    rows = np.concatenate([_build_7_test_positions()[:4]] * 2, axis=0)  # 8 rows / shard
+    for i in range(3):
+        np.save(tmp_path / f"train_{i:04d}.npy", rows)
+    take, n, _ = train_v5.discover_shards([str(tmp_path)], 100, skip_rows=8)
+    assert [os.path.basename(f) for f, _ in take] == ["train_0001.npy", "train_0002.npy"] and n == 16
+    take, n, _ = train_v5.discover_shards([str(tmp_path)], 100, skip_rows=9)   # vắt qua mốc => bỏ trọn shard 1
+    assert [os.path.basename(f) for f, _ in take] == ["train_0002.npy"] and n == 8
