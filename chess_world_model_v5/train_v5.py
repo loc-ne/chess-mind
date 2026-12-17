@@ -57,6 +57,9 @@ def parse_args(argv=None):
     p.add_argument("--t80", action="append", required=True, help="Shard dir(s) of Leela REC/REC_CTX (repeatable)")
     p.add_argument("--val-npy", default="", help="Path to val.npy (default: <first --t80>/val.npy)")
     p.add_argument("--t80-960", action="append", default=[], help="[I] Chess960 castling==0 shard dir(s)")
+    p.add_argument("--subtle", action="append", default=[], help="Subtle positional mined REC_CTX shard dir(s) (policy-only value mask)")
+    p.add_argument("--subtle-frac", type=float, default=0.25, help="Fraction of batch replaced with subtle mined positions")
+    p.add_argument("--init-from", default="", help="Initialize model + EMA weights from a checkpoint (strict=False) for fine-tuning")
     p.add_argument("--syzygy-shard", default="", help="[G] Syzygy endgame .npy shard path")
     p.add_argument("--pairs", default="", help="[J] Minimal pairs .npz path")
     p.add_argument("--golden", default="", help="[R, AL, AJ] Stockfish MultiPV .parquet glob or .npz path")
@@ -644,6 +647,12 @@ def main(argv=None):
         t960, n960, w960 = discover_shards(args.t80_960, min(args.limit, 50_000_000))
         rows_960 = load_shards_in_ram(t960, n960, w960)
 
+    rows_subtle = None
+    if args.subtle:
+        tsub, nsub, wsub = discover_shards(args.subtle, min(args.limit, 50_000_000))
+        rows_subtle = load_shards_in_ram(tsub, nsub, wsub)
+        print(f"[{args.name}] subtle pool: {nsub:,} pos | mix_frac={args.subtle_frac:.2f} (policy-only value mask)", flush=True)
+
     syz_rows = None
     if args.syzygy_shard:
         s_arr = np.load(args.syzygy_shard)
@@ -667,6 +676,10 @@ def main(argv=None):
         "seed": args.seed,
         "data_seed": args.data_seed,
     }
+    if args.init_from:
+        sig["init_from"] = os.path.basename(args.init_from)
+    if args.subtle:
+        sig["subtle_frac"] = args.subtle_frac
     print(
         f"[{args.name}] {args.preset} {model.count_parameters() / 1e6:.2f}M "
         f"(infer {model.count_parameters(inference_only=True) / 1e6:.2f}M) | {prec} | "
@@ -687,6 +700,22 @@ def main(argv=None):
         step = c["step"]
         best_val_pol = float(c.get("best_val_pol", float("inf")))
         print(f"Resumed from step {step}", flush=True)
+    elif args.init_from:
+        c0 = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        sd0 = c0["model"] if isinstance(c0, dict) and "model" in c0 else c0
+        missing, unexpected = model.load_state_dict(sd0, strict=False)
+        miss_aux = [k for k in missing if k.startswith("aux_heads.")]
+        if miss_aux:
+            raise SystemExit(f"LỖI --init-from: checkpoint thiếu {len(miss_aux)} tham số aux_heads (đây là bản *_infer.pt?). "
+                             "Dùng ckpt_best.pt / ckpt_latest.pt (đủ head phụ), không thì head phụ bị khởi tạo ngẫu nhiên.")
+        if [k for k in missing if not k.startswith("aux_heads.")]:
+            raise SystemExit(f"LỖI --init-from: thiếu tham số thân model: {missing[:5]}... (sai preset / sai checkpoint?)")
+        ema_model.load_state_dict(model.state_dict())
+        print(
+            f"[{args.name}] Initialized weights from {args.init_from} "
+            f"(missing={len(missing)}, unexpected={len(unexpected)})",
+            flush=True,
+        )
 
     def save(path: str):
         torch.save(
@@ -757,6 +786,19 @@ def main(argv=None):
                     t960 = torch.from_numpy(np.ascontiguousarray(rows_960[i960])).to(dev, non_blocking=True)
                     raw_t[dst_idx] = t960
 
+            # Subtle positional fine-tune mix (policy-only: value/WDL masked out on subtle_mask)
+            subtle_mask = None
+            if rows_subtle is not None and len(rows_subtle) > 0 and args.subtle_frac > 0.0:
+                cur_bs = len(raw_t)
+                n_sub = min(cur_bs, int(round(cur_bs * args.subtle_frac)))
+                if n_sub > 0 and rows_subtle.shape[1] == raw_t.shape[1]:
+                    isub = aux_rng.integers(0, len(rows_subtle), size=n_sub)
+                    dst_sub = torch.from_numpy(aux_rng.choice(cur_bs, size=n_sub, replace=False)).to(dev)
+                    tsub = torch.from_numpy(np.ascontiguousarray(rows_subtle[isub])).to(dev, non_blocking=True)
+                    raw_t[dst_sub] = tsub
+                    subtle_mask = torch.zeros(cur_bs, dtype=torch.bool, device=dev)
+                    subtle_mask[dst_sub] = True
+
             b = unpack_ctx(raw_t, q_mix=args.q_mix)
             b = attach_rust_features(b, cfg)
 
@@ -784,6 +826,7 @@ def main(argv=None):
                 opp_pi_targets=opp_pi,
                 opp_sub_idx=opp_idx,
                 cast=cast,
+                subtle_mask=subtle_mask,
             )
 
             # [B] Step 2: Mirror Consistency Loss on 10% eligible subset (after 5%->10% warmup)

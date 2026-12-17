@@ -68,10 +68,11 @@ class EngineV5:
                f"ponder {'bật' if args.ponder else 'tắt'}, hạn cứng x{args.hard_mult}")
 
     def set_opponent(self, mine, opp) -> None:
-        """Contempt theo chênh rating: đối thủ yếu hơn => ghét hòa hơn (ép tới cùng); mạnh hơn => bớt liều."""
+        """Contempt theo chênh rating, KHÔNG BAO GIỜ dưới --contempt (chủ repo: với mọi đối thủ đều phải ép tới cùng).
+        Đối thủ yếu hơn => ghét hòa hơn nữa, tối đa --contempt-max."""
         c = self.args.contempt
         if self.args.contempt_auto and isinstance(mine, int) and isinstance(opp, int):
-            c = min(self.args.contempt_max, max(0.0, c + (mine - opp) / 2000.0))
+            c = min(max(self.args.contempt_max, c), max(c, c + (mine - opp) / 2000.0))
         self.s.contempt = c
         lb.log(f"    contempt {c:.2f} (bot {mine}, đối thủ {opp})")
 
@@ -144,11 +145,11 @@ if __name__ == "__main__":
         self.add_argument("--no-ponder", dest="ponder", action="store_false", help="Không nghĩ trong giờ của đối thủ")
         self.add_argument("--hard-mult", type=float, default=2.5, help="Hạn cứng = hệ số x hạn mềm (khi search chưa ổn định)")
         self.add_argument("--min-frac", type=float, default=0.4, help="Từ nước 8, không dừng sớm trước phần này của hạn mềm")
-        self.add_argument("--contempt", type=float, default=0.1,
-                          help="Hòa kém hơn bao nhiêu với bot (0.1: hòa = 0.4 thay vì 0.5) => tránh đổi quân hòa nhạt")
+        self.add_argument("--contempt", type=float, default=0.2,
+                          help="Hòa kém hơn bao nhiêu với bot (0.2: hòa = 0.3 thay vì 0.5; là mức SÀN với mọi đối thủ) => tránh đổi quân hòa nhạt")
         self.add_argument("--no-contempt-auto", dest="contempt_auto", action="store_false",
-                          help="Không chỉnh contempt theo rating (mặc định: + chênh rating / 2000, trong [0, --contempt-max])")
-        self.add_argument("--contempt-max", type=float, default=0.25)
+                          help="Không chỉnh contempt theo rating (mặc định: + chênh rating / 2000 khi đối thủ yếu hơn, trong [--contempt, --contempt-max])")
+        self.add_argument("--contempt-max", type=float, default=0.35)
         self.add_argument("--hard-frac", type=float, default=0.2, help="Hạn cứng không quá phần này của đồng hồ còn lại")
         return _orig(self, *a, **k)
 

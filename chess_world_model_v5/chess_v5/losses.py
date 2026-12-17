@@ -442,6 +442,7 @@ class V5LossSuite(nn.Module):
         opp_pi_targets: Optional[torch.Tensor] = None,
         opp_sub_idx: Optional[torch.Tensor] = None,
         cast=None,
+        subtle_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         B = batch["board"].shape[0]
         dev = batch["board"].device
@@ -479,17 +480,40 @@ class V5LossSuite(nn.Module):
             w_surp = torch.ones(B, dtype=torch.float32, device=dev)
 
         l_pol = (pol_per_sample * w_surp).mean()
-        l_wdl = (wdl_per_sample * w_surp).mean()
+        if subtle_mask is not None and subtle_mask.any():
+            # Avoid Trap 2 (Value distribution shift): subtle-mined rows teach Policy only, not WDL/Value
+            keep_v = (~subtle_mask).float()
+            val_w = keep_v * w_surp
+            denom = val_w.sum()
+            if float(denom.detach()) > 0.0:
+                l_wdl = (wdl_per_sample * val_w).sum() / denom
+            else:
+                l_wdl = wdl_per_sample.sum() * 0.0
+        else:
+            val_w = w_surp
+            denom = None
+            l_wdl = (wdl_per_sample * w_surp).mean()
 
         loss = l_pol + self.w_wdl * l_wdl
+        if denom is not None:
+            kv_sum = float(keep_v.sum().detach())
+            wdl_log = float((wdl_per_sample * keep_v).sum().detach()) / kv_sum if kv_sum > 0.0 else 0.0
+        else:
+            kv_sum = float(B)
+            wdl_log = float(wdl_per_sample.mean().detach())
         logs: Dict[str, float] = {
             "pol": float(pol_per_sample.mean().detach()),
-            "wdl": float(wdl_per_sample.mean().detach()),
+            "wdl": wdl_log,
         }
         if val_per_sample is not None:
-            l_val = (val_per_sample * w_surp).mean()
+            if denom is not None:
+                l_val = (val_per_sample * val_w).sum() / denom if float(denom.detach()) > 0.0 else val_per_sample.sum() * 0.0
+                val_log = float((val_per_sample * keep_v).sum().detach()) / kv_sum if kv_sum > 0.0 else 0.0
+            else:
+                l_val = (val_per_sample * w_surp).mean()
+                val_log = float(val_per_sample.mean().detach())
             loss = loss + self.w_val * l_val
-            logs["val"] = float(val_per_sample.mean().detach())
+            logs["val"] = val_log
 
         # Top-1 agreement metric
         pred_top1 = out["policy_logits"].argmax(dim=-1)
