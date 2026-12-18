@@ -10,6 +10,7 @@ Bị ngắt thì chạy lại đúng lệnh: shard xong rồi được bỏ qua.
 from __future__ import annotations
 import argparse
 import http.client
+import io
 import json
 import os
 import random
@@ -188,10 +189,23 @@ def main():
     vals = [m["val"]] if isinstance(m["val"], str) else m["val"]
     shard = lambda i: f"{a.out}/train_{i:04d}.npy"
     skip_of = lambda path: path[:-4] + ".skip"
-    n_have = lambda: sum(os.path.exists(shard(i)) for i in range(len(m["train"])))
-    have_rows = lambda: sum(len(np.load(shard(i), mmap_mode="r")) for i in range(len(m["train"])) if os.path.exists(shard(i)))
+    # Liệt kê thư mục MỘT lần rồi nhớ: mở lại mọi shard mỗi lần đếm làm sập kết nối Drive (Errno 107) khi có vài trăm shard.
+    # Số thế tính từ cỡ file, không mở file.
+    dt = t80.REC_CTX if a.ctx else t80.REC
+    head = io.BytesIO()
+    np.save(head, np.empty(0, dt))
+    with os.scandir(a.out) as it:
+        size = {e.name: e.stat().st_size for e in it if re.fullmatch(r"train_\d+\.(npy|skip)", e.name)}
+    names = [os.path.basename(shard(i)) for i in range(len(m["train"]))]
+    have = {i: round((size[x] - head.tell()) / dt.itemsize) for i, x in enumerate(names) if x in size}      # shard -> số thế
+    skipped = {i for i, x in enumerate(names) if skip_of(x) in size}
+    if not have and not skipped and time.time() - os.path.getmtime(meta) > 6 * 3600:      # Drive vừa nối có khi chưa liệt kê hết file
+        raise SystemExit(f"LỖI: {a.out} có files.json cũ nhưng không thấy shard nào: có thể Drive chưa tải xong danh sách file. "
+                         "Đợi một phút rồi chạy lại. Nếu thư mục trống thật thì xóa files.json trước.")
+    n_have = lambda: len(have)
+    have_rows = lambda: sum(have.values())
     enough = lambda busy: have_rows() + busy * a.per_shard >= a.rows if a.rows else n_have() + busy >= a.shards
-    print(f"{n_have()} shard ({have_rows() / 1e6:.1f}M thế) đã có, cần {f'{a.rows / 1e6:.1f}M thế' if a.rows else f'{a.shards} shard'}, {sum(os.path.exists(skip_of(shard(i))) for i in range(len(m['train'])))} file đã bỏ (Chess960). "
+    print(f"{n_have()} shard ({have_rows() / 1e6:.1f}M thế) đã có, cần {f'{a.rows / 1e6:.1f}M thế' if a.rows else f'{a.shards} shard'}, {len(skipped)} file đã bỏ (Chess960). "
           f"Mỗi luồng báo tiến độ ~{TICK:.0f} giây một lần", flush=True)
     t0, done, rows, fail, nxt, running = time.time(), 0, 0, [], 0, {}
 
@@ -206,7 +220,7 @@ def main():
         busy = sum(not j[1].endswith("val.npy") for j in running.values())
         while nxt < len(m["train"]) and not enough(busy):
             i, nxt = nxt, nxt + 1
-            if not os.path.exists(shard(i)) and not os.path.exists(skip_of(shard(i))):
+            if i not in have and i not in skipped:
                 return (m["train"][i], shard(i), a.per_shard, a.per_game, i, skip_of(shard(i)))
         return None
 
@@ -232,6 +246,8 @@ def main():
                     print(f"{r['shard']}: bỏ file {j[0]} ({r['chess960']:,} ván Chess960, {r['games']:,} ván thường)", flush=True)
                 else:
                     done, rows = done + 1, rows + r["rows"]
+                    if not j[1].endswith("val.npy"):
+                        have[j[4]] = r["rows"]                   # j[4] = seed = số thứ tự shard
                     h, tot = (time.time() - t0) / 3600, have_rows()
                     left = max(0, a.rows - tot) / a.per_shard if a.rows else max(0, a.shards - n_have())
                     print(f"{r['shard']}: {r['rows']:,} thế / {r['games']:,} ván (bỏ {r['chess960']:,} ván Chess960), {r['sec']}s | "
