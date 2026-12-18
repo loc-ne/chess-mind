@@ -41,7 +41,10 @@ def npy_rows(fp: str) -> int:
         try:
             with open(fp, "rb") as f:
                 ver = np.lib.format.read_magic(f)
-                shape = np.lib.format._read_array_header(f, ver)[0]
+                if ver == (1, 0):
+                    shape = np.lib.format.read_array_header_1_0(f)[0]
+                else:
+                    shape = np.lib.format.read_array_header_2_0(f)[0]
                 return int(shape[0])
         except OSError:
             time.sleep(2 * (attempt + 1))
