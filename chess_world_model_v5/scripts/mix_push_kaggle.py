@@ -72,6 +72,7 @@ def main() -> None:
     ap.add_argument("--bt4-rows", type=int, default=62_000_000, help="Target rows from BT4")
     ap.add_argument("--bt4-max-pieces", type=int, default=25, help="Keep BT4 positions with <= N pieces (25 drops openings)")
     ap.add_argument("--skip-t91", type=int, default=115_000_000, help="Skip whole t91c shards covering first N rows")
+    ap.add_argument("--skip-bt4", type=int, default=0, help="Skip first N BT4 shards (in seeded order) already used in earlier batch")
     ap.add_argument("--shard-size", type=int, default=500_000, help="Rows per output shard")
     ap.add_argument("--chunk-shards", type=int, default=10, help="Output shards per cross-shard shuffle cluster")
     ap.add_argument("--seed", type=int, default=2026)
@@ -101,8 +102,10 @@ def main() -> None:
     print(f"Skipped first {skipped:,} t91c rows -> {len(t91_files)} fresh t91c shards available.", flush=True)
 
     rng = np.random.default_rng(args.seed)
-    bt4_order = [bt4_files[i] for i in rng.permutation(len(bt4_files))]
+    bt4_order_all = [bt4_files[i] for i in rng.permutation(len(bt4_files))]
+    bt4_order = bt4_order_all[args.skip_bt4:]
     t91_order = t91_files
+    print(f"Skipped first {args.skip_bt4} BT4 shards (seed={args.seed}) -> {len(bt4_order)} BT4 shards remaining.", flush=True)
 
     os.makedirs(args.out, exist_ok=True)
     bt4_iter, t91_iter = iter(bt4_order), iter(t91_order)
@@ -110,6 +113,9 @@ def main() -> None:
     t91_buf: Optional[np.ndarray] = None
     bt4_exhausted = False
     bt4_done, t91_done = 0, 0
+    bt4_shards_used: List[str] = []
+    t91_shards_used: List[str] = []
+    t91_raw_rows_consumed = 0
 
     def pop_bt4(need: int) -> Optional[np.ndarray]:
         nonlocal bt4_buf, bt4_exhausted
@@ -126,6 +132,7 @@ def main() -> None:
             except StopIteration:
                 bt4_exhausted = True
                 break
+            bt4_shards_used.append(os.path.basename(fp))
             arr = safe_load(fp)
             if args.bt4_max_pieces < 32:
                 arr = arr[count_pieces(arr) <= args.bt4_max_pieces]
@@ -139,7 +146,7 @@ def main() -> None:
         return np.concatenate(chunks) if chunks else None
 
     def pop_t91(need: int) -> np.ndarray:
-        nonlocal t91_buf
+        nonlocal t91_buf, t91_raw_rows_consumed
         chunks: List[np.ndarray] = []
         got = 0
         if t91_buf is not None and len(t91_buf) > 0:
@@ -152,7 +159,9 @@ def main() -> None:
                 fp = next(t91_iter)
             except StopIteration:
                 raise SystemExit(f"ERROR: Ran out of fresh t91c shards (needed {need - got:,} more rows).")
+            t91_shards_used.append(os.path.basename(fp))
             arr = safe_load(fp)
+            t91_raw_rows_consumed += len(arr)
             take = min(need - got, len(arr))
             chunks.append(arr[:take])
             if take < len(arr):
@@ -212,6 +221,24 @@ def main() -> None:
         if os.path.exists(src):
             shutil.copyfile(src, os.path.join(args.out, dst_name))
 
+    next_skip_t91 = skipped + t91_raw_rows_consumed
+    next_skip_bt4 = args.skip_bt4 + len(bt4_shards_used)
+    manifest = {
+        "seed": args.seed,
+        "total": stat_total,
+        "bt4_rows": bt4_done,
+        "t91_rows": t91_done,
+        "bt4_max_pieces": args.bt4_max_pieces,
+        "prev_skip_t91": skipped,
+        "prev_skip_bt4": args.skip_bt4,
+        "next_skip_t91": next_skip_t91,
+        "next_skip_bt4": next_skip_bt4,
+        "bt4_shards_used": bt4_shards_used,
+        "t91_shards_used": t91_shards_used,
+    }
+    with open(os.path.join(args.out, "mix_manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+
     print("\n=== MEASURED DISTRIBUTION OF OUTPUT DATASET ===", flush=True)
     for lb, c in zip(
         ["Opening (26-32)", "Middlegame (17-25)", "Late mid (10-16)", "Endgame (6-9)", "Syzygy (<=5)"],
@@ -219,7 +246,11 @@ def main() -> None:
     ):
         print(f"  {lb:20s}: {c/1e6:6.2f}M ({c/stat_total*100:5.1f}%)", flush=True)
     print(
-        f"  Decisive games (z)  : {stat_z_wl/stat_total*100:5.1f}% | BT4={bt4_done/1e6:.2f}M, t91c={t91_done/1e6:.2f}M",
+        f"  Decisive games (z)  : {stat_z_wl/stat_total*100:5.1f}% | BT4={bt4_done/1e6:.2f}M ({len(bt4_shards_used)} shards), t91c={t91_done/1e6:.2f}M ({len(t91_shards_used)} shards)",
+        flush=True,
+    )
+    print(
+        f"\n>>> NEXT BATCH RESUME FLAGS (0% overlap): --skip-t91 {next_skip_t91} --skip-bt4 {next_skip_bt4} --seed {args.seed}",
         flush=True,
     )
 
