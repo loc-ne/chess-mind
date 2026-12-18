@@ -19,4 +19,6 @@ shakmaty-syzygy = "0.25"
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+[workspace]
 codegen-units = 1

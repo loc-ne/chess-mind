@@ -15,17 +15,19 @@ Chạy:  python lichess_bot_v5.py --ckpt ckpt_best_infer.pt [--tc 300+3] [--syzy
 """
 from __future__ import annotations
 import os
+import random
 import sys
 import threading
 import time
 
 import chess
+import chess.polyglot
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(os.path.dirname(HERE), "chess_world_model_v4.1_final"))
 import lichess_bot as lb  # noqa: E402  (v4.1: Lichess, Bot, main)
-from search_v5 import PUCTv5  # noqa: E402
+from search_v5 import PUCTv5, SearchResult  # noqa: E402
 
 ENGINE, BOT_ID = [None], [None]   # cho hook đọc rating trong luồng ván
 CLOCK = {"clock": None, "inc": 0.0, "lag": 0.3}   # đồng hồ của nước đang tính (think_time của v4.1 ghi vào)
@@ -60,6 +62,13 @@ class EngineV5:
         self.ponder_board = None
         self.ponder_nodes = 0
         self.last = None          # (ply, root_q) của nước trước, để thấy điểm tụt
+        self.book = None
+        self.book_rng = random.Random()
+        if getattr(args, "book", None):
+            if not os.path.exists(args.book):
+                raise SystemExit(f"Không thấy sổ khai cuộc Polyglot: {args.book}")
+            self.book = chess.polyglot.open_reader(args.book)
+            lb.log(f"Sổ khai cuộc Polyglot: {args.book} (tới ply {args.book_depth}, top {args.book_top})")
         self.s = PUCTv5(args.ckpt, vl_batch=args.vl_batch, c_puct=args.c_puct, policy_temp=args.policy_temp,
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile,
                         cuda_graphs=args.cuda_graphs)
@@ -110,11 +119,35 @@ class EngineV5:
         self.ponder_thread = threading.Thread(target=self._ponder, args=(b,), daemon=True)
         self.ponder_thread.start()
 
+    def _probe_book(self, board: chess.Board):
+        if self.book is None or board.ply() >= self.args.book_depth:
+            return None
+        legal = set(board.legal_moves)
+        entries = [e for e in self.book.find_all(board) if e.move in legal]
+        if not entries:
+            return None
+        entries.sort(key=lambda e: -e.weight)
+        top = entries[:max(1, self.args.book_top)]
+        chosen = self.book_rng.choices(top, weights=[max(1, e.weight) for e in top], k=1)[0]
+        return chosen, len(entries)
+
     # ------------------------------------------------------------ nước đi
     def search(self, board: chess.Board, seconds: float):
         t = time.time()
         pondered = self.ponder_thread is not None
         self.stop_ponder()
+
+        bk = self._probe_book(board)
+        if bk is not None:
+            chosen, n_cand = bk
+            mv = chosen.move
+            lb.log(f"    book: {board.san(mv)} (w={chosen.weight}, {n_cand} nước trong sổ)")
+            self.last = None
+            r = SearchResult(mv, 0.5, 0.5, {mv.uci(): 1}, [mv.uci()], source="book")
+            if self.args.ponder:
+                self.start_ponder(board, mv)
+            return r
+
         soft = max(0.03, seconds - (time.time() - t))
         clock, lag = CLOCK["clock"], CLOCK["lag"]
         hard = None
@@ -156,6 +189,9 @@ if __name__ == "__main__":
                           help="Không chỉnh contempt theo rating (mặc định: + chênh rating / 2000 khi đối thủ yếu hơn, trong [--contempt, --contempt-max])")
         self.add_argument("--contempt-max", type=float, default=0.15)
         self.add_argument("--hard-frac", type=float, default=0.2, help="Hạn cứng không quá phần này của đồng hồ còn lại")
+        self.add_argument("--book", default=None, help="Sổ khai cuộc Polyglot (.bin) để đánh khai cuộc phức tạp và tiết kiệm giờ")
+        self.add_argument("--book-depth", type=int, default=16, help="Chỉ tra sổ khi ply < book_depth (mặc định 16 = 8 nước mỗi bên)")
+        self.add_argument("--book-top", type=int, default=3, help="Chọn ngẫu nhiên theo trọng số trong top-K nước mạnh nhất của sổ (1 = luôn chọn nước #1)")
         return _orig(self, *a, **k)
 
     _finish = lb.Bot.finish

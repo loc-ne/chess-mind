@@ -30,9 +30,13 @@ def _lookup_sum(name: str, table: tuple, board: torch.Tensor) -> torch.Tensor:
 
 
 def unpack_atk_bits_gpu(atk_bits: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """Unpack (B, 7, 64) int64 attack bitmasks safely via uint8 view -> (B, 7, 64, 64)."""
-    B, C, S = atk_bits.shape
-    bytes_view = atk_bits.contiguous().view(torch.uint8).view(B, C, S, 8)
+    """Unpack (B, 7, 64) int64 or pre-viewed (B, 7, 64, 8) uint8 attack bitmasks -> (B, 7, 64, 64)."""
+    if atk_bits.dim() == 4 and atk_bits.shape[-1] == 8 and atk_bits.dtype == torch.uint8:
+        B, C, S, _ = atk_bits.shape
+        bytes_view = atk_bits
+    else:
+        B, C, S = atk_bits.shape
+        bytes_view = atk_bits.contiguous().view(torch.uint8).view(B, C, S, 8)
     shifts = _dev_tensor("bit_shifts_8", tuple(range(8)), torch.uint8, atk_bits.device)
     bits = (bytes_view.unsqueeze(-1) >> shifts) & 1
     return bits.reshape(B, C, S, 64).to(dtype)
@@ -101,10 +105,9 @@ def build_features(
 
     if training and history_dropout > 0.0:
         drop = (nhist_eff > 0) & (torch.rand(B, device=dev) < history_dropout)
-        if drop.any():
-            keep_f = (~drop).float()
-            sq_hist = sq_hist * keep_f[:, None, None]
-            nhist_eff = nhist_eff * (~drop).long()
+        keep_f = (~drop).float()
+        sq_hist = sq_hist * keep_f[:, None, None]
+        nhist_eff = nhist_eff * (~drop).long()
 
     rule = torch.cat([
         cast_f,
