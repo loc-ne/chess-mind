@@ -192,6 +192,7 @@ if __name__ == "__main__":
         self.add_argument("--book", default=None, help="Sổ khai cuộc Polyglot (.bin) để đánh khai cuộc phức tạp và tiết kiệm giờ")
         self.add_argument("--book-depth", type=int, default=16, help="Chỉ tra sổ khi ply < book_depth (mặc định 16 = 8 nước mỗi bên)")
         self.add_argument("--book-top", type=int, default=3, help="Chọn ngẫu nhiên theo trọng số trong top-K nước mạnh nhất của sổ (1 = luôn chọn nước #1)")
+        self.add_argument("--no-accept", action="store_true", help="Từ chối mọi lời thách từ người/bot khác (kết hợp với --no-challenge để chỉ đánh khi bạn tự thách)")
         return _orig(self, *a, **k)
 
     _finish = lb.Bot.finish
@@ -218,8 +219,20 @@ if __name__ == "__main__":
         ENGINE[0], BOT_ID[0] = self.engine, self.me
         return _play(self, *a, **k)
 
+    _on_challenge = lb.Bot.on_challenge
+
+    def _on_challenge_filtered(self, ch: dict):
+        if getattr(self.args, "no_accept", False):
+            who = ch.get("challenger") or {}
+            if who.get("id") != self.me:
+                lb.log(f"Từ chối lời thách từ {who.get('name')} ({who.get('rating')}) [--no-accept]")
+                self.api.call("POST", f"/api/challenge/{ch['id']}/decline", {"reason": "later"})
+                return
+        return _on_challenge(self, ch)
+
     lb.Lichess.stream = _stream_with_ratings
     lb.Bot.play = _play_track
+    lb.Bot.on_challenge = _on_challenge_filtered
     lb.argparse.ArgumentParser.parse_args = _parse
     lb.think_time = _think_time
     lb.Bot.finish = _finish_and_stop_ponder
