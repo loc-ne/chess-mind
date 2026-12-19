@@ -193,6 +193,8 @@ if __name__ == "__main__":
         self.add_argument("--book-depth", type=int, default=16, help="Chỉ tra sổ khi ply < book_depth (mặc định 16 = 8 nước mỗi bên)")
         self.add_argument("--book-top", type=int, default=3, help="Chọn ngẫu nhiên theo trọng số trong top-K nước mạnh nhất của sổ (1 = luôn chọn nước #1)")
         self.add_argument("--no-accept", action="store_true", help="Từ chối mọi lời thách từ người/bot khác (kết hợp với --no-challenge để chỉ đánh khi bạn tự thách)")
+        self.add_argument("--humans-only", action="store_true", help="Chỉ nhận lời thách từ người thật (từ chối mọi BOT)")
+        self.add_argument("--only-from", default="", help="Chỉ nhận lời thách từ danh sách username cách nhau dấu phẩy (vd: locne123)")
         return _orig(self, *a, **k)
 
     _finish = lb.Bot.finish
@@ -222,10 +224,19 @@ if __name__ == "__main__":
     _on_challenge = lb.Bot.on_challenge
 
     def _on_challenge_filtered(self, ch: dict):
-        if getattr(self.args, "no_accept", False):
-            who = ch.get("challenger") or {}
-            if who.get("id") != self.me:
+        who = ch.get("challenger") or {}
+        if who.get("id") != self.me:
+            if getattr(self.args, "no_accept", False):
                 lb.log(f"Từ chối lời thách từ {who.get('name')} ({who.get('rating')}) [--no-accept]")
+                self.api.call("POST", f"/api/challenge/{ch['id']}/decline", {"reason": "later"})
+                return
+            allow = {u.strip().lower() for u in getattr(self.args, "only_from", "").split(",") if u.strip()}
+            if allow and (who.get("id", "").lower() not in allow and who.get("name", "").lower() not in allow):
+                lb.log(f"Từ chối lời thách từ {who.get('name')} ({who.get('rating')}) [--only-from]")
+                self.api.call("POST", f"/api/challenge/{ch['id']}/decline", {"reason": "generic"})
+                return
+            if getattr(self.args, "humans_only", False) and who.get("title") == "BOT":
+                lb.log(f"Từ chối lời thách từ BOT {who.get('name')} ({who.get('rating')}) [--humans-only]")
                 self.api.call("POST", f"/api/challenge/{ch['id']}/decline", {"reason": "later"})
                 return
         return _on_challenge(self, ch)
