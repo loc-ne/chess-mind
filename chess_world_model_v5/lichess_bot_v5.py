@@ -73,6 +73,7 @@ class EngineV5:
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile,
                         cuda_graphs=args.cuda_graphs, memory=args.memory, light=args.light)
         self.s.contempt = args.contempt
+        self.s.keep = args.keep
         lb.log("Làm nóng model" + (" (compile + ghi CUDA graphs, vài phút)" if args.compile or args.cuda_graphs else ""))
         self.s.warmup(log=lb.log)
         self.s.search(chess.Board(), 1.0)
@@ -182,6 +183,8 @@ if __name__ == "__main__":
                           help="Trí nhớ ảo tưởng: sửa điểm lá theo sai số search đã thấy ở cùng cấu trúc tốt + chất quân (0 = tắt, thử 0.4)")
         self.add_argument("--light", type=float, default=2.0,
                           help="Đèn soi góc chết: soi thêm nước cưỡng bức mà policy bỏ qua (0 = tắt)")
+        self.add_argument("--keep", type=float, default=1.0,
+                          help="Trọng lượng của lượt thăm giữ lại từ nước trước, (0, 1]. 1 = như mới; 0.3 = dễ đổi ý khi nghĩ tiếp thấy khác")
         self.add_argument("--compile", action="store_true", help="torch.compile model (chậm lúc đầu, nhanh về sau)")
         self.add_argument("--cuda-graphs", action="store_true", help="torch.compile + CUDA graphs (nhanh nhất với batch nhỏ)")
         self.add_argument("--no-ponder", dest="ponder", action="store_false", help="Không nghĩ trong giờ của đối thủ")

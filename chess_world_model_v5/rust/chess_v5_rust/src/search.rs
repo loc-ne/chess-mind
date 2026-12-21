@@ -720,7 +720,8 @@ impl Tree {
 
     /// Giữ lại cây: đi theo `extra` (các nửa nước đã đi từ gốc cũ) trong cây `old`; nhánh tới được và đã mở thì chép
     /// cả nhánh (N, W, prior, q) làm cây của gốc mới. Trả số lượt thăm giữ lại (0 = không dùng lại được).
-    fn graft_from(&mut self, old: &Tree, extra: &[String]) -> u64 {
+    /// keep < 1: N và W nhân keep (Q không đổi, chỉ bớt trọng lượng) => kết quả nghĩ mới lật được ý kiến cũ.
+    fn graft_from(&mut self, old: &Tree, extra: &[String], keep: f64) -> u64 {
         let mut node = 0usize;
         for u in extra {
             let nd = &old.nodes[node];
@@ -757,8 +758,8 @@ impl Tree {
                 self.e_p.push(old.e_p[e]);
                 self.e_q.push(old.e_q[e]);
                 self.e_t.push(old.e_t[e]);
-                self.e_n.push(old.e_n[e]);
-                self.e_w.push(old.e_w[e]);
+                self.e_n.push(old.e_n[e] * keep);
+                self.e_w.push(old.e_w[e] * keep);
                 let c = old.e_child[e] as usize;
                 let child = if c != 0 && !old.nodes[c].pending {
                     let id = self.nodes.len();
@@ -776,7 +777,7 @@ impl Tree {
         let n: f64 = r.map(|i| self.e_n[self.nodes[0].first as usize + i]).sum();
         self.root_sent = true;
         self.root_v_raw = self.nodes[0].mem.v_raw;
-        self.reused = n as u64;
+        self.reused = (n / keep).round() as u64;
         self.reused
     }
 
@@ -873,8 +874,12 @@ impl PuctPoolV5 {
 
     /// positions: [(FEN đầu ván, [uci...])]. Thế cuối phải còn >= 2 nước hợp lệ.
     /// reuse: ván nào là đi tiếp (tối đa 8 nửa nước) của một cây cũ thì giữ lại nhánh tương ứng. Trả tổng lượt thăm giữ lại.
-    #[pyo3(signature = (positions, nodes=None, reuse=true))]
-    fn start(&mut self, py: Python<'_>, positions: Vec<(String, Vec<String>)>, nodes: Option<u64>, reuse: bool) -> PyResult<u64> {
+    /// keep: trọng lượng của lượt thăm cũ trong (0, 1]; 1 = như mới.
+    #[pyo3(signature = (positions, nodes=None, reuse=true, keep=1.0))]
+    fn start(&mut self, py: Python<'_>, positions: Vec<(String, Vec<String>)>, nodes: Option<u64>, reuse: bool, keep: f64) -> PyResult<u64> {
+        if !(keep > 0.0 && keep <= 1.0) {
+            return Err(PyValueError::new_err("start: keep phải trong (0, 1]"));
+        }
         if !self.counts.is_empty() {
             return Err(PyRuntimeError::new_err("start() khi còn lượt chưa apply()"));
         }
@@ -890,7 +895,7 @@ impl PuctPoolV5 {
                     if reuse {
                         for d in 0..=m.len().min(8) {
                             if let Some(&i) = index.get(&(f.as_str(), &m[..m.len() - d])) {
-                                t.graft_from(&old[i], &m[m.len() - d..]);
+                                t.graft_from(&old[i], &m[m.len() - d..], keep);
                                 t.inherit_memory(&old[i], mem);
                                 break;
                             }
@@ -1221,7 +1226,12 @@ mod tests {
         let b = t.most_visited();
         let mv = move_uci(&t.e_move[b]);
         let mut n = Tree::new(PAWN_END, &[mv.clone()], Some(500)).unwrap();
-        assert!(n.graft_from(&t, &[mv]) > 0);
+        assert!(n.graft_from(&t, &[mv.clone()], 1.0) > 0);
+        let mut h = Tree::new(PAWN_END, &[mv.clone()], Some(500)).unwrap();
+        assert_eq!(h.graft_from(&t, &[mv], 0.25), n.reused); // keep chỉ đổi trọng lượng, không đổi Q
+        for e in 0..n.e_n.len() {
+            assert!((h.e_n[e] - 0.25 * n.e_n[e]).abs() < 1e-9 && (h.e_w[e] - 0.25 * n.e_w[e]).abs() < 1e-9);
+        }
         n.inherit_memory(&t, &prm.memory);
         for (k, &(_, den)) in &n.memory {
             assert!(den <= t.memory[k].1 + 1e-6);

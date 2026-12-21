@@ -27,7 +27,8 @@ from search_v5 import LIGHT, PUCTv5  # noqa: E402
 
 BASE = {"q_init": 0.5, "c_puct": 1.75, "fpu": 0.15, "policy_temp": 1.0,
         "memory": 0.0, "mem_kappa": 30.0, "mem_alpha": 0.5, "mem_decay": 0.7,  # memory = lambda của "trí nhớ ảo tưởng" (0 = tắt)
-        "light": LIGHT, "light_sigma": 0.1, "light_tau": 3.0, "light_beta": 1.0}  # light = độ sáng "đèn soi góc chết" (0 = tắt)
+        "light": LIGHT, "light_sigma": 0.1, "light_tau": 3.0, "light_beta": 1.0,
+        "keep": 1.0}  # light = độ sáng "đèn soi góc chết" (0 = tắt)
 # thứ tự dò: tham số nghi ảnh hưởng nhiều nhất trước
 STEPS = [("q_init", [0.75, 0.25]), ("c_puct", [2.3, 1.35]), ("fpu", [0.3, 0.05]), ("policy_temp", [1.25, 0.85]),
          ("q_init", [0.9, 0.1]), ("c_puct", [2.8, 1.1])]
@@ -76,18 +77,22 @@ class Tuner:
         e.cache, e.stop = {}, threading.Event()
         e.pool = chess_v5_rust.PuctPoolV5(prm["c_puct"], prm["fpu"], prm["q_init"], self.a.vl_batch, 400_000, self.a.syzygy)
         e.set_memory(prm["memory"], prm["mem_kappa"], prm["mem_alpha"], prm["mem_decay"])
+        e.keep = prm["keep"]  # trọng lượng cây giữ lại từ nước trước
         e.set_light(prm["light"], prm["light_sigma"], prm["light_tau"], prm["light_beta"])
         return e
 
-    def match(self, pa: dict, pb: dict, off: int):
-        """A vs B, self.a.games ván. Trả (điểm A 0..1, ±Elo 95% theo cặp, w, d, l)."""
+    def match(self, pa: dict, pb: dict, off: int, deadline: float = float("inf")):
+        """A vs B, self.a.games ván (quá deadline thì dừng, chỉ tính các cặp khai cuộc đã xong cả hai ván). Trả (điểm A 0..1, ±Elo 95% theo cặp, w, d, l)."""
         A, B = self.engine(pa), self.engine(pb)
         n = self.a.games
         boards = [chess.Board(self.openings[(off + g // 2) % len(self.openings)]) for g in range(n)]
         a_white = [g % 2 == 0 for g in range(n)]
         res = [None] * n  # điểm của A
-        t0 = time.time()
-        while any(r is None for r in res):
+        t0 = last = time.time()
+        while any(r is None for r in res) and time.time() < deadline:
+            if time.time() - last > 60:
+                last = time.time()
+                print(f"    {sum(r is not None for r in res)}/{n} ván xong: +{res.count(1.0)} ={res.count(0.5)} -{res.count(0.0)} | {(last - t0) / 60:.1f} phút", flush=True)
             for eng, is_a in ((A, True), (B, False)):
                 idx = [g for g in range(n) if res[g] is None and (boards[g].turn == chess.WHITE) == (a_white[g] == is_a)]
                 if not idx:
@@ -101,26 +106,38 @@ class Tuner:
                         res[g] = 0.5
                     elif o is not None:
                         res[g] = 0.5 if o.winner is None else float((o.winner == chess.WHITE) == a_white[g])
+        done = [k for k in range(n // 2) if res[2 * k] is not None and res[2 * k + 1] is not None]
+        if 2 * len(done) < n:
+            print(f"    hết giờ: bỏ {n - 2 * len(done)} ván chưa xong cặp", flush=True)
+        res = [res[i] for k in done for i in (2 * k, 2 * k + 1)]
+        n = len(res)
+        if n == 0:
+            self.last_pairs = []
+            return 0.5, float("inf"), 0, 0, 0, time.time() - t0
         w = sum(r == 1.0 for r in res); l = sum(r == 0.0 for r in res); d = n - w - l
         pairs = self.last_pairs = [(res[2 * k] + res[2 * k + 1]) / 2 for k in range(n // 2)]
         return (w + 0.5 * d) / n, pair_ci(pairs), w, d, l, time.time() - t0
 
     def ab(self, over: dict):
         """BASE + over (A) vs BASE (B), nhiều trận khai cuộc khác nhau, cộng dồn tới hết giờ."""
-        cand, t_end, off, W, pairs, log = {**BASE, **over}, time.time() + self.a.minutes * 60, 0, [0, 0, 0], [], []
-        line = ""
-        while time.time() < t_end and off < len(self.openings):  # hết khai cuộc thì dừng: ván lặp lại không thêm thông tin
-            _, _, w, d, l, sec = self.match(cand, dict(BASE), off)
+        base = {**BASE, **self.a.base_over}
+        cand, t_end, off, W, pairs, log = {**base, **over}, time.time() + self.a.minutes * 60, 0, [0, 0, 0], [], []
+        line, sec = "", 0.0
+        # còn ít hơn một trận thì không mở trận mới: trận cắt sớm chỉ giữ lại ván ngắn => lệch
+        while time.time() + 0.9 * sec < t_end and off < len(self.openings):  # hết khai cuộc thì dừng: ván lặp lại không thêm thông tin
+            _, _, w, d, l, sec = self.match(cand, base, off, t_end)
             off += self.a.games // 2
             pairs += self.last_pairs
+            if not pairs:
+                break
             W = [x + y for x, y in zip(W, (w, d, l))]
             e, ci = elo(sum(pairs) / len(pairs)), pair_ci(pairs)
             verdict = "A MẠNH HƠN" if e > ci else "A YẾU HƠN" if e < -ci else "chưa phân biệt được"
-            line = f"{over} vs gốc ({self.a.nodes} nodes, {sum(W)} ván): +{W[0]} ={W[1]} -{W[2]} => {e:+.0f} ±{ci:.0f} Elo => {verdict} (trận này {sec / 60:.1f} phút)"
+            line = f"{over} vs {self.a.base_over or 'gốc'} ({self.a.nodes} nodes, {sum(W)} ván): +{W[0]} ={W[1]} -{W[2]} => {e:+.0f} ±{ci:.0f} Elo => {verdict} (trận này {sec / 60:.1f} phút)"
             print(line, flush=True)
             log.append(line)
             with open(self.a.out, "w", encoding="utf-8") as f:  # ngắt giữa chừng vẫn còn kết quả
-                json.dump({"ab": over, "log": log, "wdl": W, "elo": e, "ci": ci, "nodes": self.a.nodes}, f, ensure_ascii=False, indent=1)
+                json.dump({"ab": over, "base": base, "log": log, "wdl": W, "elo": e, "ci": ci, "nodes": self.a.nodes}, f, ensure_ascii=False, indent=1)
 
     def run(self):
         best, t_end, log, off = dict(BASE), time.time() + self.a.minutes * 60, [], 0
@@ -163,11 +180,12 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="tune_v5.json")
     ap.add_argument("--ab", action="append", default=[], metavar="TÊN=GIÁ_TRỊ",
                     help="Chỉ đấu BASE + các tham số này với BASE tới hết --minutes, vd --ab memory=0.4 (lặp lại được)")
+    ap.add_argument("--base", action="append", default=[], metavar="TÊN=GIÁ_TRỊ", help="Đổi BASE của bên B trong --ab, vd --base light=0")
     a = ap.parse_args()
     a.games -= a.games % 2
     if a.ab:
         try:
-            over = parse_over(a.ab)
+            over, a.base_over = parse_over(a.ab), parse_over(a.base)
         except ValueError as e:
             ap.error(str(e))
         Tuner(a).ab(over)

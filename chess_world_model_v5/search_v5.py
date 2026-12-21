@@ -192,6 +192,7 @@ class PUCTv5:
         self.vl_batch, self.c_puct, self.temp, self.q_init, self.fpu = vl_batch, c_puct, policy_temp, q_init, fpu
         self.cache: Dict[tuple, tuple] = {}
         self.stop = threading.Event()
+        self.keep = 1.0  # trọng lượng lượt thăm giữ lại từ nước trước (1 = như mới); < 1 thì ý kiến cũ dễ bị lật
         self.contempt = 0.0  # hòa kém hơn bao nhiêu với bên mình (bot); đặt từ ngoài   # đặt từ luồng khác để dừng search đang chạy (ponder)
         self.pool = None
         try:
@@ -495,7 +496,7 @@ class PUCTv5:
         if self.pool is not None:
             # ponder: gốc là lượt đối thủ => contempt đổi dấu (hòa với đối thủ "tốt hơn")
             self.pool.set_contempt(-self.contempt if ponder else self.contempt)
-            st.reused = self.pool.start([(board.root().fen(), [m.uci() for m in board.move_stack])], nodes)
+            st.reused = self.pool.start([(board.root().fen(), [m.uci() for m in board.move_stack])], nodes, **self._keep(ponder))
             self._run_pool(None if nodes is not None and not ponder else t0 + movetime, st, budget=nodes,
                            hard=t0 + hard if hard and hard > movetime else None, prev_q=prev_q, early=not ponder,
                            no_stop_before=t0 + min_time)
@@ -518,12 +519,16 @@ class PUCTv5:
                 out[i] = self._search_py(boards[i], movetime or 1.0, nodes, t0, SearchStats())
             return out
         st = SearchStats()
-        st.reused = self.pool.start([(boards[i].root().fen(), [m.uci() for m in boards[i].move_stack]) for i in todo], nodes)
+        st.reused = self.pool.start([(boards[i].root().fen(), [m.uci() for m in boards[i].move_stack]) for i in todo], nodes, **self._keep(False))
         self._run_pool(t0 + movetime if movetime else None, st, budget=nodes * len(todo) if nodes else None)
         sec = time.time() - t0
         for i, r in zip(todo, self.pool.results()):
             out[i] = self._result(r, sec, st, len(todo))
         return out
+
+    def _keep(self, ponder: bool) -> dict:
+        # ponder nối tiếp cây vừa nghĩ xong: không giảm (nếu không thì mỗi nước bị giảm hai lần)
+        return {} if ponder or self.keep == 1.0 else {"keep": self.keep}
 
     def _unstable(self, prev_q: Optional[float]) -> bool:
         rs = self.pool.root_status()
