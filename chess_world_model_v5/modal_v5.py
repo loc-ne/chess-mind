@@ -280,7 +280,7 @@ def tactics(tries: str = "light=1;memory=0.4;light=2;light=0.5", nodes: int = 60
 
 # Đấu hai bộ thông số search trên cùng model. minutes = thời gian đấu (chưa tính ~3 phút làm nóng); timeout = trần chi phí.
 @app.function(volumes={"/runs": runs_vol}, gpu="L4", cpu=2.0, memory=8192, timeout=1260, retries=0)
-def ab(a: str = "c_puct=0.5,light=2,memory=0.4", b: str = "c_puct=1.75,light=0,memory=0", nodes: int = 400, games: int = 100,
+def ab(a: str = "c_puct=0.5,light=2,memory=0.4", b: str = "c_puct=1.75,light=0,memory=0,reflex=0,forget=0", nodes: int = 400, games: int = 100,
        minutes: float = 15.0, ckpt: str = "/runs/v5_main/ckpt_best_infer.pt"):
     cmd = ["python", "tune_v5.py", "--ckpt", ckpt, "--nodes", str(nodes), "--games", str(games), "--minutes", str(minutes),
            "--out", "/runs/ab_v5.json"]

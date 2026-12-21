@@ -96,7 +96,7 @@ def main():
             ok += [solved(b, r.move, m) for (b, m, _, _), r in zip(part, e.search_many([x[0] for x in part], nodes=a.nodes))]
         return ok, time.time() - t
 
-    plain = {**BASE, "light": 0.0, "memory": 0.0}  # gốc = không đèn soi, không trí nhớ
+    plain = {**BASE, "light": 0.0, "memory": 0.0, "reflex": 0.0, "forget": 0.0}  # gốc = tắt hết
     base, sec = run(plain)
     pct = lambda ok, g: 100 * sum(o for o, k in zip(ok, g) if k) / max(1, sum(g))
     print(f"gốc ({sec:.0f}s): " + " | ".join(f"{k} {pct(base, g):.1f}%" for k, g in groups.items()), flush=True)

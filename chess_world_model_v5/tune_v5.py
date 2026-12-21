@@ -23,11 +23,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(os.path.dirname(HERE), "chess_world_model_v4.1_final"))
 import chess_v5_rust  # noqa: E402
-from search_v5 import LIGHT, PUCTv5  # noqa: E402
+from search_v5 import FORGET, LIGHT, REFLEX, PUCTv5  # noqa: E402
 
 BASE = {"q_init": 0.5, "c_puct": 1.75, "fpu": 0.15, "policy_temp": 1.0,
         "memory": 0.0, "mem_kappa": 30.0, "mem_alpha": 0.5, "mem_decay": 0.7,  # memory = lambda của "trí nhớ ảo tưởng" (0 = tắt)
         "light": LIGHT, "light_sigma": 0.1, "light_tau": 3.0, "light_beta": 1.0,
+        "reflex": REFLEX, "reflex_kappa": 20.0, "reflex_decay": 0.5,  # reflex = beta của "phản xạ" (0 = tắt)
+        "anchor": 1.0, "root_c": 1.0, "forget": FORGET,  # gamma của "quên nước dở" (0 = tắt)
         "keep": 1.0}  # light = độ sáng "đèn soi góc chết" (0 = tắt)
 # thứ tự dò: tham số nghi ảnh hưởng nhiều nhất trước
 STEPS = [("q_init", [0.75, 0.25]), ("c_puct", [2.3, 1.35]), ("fpu", [0.3, 0.05]), ("policy_temp", [1.25, 0.85]),
@@ -79,6 +81,9 @@ class Tuner:
         e.set_memory(prm["memory"], prm["mem_kappa"], prm["mem_alpha"], prm["mem_decay"])
         e.keep = prm["keep"]  # trọng lượng cây giữ lại từ nước trước
         e.set_light(prm["light"], prm["light_sigma"], prm["light_tau"], prm["light_beta"])
+        e.set_reflex(prm["reflex"], prm["reflex_kappa"], prm["reflex_decay"])
+        e.set_forget(prm["forget"])
+        e.set_focus(prm["anchor"], prm["root_c"])
         return e
 
     def match(self, pa: dict, pb: dict, off: int, deadline: float = float("inf")):

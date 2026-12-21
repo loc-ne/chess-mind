@@ -16,6 +16,21 @@
 //! P' = (1 - eps) * P + eps * T, T chỉ trên nước CƯỠNG BỨC (chiếu, ăn, phong cấp, dọa quân lớn hơn),
 //! T ~ exp(max(SEE, 0) / tau + beta * (q_wdl - v)); eps = eps0 + eps1 * min(1, |Q_con - v_thô| / sigma) * n / (n + 4):
 //! nút nào search thấy model đoán sai thì soi rộng hơn (n / (n + 4): vài lá đầu còn nhiễu).
+//!
+//! "Phản xạ" (set_reflex, mặc định TẮT): search dạy lại POLICY ngay trong ván. Nút có n = 8, 16, 32... lá đo policy đã bỏ lỡ gì:
+//! A(s, a) = Q(s, a) - sum_b P(b) Q(b) / sum_b P(b), b chạy trên các nước đã thăm, P = prior GỐC của model, Q từ value thô.
+//! Gom A (trọng số w = sqrt(số lá)) theo hai khóa: k1 = (bên, quân, ô đến); k2 = k1 + (quân, ô đến) của nước ngay trước.
+//! Ước lượng co hai tầng: a1 = S1 / (D1 + kappa); a2 = (S2 + kappa * a1) / (D2 + kappa), S = sum(w * A), D = sum(w).
+//! Prior của nút (tính lúc mở và lại ở mỗi mốc n): P' ~ P * exp(clamp(beta * a2, -3, 3)). Khi tính cho một nút thì TRỪ phần
+//! chính nút đó góp: chỉ học từ chỗ khác trong cây, không tự khen mình.
+//!
+//! "Quên nước dở" (set_forget, mặc định TẮT): PUCT lấy trung bình mọi lượt thăm nên lượt phí vào nước dở vẫn kéo lệch điểm nút.
+//! V(s) = (v0 + sum_b w_b Q_b) / (1 + sum_b w_b), w_b = m_b * exp(-gamma * sqrt(m_b) * max(0, Q* - Q_b)),
+//! m_b = số lá đã về, Q* = max_b (Q_b - 0.15 / sqrt(m_b)): càng chắc là dở thì càng bị quên. gamma = 0: đúng trung bình thường.
+//!
+//! "Neo + dồn gốc" (set_focus, mặc định anchor = 1, root_c = 1 = như cũ): anchor = trọng số của điểm model tại chính nút (v0) trong V(s)
+//! ở trên, tính như bấy nhiêu lá => nút ít lá bớt bị vài lá nhiễu lôi đi (chỉ có tác dụng khi forget > 0).
+//! root_c: nhân c_puct riêng ở GỐC; < 1 = dồn lượt thăm cho các nước đang dẫn.
 
 use crate::see::{see_move, see_val};
 use crate::action::{chess_to_canonical_board, flip_sq, move_to_canonical_aid};
@@ -79,6 +94,7 @@ impl Cache {
 struct Node {
     first: u32,
     n_moves: u16,
+    v0: f64, // value lúc mở nút, đã tính contempt (cho "quên nước dở")
     v: f64, // value dùng trong search (đã sửa theo trí nhớ nếu bật)
     hash: u64,
     expanded: bool,
@@ -124,6 +140,30 @@ impl Light {
     fn on(&self) -> bool {
         self.eps0 > 0.0 || self.eps1 > 0.0
     }
+}
+
+struct Reflex {
+    beta: f64,
+    kappa: f64,
+    decay: f64,
+}
+
+impl Reflex {
+    fn on(&self) -> bool {
+        self.beta > 0.0
+    }
+}
+
+const REPLY: u32 = 1 << 31; // đánh dấu khóa k2
+
+/// (quân, ô đến) của một nước, 9 bit, khác 0.
+fn move_sig(m: &Move) -> u32 {
+    ((m.role() as u32) << 6) | m.to() as u32
+}
+
+/// k2 của nước `m`; k1 = k2 & 0x3FF.
+fn reflex_key(m: &Move, white: bool, prev: u32) -> u32 {
+    REPLY | (prev << 10) | ((white as u32) << 9) | move_sig(m)
 }
 
 /// Nước cưỡng bức: ăn quân, phong cấp, chiếu, hoặc quân vừa đi dọa một quân đối phương có giá trị lớn hơn nó.
@@ -233,6 +273,10 @@ struct Tree {
     nodes: Vec<Node>,
     e_move: Vec<Move>,
     e_p: Vec<f64>,
+    e_raw: Vec<f64>, // prior gốc của model (e_p = prior dùng trong search, đã qua phản xạ nếu bật)
+    e_m: Vec<f64>, // số lá đã về qua cạnh (e_n trừ virtual loss)
+    e_key: Vec<u32>, // khóa phản xạ k2
+    e_c: Vec<(f64, f64)>, // phần cạnh này đang góp vào bảng phản xạ (S, D)
     e_q: Vec<f32>, // q_wdl (W + 0.5D, góc nhìn bên đi tại nút); NaN = không có
     e_t: Vec<f32>, // T của đèn soi (0 = nước không cưỡng bức hoặc đèn tắt)
     e_n: Vec<f64>,
@@ -246,6 +290,7 @@ struct Tree {
     root_v_raw: f64,
     idle: u32,
     done: bool,
+    reflex: HashMap<u32, (f64, f64)>, // khóa k1 / k2 -> (S, D)
     memory: HashMap<u64, (f64, f64)>, // khóa -> (sum w*delta, sum w)
 }
 
@@ -259,6 +304,10 @@ struct Params {
     cache: Cache,
     memory: Memory,
     light: Light,
+    reflex: Reflex,
+    forget: f64,
+    anchor: f64,
+    root_c: f64,
     contempt: f64, // hòa kém hơn bao nhiêu với bên đi ở GỐC (dương = gốc không muốn hòa); hòa của đối phương tốt lên tương ứng
 }
 
@@ -334,6 +383,10 @@ impl Tree {
             nodes: Vec::with_capacity(4096),
             e_move: Vec::new(),
             e_p: Vec::new(),
+            e_raw: Vec::new(),
+            e_key: Vec::new(),
+            e_m: Vec::new(),
+            e_c: Vec::new(),
             e_q: Vec::new(),
             e_t: Vec::new(),
             e_n: Vec::new(),
@@ -347,9 +400,10 @@ impl Tree {
             root_v_raw: 0.5,
             idle: 0,
             done: false,
+            reflex: HashMap::new(),
             memory: HashMap::new(),
         };
-        t.nodes.push(Node { first: 0, n_moves: 0, v: 0.5, hash: h, expanded: false, terminal: false, pending: true, mem: NodeMem::default(), lit: false });
+        t.nodes.push(Node { first: 0, n_moves: 0, v0: 0.5, v: 0.5, hash: h, expanded: false, terminal: false, pending: true, mem: NodeMem::default(), lit: false });
         Ok(t)
     }
 
@@ -415,6 +469,7 @@ impl Tree {
         let fpu = if any { nd.v - prm.fpu * f64::sqrt(p_vis) } else { nd.v };
         let sq = f64::max(n_sum, 1.0).sqrt();
         let eps = if nd.lit { self.epsilon(&nd.mem, &prm.light) } else { 0.0 };
+        let c_puct = if node == 0 { prm.c_puct * prm.root_c } else { prm.c_puct };
         let (mut best, mut best_s) = (r.start, f64::NEG_INFINITY);
         for i in r {
             let n = self.e_n[i];
@@ -425,7 +480,7 @@ impl Tree {
                 if qi.is_nan() { fpu } else { prm.q_init * qi as f64 + (1.0 - prm.q_init) * fpu }
             };
             let p = if eps > 0.0 { (1.0 - eps) * self.e_p[i] + eps * self.e_t[i] as f64 } else { self.e_p[i] };
-            let s = q + prm.c_puct * p * (sq / (1.0 + n));
+            let s = q + c_puct * p * (sq / (1.0 + n));
             if s > best_s {
                 best = i;
                 best_s = s;
@@ -436,14 +491,35 @@ impl Tree {
 
     /// leaf_value theo bên đi tại lá; draw = xác suất hòa của lá. Contempt: lá cùng bên với gốc (đường đi chẵn) thì hòa
     /// bị trừ contempt, lá của đối phương thì hòa được cộng.
-    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64, draw: f64, contempt: f64) {
+    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64, draw: f64, contempt: f64, forget: f64, anchor: f64) {
         let s = if path.len() % 2 == 0 { 1.0 } else { -1.0 };
         let leaf_value = leaf_value - s * contempt * draw;
         let mut v = 1.0 - leaf_value;
-        for &(_, e) in path.iter().rev() {
-            self.e_w[e as usize] += v;
+        for (k, &(_, e)) in path.iter().enumerate().rev() {
+            let e = e as usize;
+            self.e_m[e] += 1.0;
+            if forget > 0.0 && k + 1 < path.len() {
+                self.e_w[e] = self.e_m[e] * (1.0 - self.pooled(path[k + 1].0, forget, anchor));
+            } else {
+                self.e_w[e] += v;
+            }
             v = 1.0 - v;
         }
+    }
+
+    /// Điểm của nút khi đã quên bớt các nước dở (góc nhìn bên đi tại nút).
+    fn pooled(&self, node: u32, gamma: f64, anchor: f64) -> f64 {
+        let nd = &self.nodes[node as usize];
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let seen = || r.clone().filter(|&i| self.e_m[i] > 0.0).map(|i| (self.e_m[i], self.e_w[i] / self.e_m[i]));
+        let top = seen().map(|(m, q)| q - 0.15 / m.sqrt()).fold(f64::NEG_INFINITY, f64::max);
+        let (mut a, mut b) = (anchor * nd.v0, anchor);
+        for (m, q) in seen() {
+            let w = m * (-gamma * m.sqrt() * (top - q).max(0.0)).exp();
+            a += w * q;
+            b += w;
+        }
+        a / b
     }
 
     fn epsilon(&self, m: &NodeMem, l: &Light) -> f64 {
@@ -478,7 +554,7 @@ impl Tree {
     /// Ghi value THÔ của một lá vào mọi nút trên đường đi (đèn soi cũng cần); nếu trí nhớ bật thì cập nhật phần góp trong bảng.
     fn remember(&mut self, path: &[(u32, u32)], raw_leaf: f64, prm: &Params) {
         let mem = &prm.memory;
-        if !mem.on() && !prm.light.on() {
+        if !mem.on() && !prm.light.on() && !prm.reflex.on() {
             return;
         }
         let mut v = 1.0 - raw_leaf;
@@ -499,6 +575,94 @@ impl Tree {
             m.c_den = den;
             v = 1.0 - v;
         }
+        if prm.reflex.on() {
+            for &(node, _) in path.iter().rev() {
+                let n = self.nodes[node as usize].mem.n as u64;
+                if n >= 8 && n.is_power_of_two() {
+                    self.learn(node);
+                    self.reprior(node, &prm.reflex);
+                }
+            }
+        }
+    }
+
+    /// Phản xạ: tính lại phần nút này góp vào bảng, từ value thô của các con (không contempt, không virtual loss).
+    fn learn(&mut self, node: u32) {
+        let nd = &self.nodes[node as usize];
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let mut seen: Vec<(usize, f64, f64)> = Vec::new();
+        let (mut pq, mut ps) = (0.0, 0.0);
+        for i in r {
+            let c = &self.nodes[self.e_child[i] as usize];
+            if self.e_child[i] == 0 || c.pending {
+                continue;
+            }
+            let (q, n) = if c.terminal { (1.0 - c.v, self.e_n[i].max(1.0)) } else { (1.0 - (c.mem.v_raw + c.mem.w) / (1.0 + c.mem.n), 1.0 + c.mem.n) };
+            let p = self.e_raw[i].max(1e-9);
+            pq += p * q;
+            ps += p;
+            seen.push((i, q, n));
+        }
+        if seen.len() < 2 {
+            return;
+        }
+        for (i, q, n) in seen {
+            let w = n.sqrt();
+            let new = (w * (q - pq / ps), w);
+            let old = std::mem::replace(&mut self.e_c[i], new);
+            for k in [self.e_key[i], self.e_key[i] & 0x3FF] {
+                let e = self.reflex.entry(k).or_insert((0.0, 0.0));
+                e.0 += new.0 - old.0;
+                e.1 += new.1 - old.1;
+            }
+        }
+    }
+
+    /// Phản xạ: P' của nút từ prior gốc và bảng hiện tại (trừ phần nút này góp).
+    fn reprior(&mut self, node: u32, x: &Reflex) {
+        if !x.on() || self.reflex.is_empty() {
+            return;
+        }
+        let nd = &self.nodes[node as usize];
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let (mut s0, mut s1) = (0.0, 0.0);
+        for i in r.clone() {
+            let own = self.e_c[i];
+            let get = |k: u32| self.reflex.get(&k).map_or((0.0, 0.0), |t| (t.0 - own.0, (t.1 - own.1).max(0.0)));
+            let (n1, d1) = get(self.e_key[i] & 0x3FF);
+            let (n2, d2) = get(self.e_key[i]);
+            let a = (n2 + x.kappa * n1 / (d1 + x.kappa)) / (d2 + x.kappa);
+            self.e_p[i] = self.e_raw[i] * (x.beta * a).clamp(-3.0, 3.0).exp();
+            s0 += self.e_raw[i];
+            s1 += self.e_p[i];
+        }
+        if s1 > 0.0 {
+            r.for_each(|i| self.e_p[i] *= s0 / s1);
+        }
+    }
+
+    /// Nhận bảng phản xạ của nước trước: phần của các nút còn giữ thì nguyên vẹn, phần còn lại nhân decay.
+    fn inherit_reflex(&mut self, old: &Tree, x: &Reflex) {
+        if !x.on() {
+            return;
+        }
+        let mut live: HashMap<u32, (f64, f64)> = HashMap::new();
+        for (&k2, c) in self.e_key.iter().zip(&self.e_c).filter(|(_, c)| c.1 > 0.0) {
+            for k in [k2, k2 & 0x3FF] {
+                let e = live.entry(k).or_insert((0.0, 0.0));
+                e.0 += c.0;
+                e.1 += c.1;
+            }
+        }
+        self.reflex = old
+            .reflex
+            .iter()
+            .filter_map(|(&k, &(num, den))| {
+                let (ln, ld) = live.get(&k).copied().unwrap_or((0.0, 0.0));
+                let d = ld + x.decay * (den - ld).max(0.0);
+                (ld > 0.0 || d >= 0.5).then_some((k, (ln + x.decay * (num - ln), d)))
+            })
+            .collect();
     }
 
     /// Value của lá sau khi sửa theo trí nhớ; đồng thời ghi khóa và value thô vào nút.
@@ -539,14 +703,19 @@ impl Tree {
             .collect();
     }
 
-    fn expand(&mut self, node: u32, moves: &MoveList, p: &[f32], q: &[f32], v: f64) {
+    fn expand(&mut self, node: u32, prev: Option<u32>, white: bool, moves: &MoveList, p: &[f32], q: &[f32], v: f64) {
         let first = self.e_move.len() as u32;
+        let prev = prev.map_or(0, |e| move_sig(&self.e_move[e as usize]));
         for (k, m) in moves.iter().enumerate() {
             self.e_move.push(m.clone());
             self.e_p.push(p[k] as f64);
+            self.e_raw.push(p[k] as f64);
+            self.e_key.push(reflex_key(m, white, prev));
+            self.e_c.push((0.0, 0.0));
             self.e_q.push(q[k]);
             self.e_t.push(0.0);
             self.e_n.push(0.0);
+            self.e_m.push(0.0);
             self.e_w.push(0.0);
             self.e_child.push(0);
         }
@@ -610,7 +779,7 @@ impl Tree {
                 self.stats.nodes += 1;
                 self.stats.terminal_hits += 1;
                 self.depth(path.len());
-                self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt);
+                self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt, prm.forget, prm.anchor);
                 self.remember(&path, v, prm);
                 return Descend::Revisit;
             }
@@ -623,14 +792,14 @@ impl Tree {
         let id = self.nodes.len() as u32;
         self.e_child[path.last().unwrap().1 as usize] = id;
         self.nodes.push(Node {
-            first: 0, n_moves: 0, v: exact.unwrap_or(0.5), hash: h, expanded: false, terminal: exact.is_some(),
+            first: 0, n_moves: 0, v0: 0.5, v: exact.unwrap_or(0.5), hash: h, expanded: false, terminal: exact.is_some(),
             pending: exact.is_none(), mem: NodeMem::default(), lit: false,
         });
         if let Some(v) = exact {
             self.stats.tb_hits += from_tb as u64;
             self.stats.nodes += 1;
             self.stats.terminal_hits += 1;
-            self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt);
+            self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt, prm.forget, prm.anchor);
             self.remember(&path, v, prm);
             return Descend::New;
         }
@@ -639,11 +808,13 @@ impl Tree {
         if let Some(hit) = key.as_ref().and_then(|k| prm.cache.get(k)) {
             if hit.p.len() == legal.len() {
                 let v = self.corrected(id, &pos, hit.v as f64, &prm.memory);
-                self.expand(id, &legal, &hit.p, &hit.q, v);
+                self.expand(id, path.last().map(|x| x.1), pos.turn().is_white(), &legal, &hit.p, &hit.q, v);
+                self.reprior(id, &prm.reflex);
                 self.shine(id, &pos, hit.v as f64, &prm.light);
                 self.stats.nodes += 1;
                 self.stats.cache_hits += 1;
-                self.backup(&path, v, hit.d as f64, prm.contempt);
+                self.nodes[id as usize].v0 = v - if path.len() % 2 == 0 { 1.0 } else { -1.0 } * prm.contempt * hit.d as f64;
+                self.backup(&path, v, hit.d as f64, prm.contempt, prm.forget, prm.anchor);
                 self.remember(&path, hit.v as f64, prm);
                 return Descend::New;
             }
@@ -743,9 +914,13 @@ impl Tree {
         self.nodes.clear();
         self.e_move.clear();
         self.e_p.clear();
+        self.e_raw.clear();
+        self.e_key.clear();
+        self.e_c.clear();
         self.e_q.clear();
         self.e_t.clear();
         self.e_n.clear();
+        self.e_m.clear();
         self.e_w.clear();
         self.e_child.clear();
         self.nodes.push(rn.clone());
@@ -756,10 +931,14 @@ impl Tree {
             for e in on.first as usize..on.first as usize + on.n_moves as usize {
                 self.e_move.push(old.e_move[e].clone());
                 self.e_p.push(old.e_p[e]);
+                self.e_raw.push(old.e_raw[e]);
+                self.e_key.push(old.e_key[e]);
+                self.e_c.push(old.e_c[e]);
                 self.e_q.push(old.e_q[e]);
                 self.e_t.push(old.e_t[e]);
                 self.e_n.push(old.e_n[e] * keep);
                 self.e_w.push(old.e_w[e] * keep);
+                self.e_m.push(old.e_m[e] * keep);
                 let c = old.e_child[e] as usize;
                 let child = if c != 0 && !old.nodes[c].pending {
                     let id = self.nodes.len();
@@ -824,7 +1003,8 @@ impl Tree {
             let p = &priors[k * l..k * l + n];
             let q = &qinit[k * l..k * l + n];
             let vc = self.corrected(j.node, &j.pos, v as f64, &prm.memory);
-            self.expand(j.node, &j.moves, p, q, vc);
+            self.expand(j.node, j.path.last().map(|x| x.1), j.pos.turn().is_white(), &j.moves, p, q, vc);
+            self.reprior(j.node, &prm.reflex);
             self.shine(j.node, &j.pos, v as f64, &prm.light);
             if let Some(key) = j.key {
                 prm.cache.put(key, CacheEntry { v, d, p: p.into(), q: q.into() });
@@ -832,7 +1012,8 @@ impl Tree {
             if j.node == 0 {
                 self.root_v_raw = v as f64;
             }
-            self.backup(&j.path, vc, d as f64, prm.contempt);
+            self.nodes[j.node as usize].v0 = vc - if j.path.len() % 2 == 0 { 1.0 } else { -1.0 } * prm.contempt * d as f64;
+            self.backup(&j.path, vc, d as f64, prm.contempt, prm.forget, prm.anchor);
             self.remember(&j.path, v as f64, prm);
             self.stats.nodes += 1;
             self.stats.gpu_evals += 1;
@@ -866,7 +1047,8 @@ impl PuctPoolV5 {
         Ok(Self {
             prm: Params { c_puct, fpu, q_init, vl_batch: vl_batch.max(1), tb, tb_max, cache: Cache::new(cache_size), contempt: 0.0,
                 memory: Memory { lambda: 0.0, kappa: 30.0, alpha: 0.5, decay: 0.7 },
-                light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 } },
+                light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 },
+                reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0 },
             trees: Vec::new(),
             counts: VecDeque::new(),
         })
@@ -885,6 +1067,7 @@ impl PuctPoolV5 {
         }
         let old = std::mem::take(&mut self.trees);
         let mem = &self.prm.memory;
+        let rfx = &self.prm.reflex;
         let index: HashMap<(&str, &[String]), usize> =
             old.iter().enumerate().map(|(i, t)| ((t.fen.as_str(), t.ucis.as_slice()), i)).collect();
         let r: Result<Vec<Tree>, String> = py.allow_threads(|| {
@@ -897,6 +1080,7 @@ impl PuctPoolV5 {
                             if let Some(&i) = index.get(&(f.as_str(), &m[..m.len() - d])) {
                                 t.graft_from(&old[i], &m[m.len() - d..], keep);
                                 t.inherit_memory(&old[i], mem);
+                                t.inherit_reflex(&old[i], rfx);
                                 break;
                             }
                         }
@@ -1036,6 +1220,46 @@ impl PuctPoolV5 {
         Ok(())
     }
 
+    /// Phản xạ (xem đầu file): beta = 0 là tắt. Đổi tham số thì bỏ các cây đang giữ.
+    #[pyo3(signature = (beta, kappa=20.0, decay=0.5))]
+    fn set_reflex(&mut self, beta: f64, kappa: f64, decay: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_reflex() khi còn lượt chưa apply()"));
+        }
+        if !(beta >= 0.0 && beta.is_finite()) || !(kappa > 0.0) || !(0.0..=1.0).contains(&decay) {
+            return Err(PyValueError::new_err("set_reflex: cần beta >= 0, kappa > 0, decay trong [0, 1]"));
+        }
+        self.prm.reflex = Reflex { beta, kappa, decay };
+        self.trees.clear();
+        Ok(())
+    }
+
+    /// Quên nước dở (xem đầu file): gamma = 0 là tắt. Đổi tham số thì bỏ các cây đang giữ.
+    fn set_forget(&mut self, gamma: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_forget() khi còn lượt chưa apply()"));
+        }
+        if !(gamma >= 0.0 && gamma.is_finite()) {
+            return Err(PyValueError::new_err("set_forget: cần gamma >= 0"));
+        }
+        self.prm.forget = gamma;
+        self.trees.clear();
+        Ok(())
+    }
+
+    /// Neo + dồn gốc (xem đầu file): (1, 1) = như cũ. Đổi tham số thì bỏ các cây đang giữ.
+    fn set_focus(&mut self, anchor: f64, root_c: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_focus() khi còn lượt chưa apply()"));
+        }
+        if !(anchor > 0.0 && anchor.is_finite()) || !(root_c > 0.0 && root_c.is_finite()) {
+            return Err(PyValueError::new_err("set_focus: cần anchor > 0, root_c > 0"));
+        }
+        (self.prm.anchor, self.prm.root_c) = (anchor, root_c);
+        self.trees.clear();
+        Ok(())
+    }
+
     /// values (N,), priors (N,L), qinit (N,L) cùng thứ tự với aids của collect(); qinit NaN = không có q_wdl.
     /// draws (N,): xác suất hòa của từng lá (cho contempt; bỏ trống = 0).
     #[pyo3(signature = (values, priors, qinit, draws=None))]
@@ -1088,7 +1312,7 @@ impl PuctPoolV5 {
                     if t.e_n[i] > t.e_n[best] || (t.e_n[i] == t.e_n[best] && qn(i) > qn(best)) {
                         best = i;
                     }
-                    if t.e_p[i] > t.e_p[raw] {
+                    if t.e_raw[i] > t.e_raw[raw] {
                         raw = i;
                     }
                 }
@@ -1177,7 +1401,8 @@ mod tests {
     fn params(lambda: f64) -> Params {
         Params { c_puct: 1.75, fpu: 0.15, q_init: 0.5, vl_batch: 8, tb: None, tb_max: 0, cache: Cache::new(10_000), contempt: 0.1,
                  memory: Memory { lambda, kappa: 30.0, alpha: 0.5, decay: 0.7 },
-                 light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 } }
+                 light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 },
+                 reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0 }
     }
 
     /// Model giả: value theo hash thế cờ cộng thiên lệch `bias` cho bên Trắng, prior đều.
@@ -1261,6 +1486,77 @@ mod tests {
         }
         let v = t.corrected(0, &pos, 0.65, mem);
         assert!((v - (0.65 - 0.4 * 0.15 * 20.0 / 50.0)).abs() < 1e-9, "{v}");
+    }
+
+    #[test]
+    fn reflex_table_equals_sum_of_edges_and_survives_moves() {
+        let mut prm = params(0.0);
+        prm.reflex.beta = 10.0;
+        let check = |t: &Tree| {
+            let mut sum: HashMap<u32, (f64, f64)> = HashMap::new();
+            for (&k2, c) in t.e_key.iter().zip(&t.e_c).filter(|(_, c)| c.1 > 0.0) {
+                for k in [k2, k2 & 0x3FF] {
+                    let e = sum.entry(k).or_insert((0.0, 0.0));
+                    e.0 += c.0;
+                    e.1 += c.1;
+                }
+            }
+            assert_eq!(sum.len(), t.reflex.len());
+            for (k, (a, b)) in sum {
+                let (x, y) = t.reflex[&k];
+                assert!((a - x).abs() < 1e-6 && (b - y).abs() < 1e-6);
+            }
+            for n in t.nodes.iter().filter(|n| n.expanded) {
+                let r = n.first as usize..n.first as usize + n.n_moves as usize;
+                assert!((t.e_p[r].iter().sum::<f64>() - 1.0).abs() < 1e-4); // vẫn là phân phối
+            }
+        };
+        let mut t = Tree::new(PAWN_END, &[], Some(1500)).unwrap();
+        run_fake(&mut t, &prm, 0.0);
+        check(&t);
+        assert!(t.e_p.iter().zip(&t.e_raw).any(|(a, b)| (a / b - 1.0).abs() > 0.05));
+        let mv = move_uci(&t.e_move[t.most_visited()]);
+        let mut n = Tree::new(PAWN_END, &[mv.clone()], Some(500)).unwrap();
+        assert!(n.graft_from(&t, &[mv], 1.0) > 0);
+        n.inherit_reflex(&t, &prm.reflex);
+        assert!(!n.reflex.is_empty());
+        run_fake(&mut n, &prm, 0.0);
+        assert!(n.reflex.values().all(|x| x.0.is_finite() && x.1 > -1e-6));
+    }
+
+    #[test]
+    fn forget_limits() {
+        // gamma ~ 0 phải ra đúng trung bình thường; gamma lớn thì nút gần với nước tốt nhất hơn
+        let run = |g: f64| {
+            let mut prm = params(0.0);
+            prm.forget = g;
+            let mut t = Tree::new(PAWN_END, &[], Some(1500)).unwrap();
+            run_fake(&mut t, &prm, 0.0);
+            assert!(t.e_n.iter().zip(&t.e_m).all(|(a, b)| a == b)); // xong thì không còn virtual loss
+            t
+        };
+        let (a, b, c) = (run(0.0), run(1e-300), run(5.0));
+        assert_eq!(a.e_n, b.e_n);
+        assert!(a.e_w.iter().zip(&b.e_w).all(|(x, y)| (x - y).abs() < 1e-6));
+        // 100 lá ở q = 0.6 và 100 lá ở q = 0.4: trung bình 0.5, quên thì theo đúng công thức
+        let mut t = run(0.0);
+        t.e_m.iter_mut().for_each(|m| *m = 0.0);
+        (t.e_m[0], t.e_w[0], t.e_m[1], t.e_w[1], t.nodes[0].v0) = (100.0, 60.0, 100.0, 40.0, 0.5);
+        assert!((t.pooled(0, 0.0, 200.0) - 0.5).abs() < 1e-12);
+        t.nodes[0].v0 = 0.8;
+        assert!((t.pooled(0, 0.0, 200.0) - 0.65).abs() < 1e-12); // neo nặng bằng 200 lá => chính giữa
+        t.nodes[0].v0 = 0.5;
+        assert!((t.pooled(0, 0.0, 1.0) - 0.5).abs() < 1e-12);
+        let w = 100.0 * (-10.0f64 * (0.6 - 0.015 - 0.4)).exp();
+        assert!((t.pooled(0, 1.0, 1.0) - (0.5 + 60.0 + 0.4 * w) / (101.0 + w)).abs() < 1e-12);
+        assert!(c.e_w.iter().zip(&c.e_m).all(|(w, m)| *w >= -1e-9 - 0.2 * m && *w <= 1.2 * m + 1e-9));
+    }
+
+    #[test]
+    fn reflex_off_keeps_the_model_prior() {
+        let mut t = Tree::new(PAWN_END, &[], Some(800)).unwrap();
+        run_fake(&mut t, &params(0.0), 0.2);
+        assert!(t.reflex.is_empty() && t.e_p == t.e_raw);
     }
 
     #[test]

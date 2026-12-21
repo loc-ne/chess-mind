@@ -12,7 +12,7 @@ OPP = globals().get("OPP", "v41")
 NODES = globals().get("NODES", 800)
 NODES_B = globals().get("NODES_B", NODES)
 GAMES = globals().get("GAMES", 200)                 # chẵn: mỗi khai cuộc 2 ván đổi màu
-SEARCH_A = globals().get("SEARCH_A", "q_init=0.5")  # v5: c_puct, fpu, policy_temp, q_init, light (mặc định 2), memory (mặc định 0)
+SEARCH_A = globals().get("SEARCH_A", "q_init=0.5")  # v5: c_puct, fpu, policy_temp, q_init, light (mặc định 2), memory (mặc định 0), reflex (5), forget (8)
 SEARCH_B = globals().get("SEARCH_B", "q_init=0.5" if OPP == "self" else "")
 WDL_B = globals().get("WDL_B", 0.5)                 # v4.1: phần value lấy từ head WDL (như kaggle_solo)
 GRAPHS = globals().get("GRAPHS", True)             # v5: compile + CUDA graphs (làm nóng vài phút, chạy nhanh hơn)

@@ -155,12 +155,17 @@ class SearchResult:
 
 # Đèn soi góc chết: mức mặc định (chủ repo chốt 21/12/2026 theo tactics_v5.py: góc chết 34.5% -> 69.0%; CHƯA có Elo). 0 = tắt.
 LIGHT = 2.0
+# Quên nước dở + phản xạ: chủ repo chốt bật 21/12/2026 theo tự đấu bằng model ĐỒ CHƠI; CHƯA đo với v5_main. 0 = tắt.
+FORGET = 8.0
+REFLEX = 5.0
 
 
 class PUCTv5:
     def __init__(self, ckpt: str, device: Optional[torch.device] = None, vl_batch: int = 32, c_puct: float = 1.75,
                  policy_temp: float = 1.0, q_init: float = 0.5, fpu: float = 0.15, syzygy_path: Optional[str] = None,
-                 compile_model: bool = False, cuda_graphs: bool = False, memory: float = 0.0, light: float = LIGHT):
+                 compile_model: bool = False, cuda_graphs: bool = False, memory: float = 0.0, light: float = LIGHT,
+                 reflex: float = REFLEX, forget: float = FORGET,
+                 anchor: float = 1.0, root_c: float = 1.0):
         self.dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ck = torch.load(ckpt, map_location="cpu", weights_only=False)
         self.cfg = V5Config(**ck["cfg"])
@@ -203,6 +208,9 @@ class PUCTv5:
             pass
         self.set_memory(memory)
         self.set_light(light)
+        self.set_reflex(reflex)
+        self.set_forget(forget)
+        self.set_focus(anchor, root_c)
         self.tb, self.tb_max = None, 0
         if syzygy_path:
             import chess.syzygy
@@ -226,6 +234,30 @@ class PUCTv5:
             self.light = 0.0  # search Python dự phòng không có đèn soi
         elif scale:
             raise RuntimeError("Đèn soi cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+
+    def set_reflex(self, beta: float, kappa: float = 20.0, decay: float = 0.5) -> None:
+        """"Phản xạ" (search.rs): search sửa prior ngay trong ván. beta = 0 tắt; 5 = mức thử đầu tiên. Chỉ có trong search Rust."""
+        self.reflex = beta if self.pool is not None else 0.0  # search Python dự phòng không có
+        if self.pool is not None and hasattr(self.pool, "set_reflex"):
+            self.pool.set_reflex(beta, kappa, decay)
+        elif beta and self.pool is not None:
+            raise RuntimeError("Phản xạ cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+
+    def set_forget(self, gamma: float) -> None:
+        """"Quên nước dở" (search.rs): bớt trọng số lượt thăm đã phí vào nước dở. 0 tắt; 8 = mức thử đầu tiên. Chỉ có trong search Rust."""
+        self.forget = gamma if self.pool is not None else 0.0  # search Python dự phòng không có
+        if self.pool is not None and hasattr(self.pool, "set_forget"):
+            self.pool.set_forget(gamma)
+        elif gamma and self.pool is not None:
+            raise RuntimeError("Quên nước dở cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+
+    def set_focus(self, anchor: float = 1.0, root_c: float = 1.0) -> None:
+        """"Neo + dồn gốc" (search.rs): (1, 1) = như cũ; (3, 0.6) = mức thắng ở đồ chơi. anchor cần forget > 0. Chỉ có trong search Rust."""
+        self.anchor, self.root_c = anchor, root_c
+        if self.pool is not None and hasattr(self.pool, "set_focus"):
+            self.pool.set_focus(anchor, root_c)
+        elif (anchor, root_c) != (1.0, 1.0):
+            raise RuntimeError("Neo + dồn gốc cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
 
     # ------------------------------------------------------------ model
     @torch.no_grad()

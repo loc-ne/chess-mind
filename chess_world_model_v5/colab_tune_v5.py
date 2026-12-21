@@ -13,6 +13,7 @@ NODES = globals().get("NODES", 300)      # nodes mỗi nước khi đấu
 GAMES = globals().get("GAMES", 96)       # ván mỗi trận (nhiều = chính xác hơn, chậm hơn)
 CKPT = globals().get("CKPT", "")
 AB = globals().get("AB", [])              # [] = dò lần lượt mọi tham số; ["memory=0.4"] = chỉ đấu bộ này với mặc định
+BASE_B = globals().get("BASE_B", [])      # đổi bên B của AB, vd ["c_puct=1.75", "light=0"]; [] = mặc định
 TACTICS = globals().get("TACTICS", [])    # khác [] = chạy tactics_v5.py với từng bộ này thay cho đấu
 REPO = "/content/chess-mind"
 V5, V41 = f"{REPO}/chess_world_model_v5", f"{REPO}/chess_world_model_v4.1_final"
@@ -42,7 +43,7 @@ sh(f"rm -rf {TMP}/w5 && cd {V5}/rust/chess_v5_rust && maturin build --release -q
 syz = ["--syzygy", f"{TMP}/syzygy"] if sh(f"cd {V41} && {sys.executable} scripts/download_syzygy.py {TMP}/syzygy", must=False) == 0 else []
 out = "/content/ab_v5.json" if AB else "/content/tune_v5.json"
 cmd = [sys.executable, "-u", "tune_v5.py", "--ckpt", ck, "--nodes", str(NODES), "--games", str(GAMES),
-       "--minutes", str(MINUTES), "--out", out, *syz, *(x for v in AB for x in ("--ab", v))]
+       "--minutes", str(MINUTES), "--out", out, *syz, *(x for v in AB for x in ("--ab", v)), *(x for v in BASE_B for x in ("--base", v))]
 if TACTICS:
     out = "/content/tactics_v5.json"
     cmd = [sys.executable, "-u", "tactics_v5.py", "--ckpt", ck, "--nodes", str(NODES), "--out", out, *(x for v in TACTICS for x in ("--try", v))]
