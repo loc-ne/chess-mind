@@ -261,3 +261,18 @@ def duel(a: str = "/runs/v5_subtle_ft1/ckpt_best_infer.pt", b: str = "/runs/v5_m
     runs_vol.commit()
     if code:
         raise SystemExit(f"LỖI: mã thoát {code}")
+
+
+# Bài thi chiến thuật (tactics_v5.py): rẻ hơn đấu Elo nhiều. timeout = trần chi phí (~0.9 USD/giờ => 20 phút ~0.3 USD).
+@app.function(image=image.add_local_file(REPO / "vocab" / "actions_1858.json", "/repo/vocab/actions_1858.json")
+              .add_local_file(REPO / "output" / "a_puzzle.parquet", "/repo/output/a_puzzle.parquet"),
+              volumes={"/runs": runs_vol}, gpu="L4", cpu=2.0, memory=8192, timeout=1200, retries=0)
+def tactics(tries: str = "light=1;memory=0.4;light=2;light=0.5", nodes: int = 600, count: int = 1000,
+            ckpt: str = "/runs/v5_main/ckpt_best_infer.pt"):
+    """tries: các bộ tham số cách nhau dấu ';', mỗi bộ dạng TÊN=SỐ[,TÊN=SỐ...]."""
+    cmd = ["python", "tactics_v5.py", "--ckpt", ckpt, "--nodes", str(nodes), "--count", str(count), "--out", "/runs/tactics_v5.json"]
+    for t in tries.split(";"):
+        cmd += ["--try", t]
+    code = _run(cmd, cwd=V5, vols=(runs_vol,), commit_every=60.0)
+    if code:
+        raise SystemExit(f"LỖI: mã thoát {code}")

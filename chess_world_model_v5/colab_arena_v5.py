@@ -12,7 +12,7 @@ OPP = globals().get("OPP", "v41")
 NODES = globals().get("NODES", 800)
 NODES_B = globals().get("NODES_B", NODES)
 GAMES = globals().get("GAMES", 200)                 # chẵn: mỗi khai cuộc 2 ván đổi màu
-SEARCH_A = globals().get("SEARCH_A", "q_init=0.5")  # v5: c_puct, fpu, policy_temp, q_init
+SEARCH_A = globals().get("SEARCH_A", "q_init=0.5")  # v5: c_puct, fpu, policy_temp, q_init, light (mặc định 2), memory (mặc định 0)
 SEARCH_B = globals().get("SEARCH_B", "q_init=0.5" if OPP == "self" else "")
 WDL_B = globals().get("WDL_B", 0.5)                 # v4.1: phần value lấy từ head WDL (như kaggle_solo)
 GRAPHS = globals().get("GRAPHS", True)             # v5: compile + CUDA graphs (làm nóng vài phút, chạy nhanh hơn)
@@ -76,8 +76,12 @@ if OPP == "leela":
     os.environ["LEELA_INDEX"] = f"{TMP}/leela/policy_index.py"
 
 tag = f"v5_vs_{OPP}_n{NODES}x{NODES_B}"
+if OPP == "self":  # mỗi cặp thông số một thư mục: trận sau không đè trận trước
+    tag += "_" + "_vs_".join(s.replace(",", "_").replace("=", "") for s in (SEARCH_A, SEARCH_B))
 out = f"/content/{tag}"
 os.makedirs(out, exist_ok=True)
+if os.path.exists(f"{out}/result.json"):
+    os.remove(f"{out}/result.json")  # trận hỏng thì không in nhầm kết quả cũ
 cmd = [sys.executable, "-u", "eval_arena.py", "--ckpt-a", ck, "--mode-a", "puct", "--nodes-a", str(NODES),
        "--ckpt-b", opp_ck, "--mode-b", "puct", "--nodes-b", str(NODES_B), "--games", str(GAMES), "--openings", "book",
        "--vl-batch", str(VL_BATCH), "--pgn-out", f"{out}/games.pgn", "--result-json", f"{out}/result.json", *syz]

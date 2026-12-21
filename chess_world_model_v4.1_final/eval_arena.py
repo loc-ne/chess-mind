@@ -766,9 +766,9 @@ def make_search(args, side: str, model, device):
         logger = LeafDump(args.leaf_dump, args.leaf_dump_rate)
     own = {k: float(v) for k, v in (x.split("=") for x in getattr(args, f"search_{side}").split(",") if x)}
     if isinstance(model, V5Player):
-        if set(own) - {"c_puct", "fpu", "policy_temp", "q_init"}:
-            raise SystemExit(f"--search-{side} (v5): chỉ nhận c_puct, fpu, policy_temp, q_init")
-        prm = {"c_puct": args.c_puct, "fpu": args.fpu, "policy_temp": args.policy_temp, "q_init": 0.5, **own}
+        if set(own) - {"c_puct", "fpu", "policy_temp", "q_init", "light", "memory"}:
+            raise SystemExit(f"--search-{side} (v5): chỉ nhận c_puct, fpu, policy_temp, q_init, light, memory")
+        prm = {"c_puct": args.c_puct, "fpu": args.fpu, "policy_temp": args.policy_temp, "q_init": 0.5, "light": 2.0, "memory": 0.0, **own}
         n_par = args.parallel_games or args.games  # mọi ván song song: batch GPU tối đa = số ván x vl_batch
         srch = V5Searcher(model.path, device, args.vl_batch, args.syzygy, prm, max_batch=n_par * args.vl_batch)
         print(f"Search {side.upper()}: v5 {'Rust' if srch.pool is not None else 'Python'} | {prm} | "

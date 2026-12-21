@@ -6,7 +6,18 @@
 //! - Đầu vào model như lúc train (REC_CTX): thế hiện tại + 7 thế trước (góc nhìn bên đi hiện tại), 8 bit lặp, nhist.
 //!
 //! Thống kê cạnh (N, W) theo góc nhìn bên đi nước tại nút.
+//!
+//! "Trí nhớ ảo tưởng" (set_memory, mặc định TẮT): value của model sai có hệ thống theo kiểu thế. Mỗi nút đã đào sâu ghi
+//! delta = Q_con - v_thô vào bảng theo khóa (cấu trúc tốt, chất quân, bên đi); lá mới cùng khóa được chấm
+//! v' = v_thô + lambda * sum(w * delta) / (sum(w) + kappa), w = N^alpha. Q_con ở đây chỉ cộng value THÔ của lá (không contempt,
+//! không phần đã sửa) nên bảng không tự khuếch đại. Bảng theo ván: sang nước sau thì giữ lại, phần cũ nhân decay.
+//!
+//! "Đèn soi góc chết" (set_light, mặc định TẮT): nước policy gán ~0 thì PUCT gần như không bao giờ thử. Prior dùng khi chọn nước:
+//! P' = (1 - eps) * P + eps * T, T chỉ trên nước CƯỠNG BỨC (chiếu, ăn, phong cấp, dọa quân lớn hơn),
+//! T ~ exp(max(SEE, 0) / tau + beta * (q_wdl - v)); eps = eps0 + eps1 * min(1, |Q_con - v_thô| / sigma) * n / (n + 4):
+//! nút nào search thấy model đoán sai thì soi rộng hơn (n / (n + 4): vài lá đầu còn nhiễu).
 
+use crate::see::{see_move, see_val};
 use crate::action::{chess_to_canonical_board, flip_sq, move_to_canonical_aid};
 use numpy::ndarray::{Array1, Array2, Array3};
 use numpy::{IntoPyArray, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
@@ -17,7 +28,7 @@ use rayon::prelude::*;
 use shakmaty::fen::Fen;
 use shakmaty::uci::UciMove;
 use shakmaty::zobrist::{Zobrist64, ZobristHash};
-use shakmaty::{CastlingMode, Chess, Color, EnPassantMode, Move, MoveList, Position};
+use shakmaty::{attacks, CastlingMode, Chess, Color, EnPassantMode, Move, MoveList, Position};
 use shakmaty_syzygy::{Tablebase, Wdl};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -68,11 +79,89 @@ impl Cache {
 struct Node {
     first: u32,
     n_moves: u16,
-    v: f64,
+    v: f64, // value dùng trong search (đã sửa theo trí nhớ nếu bật)
     hash: u64,
     expanded: bool,
     terminal: bool,
     pending: bool,
+    mem: NodeMem,
+    lit: bool, // có ít nhất một nước cưỡng bức (e_t của nút cộng lại = 1)
+}
+
+/// Phần trí nhớ của một nút (chỉ dùng khi lambda > 0), góc nhìn bên đi tại nút.
+#[derive(Clone, Copy, Default)]
+struct NodeMem {
+    key: u64,
+    v_raw: f64,
+    w: f64, // tổng value thô của các lá bên dưới
+    n: f64, // số lá đã về (không tính virtual loss)
+    c_num: f64, // phần nút này đang góp trong bảng
+    c_den: f64,
+}
+
+struct Memory {
+    lambda: f64,
+    kappa: f64,
+    alpha: f64,
+    decay: f64,
+}
+
+impl Memory {
+    fn on(&self) -> bool {
+        self.lambda > 0.0
+    }
+}
+
+struct Light {
+    eps0: f64,
+    eps1: f64,
+    sigma: f64,
+    tau: f64,
+    beta: f64,
+}
+
+impl Light {
+    fn on(&self) -> bool {
+        self.eps0 > 0.0 || self.eps1 > 0.0
+    }
+}
+
+/// Nước cưỡng bức: ăn quân, phong cấp, chiếu, hoặc quân vừa đi dọa một quân đối phương có giá trị lớn hơn nó.
+fn is_forcing(pos: &Chess, m: &Move) -> bool {
+    if m.is_capture() || m.is_promotion() {
+        return true;
+    }
+    let mut c = pos.clone();
+    c.play_unchecked(m);
+    if c.is_check() {
+        return true;
+    }
+    if m.is_castle() {
+        return false;
+    }
+    let Some(pc) = c.board().piece_at(m.to()) else { return false };
+    let hit = attacks::attacks(m.to(), pc, c.board().occupied()) & c.board().by_color(c.turn());
+    hit.into_iter().any(|s| c.board().role_at(s).is_some_and(|r| see_val(r) > see_val(pc.role)))
+}
+
+/// Khóa trí nhớ: vị trí tốt hai bên + số quân từng loại + bên đi.
+fn mem_key(pos: &Chess) -> u64 {
+    let b = pos.board();
+    let mix = |h: u64, x: u64| {
+        let z = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z ^ (z >> 27)
+    };
+    let mut h = 0x5EED_u64;
+    let mut material = pos.turn().is_white() as u64;
+    for c in [Color::White, Color::Black] {
+        let side = b.by_color(c);
+        h = mix(h, (b.pawns() & side).0);
+        for bb in [b.knights(), b.bishops(), b.rooks(), b.queens()] {
+            material = (material << 4) | (bb & side).count() as u64;
+        }
+    }
+    mix(h, material)
 }
 
 /// Bàn cờ tuyệt đối: 1..6 quân Trắng, 7..12 quân Đen, ô theo a1 = 0.
@@ -106,6 +195,7 @@ fn canon_of(a: &Abs, stm: Color) -> [u8; 64] {
 
 struct Job {
     node: u32,
+    pos: Chess,
     path: Vec<(u32, u32)>,
     key: Option<(u64, u32)>,
     moves: MoveList,
@@ -128,6 +218,8 @@ struct Stats {
     collisions: u64,
     depth_sum: u64,
     max_depth: u64,
+    mem_hits: u64,  // lá được sửa điểm theo trí nhớ
+    mem_shift: f64, // tổng |phần sửa|
 }
 
 struct Tree {
@@ -142,6 +234,7 @@ struct Tree {
     e_move: Vec<Move>,
     e_p: Vec<f64>,
     e_q: Vec<f32>, // q_wdl (W + 0.5D, góc nhìn bên đi tại nút); NaN = không có
+    e_t: Vec<f32>, // T của đèn soi (0 = nước không cưỡng bức hoặc đèn tắt)
     e_n: Vec<f64>,
     e_w: Vec<f64>,
     e_child: Vec<u32>,
@@ -153,6 +246,7 @@ struct Tree {
     root_v_raw: f64,
     idle: u32,
     done: bool,
+    memory: HashMap<u64, (f64, f64)>, // khóa -> (sum w*delta, sum w)
 }
 
 struct Params {
@@ -163,6 +257,8 @@ struct Params {
     tb: Option<Tablebase<Chess>>,
     tb_max: usize,
     cache: Cache,
+    memory: Memory,
+    light: Light,
     contempt: f64, // hòa kém hơn bao nhiêu với bên đi ở GỐC (dương = gốc không muốn hòa); hòa của đối phương tốt lên tương ứng
 }
 
@@ -239,6 +335,7 @@ impl Tree {
             e_move: Vec::new(),
             e_p: Vec::new(),
             e_q: Vec::new(),
+            e_t: Vec::new(),
             e_n: Vec::new(),
             e_w: Vec::new(),
             e_child: Vec::new(),
@@ -250,8 +347,9 @@ impl Tree {
             root_v_raw: 0.5,
             idle: 0,
             done: false,
+            memory: HashMap::new(),
         };
-        t.nodes.push(Node { first: 0, n_moves: 0, v: 0.5, hash: h, expanded: false, terminal: false, pending: true });
+        t.nodes.push(Node { first: 0, n_moves: 0, v: 0.5, hash: h, expanded: false, terminal: false, pending: true, mem: NodeMem::default(), lit: false });
         Ok(t)
     }
 
@@ -300,7 +398,7 @@ impl Tree {
             hist[k - 1] = canon_of(a, stm);
             rep |= r << k;
         }
-        Job { node, path, key, aids, moves, board, flags, ep, hist, rep, nhist: nhist as u8 }
+        Job { node, pos: pos.clone(), path, key, aids, moves, board, flags, ep, hist, rep, nhist: nhist as u8 }
     }
 
     fn select(&self, node: u32, prm: &Params) -> u32 {
@@ -316,6 +414,7 @@ impl Tree {
         }
         let fpu = if any { nd.v - prm.fpu * f64::sqrt(p_vis) } else { nd.v };
         let sq = f64::max(n_sum, 1.0).sqrt();
+        let eps = if nd.lit { self.epsilon(&nd.mem, &prm.light) } else { 0.0 };
         let (mut best, mut best_s) = (r.start, f64::NEG_INFINITY);
         for i in r {
             let n = self.e_n[i];
@@ -325,7 +424,8 @@ impl Tree {
                 let qi = self.e_q[i];
                 if qi.is_nan() { fpu } else { prm.q_init * qi as f64 + (1.0 - prm.q_init) * fpu }
             };
-            let s = q + prm.c_puct * self.e_p[i] * (sq / (1.0 + n));
+            let p = if eps > 0.0 { (1.0 - eps) * self.e_p[i] + eps * self.e_t[i] as f64 } else { self.e_p[i] };
+            let s = q + prm.c_puct * p * (sq / (1.0 + n));
             if s > best_s {
                 best = i;
                 best_s = s;
@@ -346,12 +446,106 @@ impl Tree {
         }
     }
 
+    fn epsilon(&self, m: &NodeMem, l: &Light) -> f64 {
+        let wrong = if m.n > 0.0 { ((m.w / m.n - m.v_raw).abs() / l.sigma).min(1.0) * m.n / (m.n + 4.0) } else { 0.0 };
+        l.eps0 + l.eps1 * wrong
+    }
+
+    /// Tính T cho các nước của nút vừa mở (gọi ngay sau expand).
+    fn shine(&mut self, node: u32, pos: &Chess, raw: f64, l: &Light) {
+        if !l.on() {
+            return;
+        }
+        let nd = &self.nodes[node as usize];
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let mut sum = 0.0;
+        for i in r.clone() {
+            if !is_forcing(pos, &self.e_move[i]) {
+                continue;
+            }
+            let dq = if self.e_q[i].is_nan() { 0.0 } else { self.e_q[i] as f64 - raw };
+            let see = see_move(pos, &self.e_move[i]).clamp(0, 9) as f64;
+            let t = (see / l.tau + l.beta * dq).exp();
+            self.e_t[i] = t as f32;
+            sum += t;
+        }
+        if sum > 0.0 {
+            r.for_each(|i| self.e_t[i] = (self.e_t[i] as f64 / sum) as f32);
+            self.nodes[node as usize].lit = true;
+        }
+    }
+
+    /// Ghi value THÔ của một lá vào mọi nút trên đường đi (đèn soi cũng cần); nếu trí nhớ bật thì cập nhật phần góp trong bảng.
+    fn remember(&mut self, path: &[(u32, u32)], raw_leaf: f64, prm: &Params) {
+        let mem = &prm.memory;
+        if !mem.on() && !prm.light.on() {
+            return;
+        }
+        let mut v = 1.0 - raw_leaf;
+        for &(node, _) in path.iter().rev() {
+            let m = &mut self.nodes[node as usize].mem;
+            m.w += v;
+            m.n += 1.0;
+            if !mem.on() {
+                v = 1.0 - v;
+                continue;
+            }
+            let den = m.n.powf(mem.alpha);
+            let num = den * (m.w / m.n - m.v_raw);
+            let e = self.memory.entry(m.key).or_insert((0.0, 0.0));
+            e.0 += num - m.c_num;
+            e.1 += den - m.c_den;
+            m.c_num = num;
+            m.c_den = den;
+            v = 1.0 - v;
+        }
+    }
+
+    /// Value của lá sau khi sửa theo trí nhớ; đồng thời ghi khóa và value thô vào nút.
+    fn corrected(&mut self, node: u32, pos: &Chess, raw: f64, mem: &Memory) -> f64 {
+        self.nodes[node as usize].mem.v_raw = raw;
+        if !mem.on() {
+            return raw;
+        }
+        let key = mem_key(pos);
+        self.nodes[node as usize].mem = NodeMem { key, v_raw: raw, ..NodeMem::default() };
+        let Some(&(num, den)) = self.memory.get(&key) else { return raw };
+        let v = (raw + mem.lambda * num / (den + mem.kappa)).clamp(0.0, 1.0);
+        self.stats.mem_hits += 1;
+        self.stats.mem_shift += (v - raw).abs();
+        v
+    }
+
+    /// Nhận trí nhớ của cây trước cùng ván (gọi sau graft_from): phần của các nút còn giữ trong cây thì nguyên vẹn
+    /// (chúng còn cập nhật tiếp), phần còn lại nhân decay, bỏ khóa gần như hết trọng số.
+    fn inherit_memory(&mut self, old: &Tree, mem: &Memory) {
+        if !mem.on() {
+            return;
+        }
+        let mut live: HashMap<u64, (f64, f64)> = HashMap::new();
+        for m in self.nodes.iter().map(|n| &n.mem).filter(|m| m.c_den > 0.0) {
+            let e = live.entry(m.key).or_insert((0.0, 0.0));
+            e.0 += m.c_num;
+            e.1 += m.c_den;
+        }
+        self.memory = old
+            .memory
+            .iter()
+            .filter_map(|(&k, &(num, den))| {
+                let (ln, ld) = live.get(&k).copied().unwrap_or((0.0, 0.0));
+                let d = ld + mem.decay * (den - ld).max(0.0);
+                (ld > 0.0 || d >= 0.5).then_some((k, (ln + mem.decay * (num - ln), d)))
+            })
+            .collect();
+    }
+
     fn expand(&mut self, node: u32, moves: &MoveList, p: &[f32], q: &[f32], v: f64) {
         let first = self.e_move.len() as u32;
         for (k, m) in moves.iter().enumerate() {
             self.e_move.push(m.clone());
             self.e_p.push(p[k] as f64);
             self.e_q.push(q[k]);
+            self.e_t.push(0.0);
             self.e_n.push(0.0);
             self.e_w.push(0.0);
             self.e_child.push(0);
@@ -417,6 +611,7 @@ impl Tree {
                 self.stats.terminal_hits += 1;
                 self.depth(path.len());
                 self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt);
+                self.remember(&path, v, prm);
                 return Descend::Revisit;
             }
             node = child;
@@ -429,23 +624,27 @@ impl Tree {
         self.e_child[path.last().unwrap().1 as usize] = id;
         self.nodes.push(Node {
             first: 0, n_moves: 0, v: exact.unwrap_or(0.5), hash: h, expanded: false, terminal: exact.is_some(),
-            pending: exact.is_none(),
+            pending: exact.is_none(), mem: NodeMem::default(), lit: false,
         });
         if let Some(v) = exact {
             self.stats.tb_hits += from_tb as u64;
             self.stats.nodes += 1;
             self.stats.terminal_hits += 1;
             self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt);
+            self.remember(&path, v, prm);
             return Descend::New;
         }
         let hmc = pos.halfmoves();
         let key = (hmc < 80).then_some((h, hmc / 10));
         if let Some(hit) = key.as_ref().and_then(|k| prm.cache.get(k)) {
             if hit.p.len() == legal.len() {
-                self.expand(id, &legal, &hit.p, &hit.q, hit.v as f64);
+                let v = self.corrected(id, &pos, hit.v as f64, &prm.memory);
+                self.expand(id, &legal, &hit.p, &hit.q, v);
+                self.shine(id, &pos, hit.v as f64, &prm.light);
                 self.stats.nodes += 1;
                 self.stats.cache_hits += 1;
-                self.backup(&path, hit.v as f64, hit.d as f64, prm.contempt);
+                self.backup(&path, v, hit.d as f64, prm.contempt);
+                self.remember(&path, hit.v as f64, prm);
                 return Descend::New;
             }
         }
@@ -544,6 +743,7 @@ impl Tree {
         self.e_move.clear();
         self.e_p.clear();
         self.e_q.clear();
+        self.e_t.clear();
         self.e_n.clear();
         self.e_w.clear();
         self.e_child.clear();
@@ -556,6 +756,7 @@ impl Tree {
                 self.e_move.push(old.e_move[e].clone());
                 self.e_p.push(old.e_p[e]);
                 self.e_q.push(old.e_q[e]);
+                self.e_t.push(old.e_t[e]);
                 self.e_n.push(old.e_n[e]);
                 self.e_w.push(old.e_w[e]);
                 let c = old.e_child[e] as usize;
@@ -574,7 +775,7 @@ impl Tree {
         let r = 0..self.nodes[0].n_moves as usize;
         let n: f64 = r.map(|i| self.e_n[self.nodes[0].first as usize + i]).sum();
         self.root_sent = true;
-        self.root_v_raw = self.nodes[0].v;
+        self.root_v_raw = self.nodes[0].mem.v_raw;
         self.reused = n as u64;
         self.reused
     }
@@ -621,14 +822,17 @@ impl Tree {
             let n = j.moves.len();
             let p = &priors[k * l..k * l + n];
             let q = &qinit[k * l..k * l + n];
-            self.expand(j.node, &j.moves, p, q, v as f64);
+            let vc = self.corrected(j.node, &j.pos, v as f64, &prm.memory);
+            self.expand(j.node, &j.moves, p, q, vc);
+            self.shine(j.node, &j.pos, v as f64, &prm.light);
             if let Some(key) = j.key {
                 prm.cache.put(key, CacheEntry { v, d, p: p.into(), q: q.into() });
             }
             if j.node == 0 {
                 self.root_v_raw = v as f64;
             }
-            self.backup(&j.path, v as f64, d as f64, prm.contempt);
+            self.backup(&j.path, vc, d as f64, prm.contempt);
+            self.remember(&j.path, v as f64, prm);
             self.stats.nodes += 1;
             self.stats.gpu_evals += 1;
         }
@@ -659,7 +863,9 @@ impl PuctPoolV5 {
             None => None,
         };
         Ok(Self {
-            prm: Params { c_puct, fpu, q_init, vl_batch: vl_batch.max(1), tb, tb_max, cache: Cache::new(cache_size), contempt: 0.0 },
+            prm: Params { c_puct, fpu, q_init, vl_batch: vl_batch.max(1), tb, tb_max, cache: Cache::new(cache_size), contempt: 0.0,
+                memory: Memory { lambda: 0.0, kappa: 30.0, alpha: 0.5, decay: 0.7 },
+                light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 } },
             trees: Vec::new(),
             counts: VecDeque::new(),
         })
@@ -673,6 +879,7 @@ impl PuctPoolV5 {
             return Err(PyRuntimeError::new_err("start() khi còn lượt chưa apply()"));
         }
         let old = std::mem::take(&mut self.trees);
+        let mem = &self.prm.memory;
         let index: HashMap<(&str, &[String]), usize> =
             old.iter().enumerate().map(|(i, t)| ((t.fen.as_str(), t.ucis.as_slice()), i)).collect();
         let r: Result<Vec<Tree>, String> = py.allow_threads(|| {
@@ -684,6 +891,7 @@ impl PuctPoolV5 {
                         for d in 0..=m.len().min(8) {
                             if let Some(&i) = index.get(&(f.as_str(), &m[..m.len() - d])) {
                                 t.graft_from(&old[i], &m[m.len() - d..]);
+                                t.inherit_memory(&old[i], mem);
                                 break;
                             }
                         }
@@ -795,6 +1003,34 @@ impl PuctPoolV5 {
         self.prm.contempt = contempt;
     }
 
+    /// Trí nhớ ảo tưởng (xem đầu file): lambda_ = 0 là tắt. Đổi tham số thì bỏ các cây đang giữ.
+    #[pyo3(signature = (lambda_, kappa=30.0, alpha=0.5, decay=0.7))]
+    fn set_memory(&mut self, lambda_: f64, kappa: f64, alpha: f64, decay: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_memory() khi còn lượt chưa apply()"));
+        }
+        if !(0.0..=1.0).contains(&lambda_) || !(kappa > 0.0) || !(0.0..=1.0).contains(&alpha) || !(0.0..=1.0).contains(&decay) {
+            return Err(PyValueError::new_err("set_memory: cần lambda, alpha, decay trong [0, 1] và kappa > 0"));
+        }
+        self.prm.memory = Memory { lambda: lambda_, kappa, alpha, decay };
+        self.trees.clear();
+        Ok(())
+    }
+
+    /// Đèn soi góc chết (xem đầu file): eps0 = eps1 = 0 là tắt. Đổi tham số thì bỏ các cây đang giữ.
+    #[pyo3(signature = (eps0, eps1, sigma=0.1, tau=3.0, beta=1.0))]
+    fn set_light(&mut self, eps0: f64, eps1: f64, sigma: f64, tau: f64, beta: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_light() khi còn lượt chưa apply()"));
+        }
+        if !(eps0 >= 0.0) || !(eps1 >= 0.0) || !(eps0 + eps1 <= 1.0) || !(sigma > 0.0) || !(tau > 0.0) || !beta.is_finite() {
+            return Err(PyValueError::new_err("set_light: cần eps0, eps1 >= 0, eps0 + eps1 <= 1, sigma > 0, tau > 0"));
+        }
+        self.prm.light = Light { eps0, eps1, sigma, tau, beta };
+        self.trees.clear();
+        Ok(())
+    }
+
     /// values (N,), priors (N,L), qinit (N,L) cùng thứ tự với aids của collect(); qinit NaN = không có q_wdl.
     /// draws (N,): xác suất hòa của từng lá (cho contempt; bỏ trống = 0).
     #[pyo3(signature = (values, priors, qinit, draws=None))]
@@ -891,6 +1127,9 @@ impl PuctPoolV5 {
                 ] {
                     d.set_item(k, x)?;
                 }
+                d.set_item("mem_hits", s.mem_hits)?;
+                d.set_item("mem_shift", s.mem_shift / s.mem_hits.max(1) as f64)?;
+                d.set_item("mem_keys", t.memory.len())?;
                 Ok(d)
             })
             .collect()
@@ -928,6 +1167,164 @@ mod tests {
         }
         assert_eq!(j.hist[6], [0u8; 64]);
         assert_eq!(j.board, canon_of(&abs_board(leaf), leaf.turn()));
+    }
+
+    fn params(lambda: f64) -> Params {
+        Params { c_puct: 1.75, fpu: 0.15, q_init: 0.5, vl_batch: 8, tb: None, tb_max: 0, cache: Cache::new(10_000), contempt: 0.1,
+                 memory: Memory { lambda, kappa: 30.0, alpha: 0.5, decay: 0.7 },
+                 light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 } }
+    }
+
+    /// Model giả: value theo hash thế cờ cộng thiên lệch `bias` cho bên Trắng, prior đều.
+    fn run_fake(t: &mut Tree, prm: &Params, bias: f64) {
+        while !t.done {
+            t.collect(prm);
+            let jobs = t.batches.back().unwrap();
+            let l = jobs.iter().map(|j| j.aids.len()).max().unwrap_or(1);
+            let (mut v, mut p) = (vec![], vec![0f32; jobs.len() * l]);
+            for (k, j) in jobs.iter().enumerate() {
+                let b = if j.pos.turn().is_white() { bias } else { -bias };
+                v.push((0.5 + b + (zhash(&j.pos) % 100) as f64 / 1000.0 - 0.05) as f32);
+                p[k * l..k * l + j.aids.len()].fill(1.0 / j.aids.len() as f32);
+            }
+            let q = vec![f32::NAN; p.len()];
+            let d = vec![0.4f32; v.len()];
+            t.apply(&v, &d, &p, &q, l, prm);
+        }
+    }
+
+    fn check_table(t: &Tree) {
+        let mut sum: HashMap<u64, (f64, f64)> = HashMap::new();
+        for m in t.nodes.iter().map(|n| &n.mem).filter(|m| m.c_den > 0.0) {
+            let e = sum.entry(m.key).or_insert((0.0, 0.0));
+            e.0 += m.n.sqrt() * (m.w / m.n - m.v_raw);
+            e.1 += m.n.sqrt();
+        }
+        assert_eq!(sum.len(), t.memory.len());
+        for (k, (a, b)) in sum {
+            let (x, y) = t.memory[&k];
+            assert!((a - x).abs() < 1e-6 && (b - y).abs() < 1e-6, "{a} {x} {b} {y}");
+        }
+    }
+
+    const PAWN_END: &str = "4k3/pp3ppp/2n5/8/8/2N5/PP3PPP/4K3 w - - 0 1";
+
+    #[test]
+    fn memory_table_equals_sum_of_nodes_and_survives_moves() {
+        let prm = params(0.4);
+        let mut t = Tree::new(PAWN_END, &[], Some(1500)).unwrap();
+        run_fake(&mut t, &prm, 0.0);
+        check_table(&t);
+        assert!(t.stats.mem_hits > 100);
+        // số lá thô ở gốc = số lượt thăm ở gốc, không còn virtual loss
+        assert_eq!(t.nodes[0].mem.n, t.e_n[..t.nodes[0].n_moves as usize].iter().sum::<f64>());
+        let b = t.most_visited();
+        let mv = move_uci(&t.e_move[b]);
+        let mut n = Tree::new(PAWN_END, &[mv.clone()], Some(500)).unwrap();
+        assert!(n.graft_from(&t, &[mv]) > 0);
+        n.inherit_memory(&t, &prm.memory);
+        for (k, &(_, den)) in &n.memory {
+            assert!(den <= t.memory[k].1 + 1e-6);
+        }
+        run_fake(&mut n, &prm, 0.0);
+        assert!(n.memory.values().all(|x| x.0.is_finite() && x.1 > 0.0));
+    }
+
+    #[test]
+    fn memory_off_leaves_no_trace() {
+        let mut t = Tree::new(PAWN_END, &[], Some(800)).unwrap();
+        run_fake(&mut t, &params(0.0), 0.2);
+        assert!(t.memory.is_empty() && t.stats.mem_hits == 0);
+        assert!(t.nodes.iter().all(|n| n.mem.n == 0.0));
+    }
+
+    #[test]
+    fn memory_pulls_a_wrong_value_towards_what_search_found() {
+        // nút chấm 0.65 nhưng 400 lá bên dưới chỉ ra 0.50 => lá mới cùng khóa phải bị kéo xuống, đúng công thức
+        let prm = params(0.4);
+        let mem = &prm.memory;
+        let mut t = Tree::new(PAWN_END, &[], None).unwrap();
+        let pos = t.root_pos.clone();
+        assert_eq!(t.corrected(0, &pos, 0.65, mem), 0.65);
+        for _ in 0..400 {
+            t.remember(&[(0, 0)], 0.5, &prm);
+        }
+        let v = t.corrected(0, &pos, 0.65, mem);
+        assert!((v - (0.65 - 0.4 * 0.15 * 20.0 / 50.0)).abs() < 1e-9, "{v}");
+    }
+
+    #[test]
+    fn memory_key_is_pawns_material_side() {
+        let k = |f: &str| mem_key(&f.parse::<Fen>().unwrap().into_position::<Chess>(CastlingMode::Standard).unwrap());
+        let a = k(PAWN_END);
+        assert_eq!(a, k("3k4/pp3ppp/8/4n3/8/8/PP2NPPP/5K2 w - - 5 9")); // chỉ quân/vua đổi chỗ
+        assert_ne!(a, k("4k3/pp3ppp/2n5/8/8/2N5/PP3PPP/4K3 b - - 0 1")); // bên đi
+        assert_ne!(a, k("4k3/pp3ppp/2n5/8/P7/2N5/1P3PPP/4K3 w - - 0 1")); // tốt
+        assert_ne!(a, k("4k3/pp3ppp/2b5/8/8/2N5/PP3PPP/4K3 w - - 0 1")); // chất quân
+    }
+
+    fn pos(f: &str) -> Chess {
+        f.parse::<Fen>().unwrap().into_position::<Chess>(CastlingMode::Standard).unwrap()
+    }
+
+    #[test]
+    fn forcing_moves() {
+        let f = |fen: &str, u: &str| {
+            let p = pos(fen);
+            let m = u.parse::<UciMove>().unwrap().to_move(&p).unwrap();
+            is_forcing(&p, &m)
+        };
+        let q = "3qk3/8/8/8/8/2N5/8/R3K2R w KQ - 0 1";
+        assert!(f(q, "a1a8")); // ghim/dọa hậu
+        assert!(f(q, "h1h8")); // chiếu
+        assert!(!f(q, "a1a2"));
+        assert!(f("3qk3/8/8/8/4N3/8/8/4K3 w - - 0 1", "e4f6")); // mã chiếu
+        assert!(!f("4k3/8/3r4/8/8/8/2P5/4K3 w - - 0 1", "c2c4"));
+        assert!(f("4k3/8/3r4/8/2P5/8/8/4K3 w - - 0 1", "c4c5")); // tốt dọa xe
+    }
+
+    /// Đòn bị policy gán ~0. Đèn tắt: không bao giờ được thử; đèn bật: được thử và được chọn.
+    #[test]
+    fn light_finds_moves_the_policy_ignores() {
+        let fen = "6k1/5ppp/8/8/8/8/5PPP/3QR1K1 w - - 0 1"; // 1.Qd8# / 1.Re8#: policy giả gán ~0 cho nước chiếu
+        let run = |light: bool| -> (f64, bool) {
+            let mut prm = params(0.0);
+            if light {
+                prm.light.eps0 = 0.03;
+                prm.light.eps1 = 0.12;
+            }
+            let mut t = Tree::new(fen, &[], Some(200)).unwrap();
+            while !t.done {
+                t.collect(&prm);
+                let jobs = t.batches.back().unwrap();
+                let l = jobs.iter().map(|j| j.aids.len()).max().unwrap_or(1);
+                let mut p = vec![0f32; jobs.len() * l];
+                for (k, j) in jobs.iter().enumerate() {
+                    for (i, m) in j.moves.iter().enumerate() {
+                        p[k * l + i] = if is_forcing(&j.pos, m) { 1e-5 } else { 1.0 / j.moves.len() as f32 };
+                    }
+                }
+                let (v, q) = (vec![0.5f32; jobs.len()], vec![0.4f32; p.len()]);
+                t.apply(&v, &vec![0.0; v.len()], &p, &q, l, &prm);
+            }
+            let n = (0..t.nodes[0].n_moves as usize).filter(|&i| is_forcing(&t.root_pos, &t.e_move[i])).map(|i| t.e_n[i]).sum();
+            let mut c = t.root_pos.clone();
+            c.play_unchecked(&t.e_move[t.most_visited()]);
+            (n, c.is_checkmate())
+        };
+        assert_eq!(run(false), (0.0, false));
+        assert!(run(true).1, "{:?}", run(true)); // nước được chọn là chiếu hết
+    }
+
+    #[test]
+    fn epsilon_grows_with_surprise() {
+        let t = Tree::new(PAWN_END, &[], None).unwrap();
+        let l = Light { eps0: 0.03, eps1: 0.12, sigma: 0.1, tau: 3.0, beta: 1.0 };
+        let e = |q: f64, n: f64| t.epsilon(&NodeMem { v_raw: 0.5, w: q * n, n, ..NodeMem::default() }, &l);
+        assert!((e(0.5, 0.0) - 0.03).abs() < 1e-12);
+        assert!((e(0.5, 100.0) - 0.03).abs() < 1e-12);
+        assert!((e(0.2, 4.0) - 0.09).abs() < 1e-9); // hết cỡ nhưng mới 4 lá => một nửa
+        assert!(e(0.2, 1e6) > 0.1499 && e(0.2, 1e6) <= 0.15);
     }
 
     #[test]

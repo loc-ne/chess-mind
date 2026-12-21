@@ -23,9 +23,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(1, os.path.join(os.path.dirname(HERE), "chess_world_model_v4.1_final"))
 import chess_v5_rust  # noqa: E402
-from search_v5 import PUCTv5  # noqa: E402
+from search_v5 import LIGHT, PUCTv5  # noqa: E402
 
-BASE = {"q_init": 0.5, "c_puct": 1.75, "fpu": 0.15, "policy_temp": 1.0}
+BASE = {"q_init": 0.5, "c_puct": 1.75, "fpu": 0.15, "policy_temp": 1.0,
+        "memory": 0.0, "mem_kappa": 30.0, "mem_alpha": 0.5, "mem_decay": 0.7,  # memory = lambda của "trí nhớ ảo tưởng" (0 = tắt)
+        "light": LIGHT, "light_sigma": 0.1, "light_tau": 3.0, "light_beta": 1.0}  # light = độ sáng "đèn soi góc chết" (0 = tắt)
 # thứ tự dò: tham số nghi ảnh hưởng nhiều nhất trước
 STEPS = [("q_init", [0.75, 0.25]), ("c_puct", [2.3, 1.35]), ("fpu", [0.3, 0.05]), ("policy_temp", [1.25, 0.85]),
          ("q_init", [0.9, 0.1]), ("c_puct", [2.8, 1.1])]
@@ -45,10 +47,22 @@ def pair_ci(pairs) -> float:
     return 0.5 * (elo(m + 1.96 * se) - elo(m - 1.96 * se))
 
 
+def parse_over(items) -> dict:
+    """["memory=0.4", "light=1"] -> {"memory": 0.4, "light": 1.0}; tên phải có trong BASE."""
+    over = {}
+    for x in items:
+        k, sep, v = x.partition("=")
+        if not sep or k not in BASE:
+            raise ValueError(f"tham số lạ {x!r}; dạng TÊN=SỐ, có: {sorted(BASE)}")
+        over[k] = float(v)
+    return over
+
+
 class Tuner:
     def __init__(self, a):
         self.a = a
-        self.base = PUCTv5(a.ckpt, vl_batch=a.vl_batch, syzygy_path=a.syzygy, compile_model=a.compile, **BASE)
+        self.base = PUCTv5(a.ckpt, vl_batch=a.vl_batch, syzygy_path=a.syzygy, compile_model=a.compile,
+                           **{k: BASE[k] for k in ("q_init", "c_puct", "fpu", "policy_temp")})
         t = time.time()
         print(f"Làm nóng model (compile, vài phút; batch tới {a.games // 2 * a.vl_batch})", flush=True)
         self.base.warmup(max_batch=a.games // 2 * a.vl_batch)
@@ -61,6 +75,8 @@ class Tuner:
         e.c_puct, e.temp, e.q_init, e.fpu = prm["c_puct"], prm["policy_temp"], prm["q_init"], prm["fpu"]
         e.cache, e.stop = {}, threading.Event()
         e.pool = chess_v5_rust.PuctPoolV5(prm["c_puct"], prm["fpu"], prm["q_init"], self.a.vl_batch, 400_000, self.a.syzygy)
+        e.set_memory(prm["memory"], prm["mem_kappa"], prm["mem_alpha"], prm["mem_decay"])
+        e.set_light(prm["light"], prm["light_sigma"], prm["light_tau"], prm["light_beta"])
         return e
 
     def match(self, pa: dict, pb: dict, off: int):
@@ -86,8 +102,25 @@ class Tuner:
                     elif o is not None:
                         res[g] = 0.5 if o.winner is None else float((o.winner == chess.WHITE) == a_white[g])
         w = sum(r == 1.0 for r in res); l = sum(r == 0.0 for r in res); d = n - w - l
-        pairs = [(res[2 * k] + res[2 * k + 1]) / 2 for k in range(n // 2)]
+        pairs = self.last_pairs = [(res[2 * k] + res[2 * k + 1]) / 2 for k in range(n // 2)]
         return (w + 0.5 * d) / n, pair_ci(pairs), w, d, l, time.time() - t0
+
+    def ab(self, over: dict):
+        """BASE + over (A) vs BASE (B), nhiều trận khai cuộc khác nhau, cộng dồn tới hết giờ."""
+        cand, t_end, off, W, pairs, log = {**BASE, **over}, time.time() + self.a.minutes * 60, 0, [0, 0, 0], [], []
+        line = ""
+        while time.time() < t_end and off < len(self.openings):  # hết khai cuộc thì dừng: ván lặp lại không thêm thông tin
+            _, _, w, d, l, sec = self.match(cand, dict(BASE), off)
+            off += self.a.games // 2
+            pairs += self.last_pairs
+            W = [x + y for x, y in zip(W, (w, d, l))]
+            e, ci = elo(sum(pairs) / len(pairs)), pair_ci(pairs)
+            verdict = "A MẠNH HƠN" if e > ci else "A YẾU HƠN" if e < -ci else "chưa phân biệt được"
+            line = f"{over} vs gốc ({self.a.nodes} nodes, {sum(W)} ván): +{W[0]} ={W[1]} -{W[2]} => {e:+.0f} ±{ci:.0f} Elo => {verdict} (trận này {sec / 60:.1f} phút)"
+            print(line, flush=True)
+            log.append(line)
+            with open(self.a.out, "w", encoding="utf-8") as f:  # ngắt giữa chừng vẫn còn kết quả
+                json.dump({"ab": over, "log": log, "wdl": W, "elo": e, "ci": ci, "nodes": self.a.nodes}, f, ensure_ascii=False, indent=1)
 
     def run(self):
         best, t_end, log, off = dict(BASE), time.time() + self.a.minutes * 60, [], 0
@@ -128,8 +161,17 @@ if __name__ == "__main__":
     ap.add_argument("--syzygy", default=None)
     ap.add_argument("--no-compile", dest="compile", action="store_false")
     ap.add_argument("--out", default="tune_v5.json")
+    ap.add_argument("--ab", action="append", default=[], metavar="TÊN=GIÁ_TRỊ",
+                    help="Chỉ đấu BASE + các tham số này với BASE tới hết --minutes, vd --ab memory=0.4 (lặp lại được)")
     a = ap.parse_args()
     a.games -= a.games % 2
+    if a.ab:
+        try:
+            over = parse_over(a.ab)
+        except ValueError as e:
+            ap.error(str(e))
+        Tuner(a).ab(over)
+        sys.exit(0)
     best, log, flags = Tuner(a).run()
     with open(a.out, "w", encoding="utf-8") as f:
         json.dump({"best": best, "log": log, "extra": flags, "nodes": a.nodes, "games": a.games}, f, ensure_ascii=False, indent=1)

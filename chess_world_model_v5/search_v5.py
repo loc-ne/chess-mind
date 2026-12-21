@@ -128,12 +128,16 @@ class SearchStats:
     t_gpu: float = 0.0        # forward model (đã đồng bộ GPU) + chép kết quả về
     t_post: float = 0.0       # ghép prior / q_wdl theo nước (CPU)
     batches: int = 0
+    mem_hits: int = 0         # trí nhớ: số lá được sửa điểm
+    mem_shift: float = 0.0    # trí nhớ: |phần sửa| trung bình
+    mem_keys: int = 0         # trí nhớ: số kiểu thế (tốt + chất quân + bên đi) đang nhớ
 
     def timing(self) -> str:
         tot = max(self.seconds, 1e-9)
         parts = [("tree", self.t_tree), ("enc", self.t_enc), ("rust", self.t_rust), ("gpu", self.t_gpu), ("post", self.t_post)]
         return (f"{self.nodes / tot:.0f} nodes/s, {self.gpu_evals / max(self.batches, 1):.0f} thế/batch, giữ lại {self.reused}"
-                + (", dừng sớm" if self.early_stop else "") + (", nghĩ thêm" if self.extended else "") + " | "
+                + (", dừng sớm" if self.early_stop else "") + (", nghĩ thêm" if self.extended else "")
+                + (f", trí nhớ {self.mem_keys} kiểu / sửa {self.mem_hits} lá, TB {self.mem_shift:.3f}" if self.mem_hits else "") + " | "
                 + " ".join(f"{k} {100 * v / tot:.0f}%" for k, v in parts))
 
 
@@ -149,10 +153,14 @@ class SearchResult:
     raw_move: Optional[chess.Move] = None
 
 
+# Đèn soi góc chết: mức mặc định (chủ repo chốt 21/12/2026 theo tactics_v5.py: góc chết 34.5% -> 69.0%; CHƯA có Elo). 0 = tắt.
+LIGHT = 2.0
+
+
 class PUCTv5:
     def __init__(self, ckpt: str, device: Optional[torch.device] = None, vl_batch: int = 32, c_puct: float = 1.75,
                  policy_temp: float = 1.0, q_init: float = 0.5, fpu: float = 0.15, syzygy_path: Optional[str] = None,
-                 compile_model: bool = False, cuda_graphs: bool = False):
+                 compile_model: bool = False, cuda_graphs: bool = False, memory: float = 0.0, light: float = LIGHT):
         self.dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ck = torch.load(ckpt, map_location="cpu", weights_only=False)
         self.cfg = V5Config(**ck["cfg"])
@@ -192,11 +200,31 @@ class PUCTv5:
                 self.pool = chess_v5_rust.PuctPoolV5(c_puct, fpu, q_init, vl_batch, 400_000, syzygy_path)
         except ImportError:
             pass
+        self.set_memory(memory)
+        self.set_light(light)
         self.tb, self.tb_max = None, 0
         if syzygy_path:
             import chess.syzygy
             self.tb = chess.syzygy.open_tablebase(syzygy_path)
             self.tb_max = 7 if any(f.endswith(".rtbw") and len(f) >= 12 for f in os.listdir(syzygy_path)) else 5
+
+    def set_memory(self, lam: float, kappa: float = 30.0, alpha: float = 0.5, decay: float = 0.7) -> None:
+        """"Trí nhớ ảo tưởng" (search.rs): lam = 0 tắt; 0.4 = mức thử đầu tiên. Chỉ có trong search Rust."""
+        self.memory = lam
+        if self.pool is not None and hasattr(self.pool, "set_memory"):
+            self.pool.set_memory(lam, kappa, alpha, decay)
+        elif lam:
+            raise RuntimeError("Trí nhớ cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+
+    def set_light(self, scale: float, sigma: float = 0.1, tau: float = 3.0, beta: float = 1.0) -> None:
+        """"Đèn soi góc chết" (search.rs): thêm prior cho nước cưỡng bức. scale = 0 tắt; 1 = eps0 0.03, eps1 0.12."""
+        self.light = scale
+        if self.pool is not None and hasattr(self.pool, "set_light"):
+            self.pool.set_light(0.03 * scale, 0.12 * scale, sigma, tau, beta)
+        elif self.pool is None:
+            self.light = 0.0  # search Python dự phòng không có đèn soi
+        elif scale:
+            raise RuntimeError("Đèn soi cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
 
     # ------------------------------------------------------------ model
     @torch.no_grad()
@@ -558,6 +586,7 @@ class PUCTv5:
         s.reused = int(r.get("reused", 0))
         for k in ("nodes", "gpu_evals", "cache_hits", "tb_hits", "terminal_hits", "collisions", "depth_sum", "max_depth"):
             setattr(s, k, int(r[k]))
+        s.mem_hits, s.mem_shift, s.mem_keys = int(r.get("mem_hits", 0)), float(r.get("mem_shift", 0.0)), int(r.get("mem_keys", 0))
         s.seconds = sec
         s.trees = n_trees
         return SearchResult(chess.Move.from_uci(r["move"]), float(r["q"]), float(r["v_raw"]), dict(r["visits"]), list(r["pv"]),

@@ -71,7 +71,7 @@ class EngineV5:
             lb.log(f"Sổ khai cuộc Polyglot: {args.book} (tới ply {args.book_depth}, top {args.book_top})")
         self.s = PUCTv5(args.ckpt, vl_batch=args.vl_batch, c_puct=args.c_puct, policy_temp=args.policy_temp,
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile,
-                        cuda_graphs=args.cuda_graphs)
+                        cuda_graphs=args.cuda_graphs, memory=args.memory, light=args.light)
         self.s.contempt = args.contempt
         lb.log("Làm nóng model" + (" (compile + ghi CUDA graphs, vài phút)" if args.compile or args.cuda_graphs else ""))
         self.s.warmup(log=lb.log)
@@ -178,6 +178,10 @@ if __name__ == "__main__":
 
     def _parse(self, *a, **k):
         self.add_argument("--q-init", type=float, default=0.5, help="Trọng số q_wdl cho nước chưa thăm (0 = FPU kiểu cũ)")
+        self.add_argument("--memory", type=float, default=0.0,
+                          help="Trí nhớ ảo tưởng: sửa điểm lá theo sai số search đã thấy ở cùng cấu trúc tốt + chất quân (0 = tắt, thử 0.4)")
+        self.add_argument("--light", type=float, default=2.0,
+                          help="Đèn soi góc chết: soi thêm nước cưỡng bức mà policy bỏ qua (0 = tắt)")
         self.add_argument("--compile", action="store_true", help="torch.compile model (chậm lúc đầu, nhanh về sau)")
         self.add_argument("--cuda-graphs", action="store_true", help="torch.compile + CUDA graphs (nhanh nhất với batch nhỏ)")
         self.add_argument("--no-ponder", dest="ponder", action="store_false", help="Không nghĩ trong giờ của đối thủ")
