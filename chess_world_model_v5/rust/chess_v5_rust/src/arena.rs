@@ -107,7 +107,7 @@ fn prm_of(spec: &str) -> Params {
         memory: Memory { lambda: 0.0, kappa: 30.0, alpha: 0.5, decay: 0.7 },
         light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 },
         reflex: Reflex { beta: 5.0, kappa: 20.0, decay: 0.5 },
-        forget: 8.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0,
+        forget: 8.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0, duel: 0.0, sharp: 0.0, crowd: 0.0,
     };
     let mut light = 2.0;
     for kv in spec.split(',').filter(|x| !x.is_empty()) {
@@ -117,7 +117,7 @@ fn prm_of(spec: &str) -> Params {
             "c_puct" => p.c_puct = v, "fpu" => p.fpu = v, "q_init" => p.q_init = v, "light" => light = v,
             "memory" => p.memory.lambda = v, "reflex" => p.reflex.beta = v, "forget" => p.forget = v,
             "anchor" => p.anchor = v, "root_c" => p.root_c = v, "fog" => p.fog = v,
-            "sweep" => p.sweep = v, "live" => p.live = v != 0.0, "grow" => p.grow = v,
+            "sweep" => p.sweep = v, "live" => p.live = v != 0.0, "grow" => p.grow = v, "duel" => p.duel = v,
             _ => panic!("tham số lạ {k}"),
         }
     }
@@ -144,7 +144,7 @@ fn think(old: &mut Option<Tree>, fen: &str, ucis: &[String], nodes: u64, prm: &P
         let sd: Vec<f32> = jobs.iter().map(|j| md.sd(&j.pos) as f32).collect();
         t.apply(&v, &d, &sd, &p, &q, l, prm);
     }
-    let m = move_uci(&t.e_move[t.most_visited()]);
+    let m = move_uci(&t.e_move[t.chosen(prm.duel)]);
     *old = Some(t);
     m
 }

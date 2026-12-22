@@ -30,7 +30,7 @@ BASE = {"q_init": 0.5, "c_puct": 1.75, "fpu": 0.15, "policy_temp": 1.0,
         "light": LIGHT, "light_sigma": 0.1, "light_tau": 3.0, "light_beta": 1.0,
         "reflex": REFLEX, "reflex_kappa": 20.0, "reflex_decay": 0.5,  # reflex = beta của "phản xạ" (0 = tắt)
         "anchor": 1.0, "root_c": 1.0, "forget": FORGET,  # gamma của "quên nước dở" (0 = tắt)
-        "fog": 0.0, "sweep": 0.0, "live": 0.0, "grow": 0.0, "tilt": 0.0,  # sương mù, tổng kiểm, nhịp search, nghiêng prior theo q_wdl (0 = tắt)
+        "fog": 0.0, "sweep": 0.0, "live": 0.0, "grow": 0.0, "tilt": 0.0, "duel": 0.0,  # sương mù, tổng kiểm, nhịp search, nghiêng prior theo q_wdl (0 = tắt)
         "keep": 1.0}  # light = độ sáng "đèn soi góc chết" (0 = tắt)
 # thứ tự dò: tham số nghi ảnh hưởng nhiều nhất trước
 STEPS = [("q_init", [0.75, 0.25]), ("c_puct", [2.3, 1.35]), ("fpu", [0.3, 0.05]), ("policy_temp", [1.25, 0.85]),
@@ -85,7 +85,7 @@ class Tuner:
         e.set_reflex(prm["reflex"], prm["reflex_kappa"], prm["reflex_decay"])
         e.set_forget(prm["forget"])
         e.set_focus(prm["anchor"], prm["root_c"])
-        e.set_extra(prm["fog"], prm["sweep"], prm["live"], prm["grow"])
+        e.set_extra(prm["fog"], prm["sweep"], prm["live"], prm["grow"], prm["duel"])
         e.tilt = prm["tilt"]
         return e
 

@@ -42,6 +42,8 @@ def _think_time(clock: float, inc: float, ply: int, max_think: float, lag: float
     move_no = ply // 2 + 1
     # trước đây giả định ~40 nước còn lại (tối thiểu 18) và trần 12% đồng hồ: bullet cuối ván bot còn 40s, đối thủ 8s => phí giờ
     left = max(12.0, 30.0 - 0.35 * move_no)
+    if inc < 0.5:  # không có giây cộng: ván dài 70-95 nước từng hết giờ khi đang thắng +9, nên chừa giờ cho nhiều nước hơn
+        left = max(25.0, left)
     phase = 0.6 if move_no <= 6 else 0.9 if move_no <= 10 else 1.35 if move_no <= 35 else 1.0
     t = (clock / left + 0.8 * inc) * phase - lag
     # dư giờ hơn đối thủ: nghĩ lâu hơn (tối đa x2), vì đối thủ hết giờ trước thì giờ dư của mình vô ích
@@ -73,7 +75,7 @@ class EngineV5:
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile,
                         cuda_graphs=args.cuda_graphs, memory=args.memory, light=args.light, reflex=args.reflex, forget=args.forget,
                         anchor=args.anchor, root_c=args.root_c, fog=args.fog,
-                        sweep=args.sweep, live=args.live, grow=args.grow, tilt=args.tilt)
+                        sweep=args.sweep, live=args.live, grow=args.grow, tilt=args.tilt, duel=args.duel, sharp=args.sharp, crowd=args.crowd)
         self.s.contempt = args.contempt
         self.s.keep = args.keep
         lb.log("Làm nóng model" + (" (compile + ghi CUDA graphs, vài phút)" if args.compile or args.cuda_graphs else ""))
@@ -197,6 +199,9 @@ if __name__ == "__main__":
                            ("sweep", "Tổng kiểm: nút >= sweep x số nước lượt thăm thì mọi nước được chấm ít nhất một lần"),
                            ("live", "1 = điểm nước chưa thăm tính theo điểm search hiện tại của nút (như lc0)"),
                            ("tilt", "Nghiêng: tăng prior của nước mà q_wdl của model chấm cao, thử 4"),
+                           ("duel", "Đấu tay đôi: hai nước đầu ở gốc chênh nhau dưới mức này thì đọc đều rồi chọn theo điểm, thử 0.03"),
+                           ("sharp", "Rát: contempt kiểu lc0, cộng điểm cho thế rối thay vì trừ theo tỉ lệ hòa, thử 0.1"),
+                           ("crowd", "Giữ quân: ghét hòa thêm chừng này cho mỗi cặp quân đã đổi, nên bớt đổi quân ở thế cân, thử 0.02"),
                            ("grow", "c_puct tăng theo số lượt thăm; 1 = đường tăng của lc0")):
             self.add_argument(f"--{name}", type=float, default=0.0, help=text + " (0 = tắt; CHƯA có Elo với v5)")
         self.add_argument("--keep", type=float, default=1.0,

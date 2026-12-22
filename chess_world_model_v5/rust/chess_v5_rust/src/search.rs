@@ -39,6 +39,17 @@
 //! "Tổng kiểm" (set_sweep, 0 = TẮT): nút có >= sweep * (số nước) lượt thăm thì nước nào chưa thăm được thăm một lần (tốn <= 1 / sweep
 //! ngân sách). Policy không giấu được nước nào ở nút quan trọng; nên bật forget để các lượt này không kéo lệch điểm nút.
 //!
+//! "Đấu tay đôi" (set_duel, 0 = TẮT): ở gốc, nước đang dẫn và đối thủ gần nhất (Q cao nhất trong các nước có >= 5% lượt của nó) mà
+//! Q chênh < duel thì cứ hai lượt có một lượt dành cho nước ít thăm hơn, tới khi ngang nhau. Nước được đi: Q cao nhất trong các nước
+//! có >= 50% lượt thăm của nước dẫn đầu. Sai số giống nhau của model ở hai nước anh em tự triệt tiêu khi so như vậy.
+//!
+//! "Rát" (set_sharp, 0 = TẮT): contempt kiểu lc0 (WDLRescale). Từ W, L suy ra mu (nhỉnh hơn) và s (độ rối, chặn ở 1.4) của mô hình logistic, rồi
+//! mu' = mu + sharp * s^2 cho bên ở gốc. Thế chết gần như không đổi, thế rối được cộng nhiều. Khi bật thì thay cho contempt * D ở lá do model
+//! chấm; hòa chắc chắn (lặp, 50 nước, tablebase) vẫn trừ contempt. Dấu theo contempt (ponder đổi dấu).
+//!
+//! "Giữ quân" (set_crowd, 0 = TẮT): bên ở gốc ghét hòa thêm crowd cho mỗi cặp quân (không kể tốt, vua) đã rời bàn, nên thế càng vơi
+//! càng kém hấp dẫn khi còn dễ hòa; sắp thắng (D nhỏ) thì đổi quân gần như không bị phạt. Tính theo số quân tuyệt đối nên cây giữ lại vẫn đúng.
+//!
 //! set_pace (mặc định như cũ): live = FPU tính từ điểm search hiện tại của nút thay vì value lúc mở nút (như lc0);
 //! grow: c_puct nhân 1 + grow * 2.2315 * ln(1 + N / 38739), grow = 1 là đường tăng của lc0.
 
@@ -325,6 +336,9 @@ struct Params {
     sweep: f64,
     live: bool,
     grow: f64,
+    duel: f64,
+    sharp: f64,
+    crowd: f64,
     contempt: f64, // hòa kém hơn bao nhiêu với bên đi ở GỐC (dương = gốc không muốn hòa); hòa của đối phương tốt lên tương ứng
 }
 
@@ -344,6 +358,35 @@ fn fog_weight(fog: f64, sd: f64) -> f64 {
     } else {
         (FOG_SD / sd.max(1e-6)).powf(fog).clamp(1.0 / 3.0, 3.0)
     }
+}
+
+/// Điểm của lá (góc nhìn bên đi tại lá) sau khi tính thái độ với hòa / thế rối. even = lá cùng bên với gốc.
+/// gone = số cặp quân đã rời bàn (cho "giữ quân").
+fn attitude(v: f64, d: f64, gone: f64, even: bool, prm: &Params) -> f64 {
+    let sign = if even { 1.0 } else { -1.0 };
+    if prm.sharp == 0.0 || d >= 0.999 || d < 1e-4 {
+        return v - sign * (prm.contempt + prm.contempt.signum() * prm.crowd * gone) * d;
+    }
+    let logit = |p: f64| {
+        let p = p.clamp(1e-4, 1.0 - 1e-4);
+        (p / (1.0 - p)).ln()
+    };
+    let (a, b) = (-logit(1.0 - v - d / 2.0), -logit(v - d / 2.0));
+    if a + b <= 1e-3 {
+        return v;
+    }
+    let (s, mu) = ((2.0 / (a + b)).min(1.4), (a - b) / (a + b));
+    let win = |mu: f64| {
+        let f = |x: f64| 1.0 / (1.0 + (-x).exp());
+        0.5 + 0.5 * (f((mu - 1.0) / s) - f((-mu - 1.0) / s))
+    };
+    // chỉ cộng phần chênh do dịch mu: sharp nhỏ thì về đúng v
+    (v + win(mu + sign * prm.contempt.signum() * prm.sharp * s * s) - win(mu)).clamp(0.0, 1.0)
+}
+
+fn pairs_gone(pos: &Chess) -> f64 {
+    let b = pos.board();
+    (16.0 - (b.occupied() & !b.pawns()).count() as f64).max(0.0) / 2.0
 }
 
 fn zhash(pos: &Chess) -> u64 {
@@ -485,7 +528,42 @@ impl Tree {
         Job { node, pos: pos.clone(), path, key, aids, moves, board, flags, ep, hist, rep, nhist: nhist as u8 }
     }
 
+    /// Đấu tay đôi: (nước dẫn đầu, đối thủ) ở gốc nếu hai nước còn sát nhau.
+    fn rivals(&self, gap: f64) -> Option<(usize, usize)> {
+        let nd = &self.nodes[0];
+        if gap <= 0.0 || !nd.expanded || nd.n_moves < 2 {
+            return None;
+        }
+        let a = self.most_visited();
+        if self.e_m[a] < 20.0 {
+            return None;
+        }
+        let q = |i: usize| self.e_w[i] / self.e_m[i];
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let b = r.filter(|&i| i != a && self.e_m[i] >= (0.05 * self.e_n[a]).max(4.0)).max_by(|&x, &y| q(x).total_cmp(&q(y)))?;
+        (q(b) > q(a) - gap).then_some((a, b))
+    }
+
+    /// Nước được đi: nhiều lượt thăm nhất; khi bật đấu tay đôi thì Q cao nhất trong các nước có >= 50% số lượt đó.
+    fn chosen(&self, duel: f64) -> usize {
+        let a = self.most_visited();
+        if duel <= 0.0 || self.e_m[a] <= 0.0 {
+            return a;
+        }
+        let nd = &self.nodes[0];
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let q = |i: usize| self.e_w[i] / self.e_m[i];
+        r.filter(|&i| self.e_m[i] > 0.0 && self.e_m[i] >= 0.5 * self.e_m[a]).max_by(|&x, &y| q(x).total_cmp(&q(y))).unwrap_or(a)
+    }
+
     fn select(&self, node: u32, prm: &Params) -> u32 {
+        if node == 0 && prm.duel > 0.0 && self.stats.nodes % 2 == 1 {
+            if let Some((a, b)) = self.rivals(prm.duel) {
+                if self.e_n[b] < self.e_n[a] {
+                    return b as u32;
+                }
+            }
+        }
         let nd = &self.nodes[node as usize];
         let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
         let (mut n_sum, mut p_vis, mut any) = (0.0, 0.0, false);
@@ -534,9 +612,8 @@ impl Tree {
 
     /// leaf_value theo bên đi tại lá; draw = xác suất hòa của lá. Contempt: lá cùng bên với gốc (đường đi chẵn) thì hòa
     /// bị trừ contempt, lá của đối phương thì hòa được cộng.
-    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64, draw: f64, weight: f64, prm: &Params) {
-        let s = if path.len() % 2 == 0 { 1.0 } else { -1.0 };
-        let leaf_value = leaf_value - s * prm.contempt * draw;
+    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64, draw: f64, gone: f64, weight: f64, prm: &Params) {
+        let leaf_value = attitude(leaf_value, draw, gone, path.len() % 2 == 0, prm);
         let mut v = 1.0 - leaf_value;
         for (k, &(_, e)) in path.iter().enumerate().rev() {
             let e = e as usize;
@@ -825,7 +902,7 @@ impl Tree {
                 self.stats.nodes += 1;
                 self.stats.terminal_hits += 1;
                 self.depth(path.len());
-                self.backup(&path, v, (v == 0.5) as u8 as f64, fog_weight(prm.fog, 0.0), prm);
+                self.backup(&path, v, (v == 0.5) as u8 as f64, pairs_gone(&pos), fog_weight(prm.fog, 0.0), prm);
                 self.remember(&path, v, prm);
                 return Descend::Revisit;
             }
@@ -845,7 +922,7 @@ impl Tree {
             self.stats.tb_hits += from_tb as u64;
             self.stats.nodes += 1;
             self.stats.terminal_hits += 1;
-            self.backup(&path, v, (v == 0.5) as u8 as f64, fog_weight(prm.fog, 0.0), prm);
+            self.backup(&path, v, (v == 0.5) as u8 as f64, pairs_gone(&pos), fog_weight(prm.fog, 0.0), prm);
             self.remember(&path, v, prm);
             return Descend::New;
         }
@@ -861,8 +938,8 @@ impl Tree {
                 self.shine(id, &pos, hit.v as f64, &prm.light);
                 self.stats.nodes += 1;
                 self.stats.cache_hits += 1;
-                self.nodes[id as usize].v0 = v - if path.len() % 2 == 0 { 1.0 } else { -1.0 } * prm.contempt * hit.d as f64;
-                self.backup(&path, v, hit.d as f64, w, prm);
+                self.nodes[id as usize].v0 = attitude(v, hit.d as f64, pairs_gone(&pos), path.len() % 2 == 0, prm);
+                self.backup(&path, v, hit.d as f64, pairs_gone(&pos), w, prm);
                 self.remember(&path, hit.v as f64, prm);
                 return Descend::New;
             }
@@ -1065,8 +1142,8 @@ impl Tree {
             if j.node == 0 {
                 self.root_v_raw = v as f64;
             }
-            self.nodes[j.node as usize].v0 = vc - if j.path.len() % 2 == 0 { 1.0 } else { -1.0 } * prm.contempt * d as f64;
-            self.backup(&j.path, vc, d as f64, w, prm);
+            self.nodes[j.node as usize].v0 = attitude(vc, d as f64, pairs_gone(&j.pos), j.path.len() % 2 == 0, prm);
+            self.backup(&j.path, vc, d as f64, pairs_gone(&j.pos), w, prm);
             self.remember(&j.path, v as f64, prm);
             self.stats.nodes += 1;
             self.stats.gpu_evals += 1;
@@ -1101,7 +1178,7 @@ impl PuctPoolV5 {
             prm: Params { c_puct, fpu, q_init, vl_batch: vl_batch.max(1), tb, tb_max, cache: Cache::new(cache_size), contempt: 0.0,
                 memory: Memory { lambda: 0.0, kappa: 30.0, alpha: 0.5, decay: 0.7 },
                 light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 },
-                reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0 },
+                reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0, duel: 0.0, sharp: 0.0, crowd: 0.0 },
             trees: Vec::new(),
             counts: VecDeque::new(),
         })
@@ -1148,7 +1225,7 @@ impl PuctPoolV5 {
 
     /// Mọi cây đã xong, hoặc nước dẫn đầu của mọi cây không thể bị vượt trong `remaining` lượt thăm nữa.
     fn can_stop(&self, remaining: f64) -> bool {
-        self.trees.iter().all(|t| t.done || t.unbeatable(remaining))
+        self.trees.iter().all(|t| t.done || (t.unbeatable(remaining) && t.rivals(self.prm.duel).is_none()))
     }
 
     /// Tổng lá mới đã chấm (mọi cây) từ lần start() gần nhất.
@@ -1352,6 +1429,45 @@ impl PuctPoolV5 {
         Ok(())
     }
 
+    /// Rát (xem đầu file): 0 = tắt, thử 0.1. Đổi tham số thì bỏ các cây đang giữ.
+    fn set_sharp(&mut self, sharp: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_sharp() khi còn lượt chưa apply()"));
+        }
+        if !(0.0..=1.0).contains(&sharp) {
+            return Err(PyValueError::new_err("set_sharp: cần sharp trong [0, 1]"));
+        }
+        self.prm.sharp = sharp;
+        self.trees.clear();
+        Ok(())
+    }
+
+    /// Giữ quân (xem đầu file): 0 = tắt, thử 0.02. Không dùng chung với sharp. Đổi tham số thì bỏ các cây đang giữ.
+    fn set_crowd(&mut self, crowd: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_crowd() khi còn lượt chưa apply()"));
+        }
+        if !(0.0..=0.2).contains(&crowd) {
+            return Err(PyValueError::new_err("set_crowd: cần crowd trong [0, 0.2]"));
+        }
+        self.prm.crowd = crowd;
+        self.trees.clear();
+        Ok(())
+    }
+
+    /// Đấu tay đôi (xem đầu file): khoảng chênh Q coi là "sát nhau", vd 0.03; 0 = tắt.
+    fn set_duel(&mut self, duel: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_duel() khi còn lượt chưa apply()"));
+        }
+        if !(0.0..=1.0).contains(&duel) {
+            return Err(PyValueError::new_err("set_duel: cần duel trong [0, 1]"));
+        }
+        self.prm.duel = duel;
+        self.trees.clear();
+        Ok(())
+    }
+
     /// values (N,), priors (N,L), qinit (N,L) cùng thứ tự với aids của collect(); qinit NaN = không có q_wdl.
     /// draws (N,): xác suất hòa của từng lá (cho contempt; bỏ trống = 0).
     /// fogs (N,): sd của value head (cho "sương mù"; bỏ trống = bình thường).
@@ -1416,6 +1532,9 @@ impl PuctPoolV5 {
                     if t.e_raw[i] > t.e_raw[raw] {
                         raw = i;
                     }
+                }
+                if self.prm.duel > 0.0 {
+                    best = t.chosen(self.prm.duel);
                 }
                 if !r.clone().any(|i| t.e_n[i] > 0.0) {
                     best = raw;
@@ -1507,7 +1626,7 @@ mod tests {
         Params { c_puct: 1.75, fpu: 0.15, q_init: 0.5, vl_batch: 8, tb: None, tb_max: 0, cache: Cache::new(10_000), contempt: 0.1,
                  memory: Memory { lambda, kappa: 30.0, alpha: 0.5, decay: 0.7 },
                  light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 },
-                 reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0 }
+                 reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0, duel: 0.0, sharp: 0.0, crowd: 0.0 }
     }
 
     /// Model giả: value theo hash thế cờ cộng thiên lệch `bias` cho bên Trắng, prior đều.
@@ -1670,6 +1789,53 @@ mod tests {
         let mut t = Tree::new(PAWN_END, &[], Some(800)).unwrap();
         run_fake(&mut t, &prm, 0.0);
         assert!(t.e_k == t.e_m);
+    }
+
+    #[test]
+    fn duel_balances_close_moves_and_picks_by_q() {
+        let mut t = Tree::new(PAWN_END, &[], Some(400)).unwrap();
+        run_fake(&mut t, &params(0.0), 0.0);
+        let n = t.nodes[0].n_moves as usize;
+        (0..n).for_each(|i| (t.e_n[i], t.e_m[i], t.e_w[i]) = (0.0, 0.0, 0.0));
+        (t.e_n[0], t.e_m[0], t.e_w[0]) = (100.0, 100.0, 50.0);
+        (t.e_n[1], t.e_m[1], t.e_w[1]) = (60.0, 60.0, 30.6); // Q 0.51 > 0.50
+        assert_eq!((t.chosen(0.0), t.chosen(0.03)), (0, 1));
+        assert_eq!(t.rivals(0.03), Some((0, 1)));
+        t.e_w[1] = 24.0; // Q 0.40: không còn sát
+        assert_eq!((t.rivals(0.03), t.chosen(0.03)), (None, 0));
+        (t.e_n[1], t.e_m[1], t.e_w[1]) = (30.0, 30.0, 18.0); // ít hơn 50% lượt: chưa được đi, nhưng được đọc thêm
+        assert_eq!((t.rivals(0.03), t.chosen(0.03)), (Some((0, 1)), 0));
+    }
+
+    #[test]
+    fn crowd_dislikes_trades_only_when_drawish() {
+        let mut prm = params(0.0);
+        assert_eq!(attitude(0.5, 0.8, 5.0, true, &prm), attitude(0.5, 0.8, 0.0, true, &prm)); // tắt: không đổi gì
+        prm.crowd = 0.02;
+        let cost = |d: f64, prm: &Params| attitude(0.5, d, 2.0, true, prm) - attitude(0.5, d, 3.0, true, prm);
+        assert!((cost(0.8, &prm) - 0.016).abs() < 1e-12); // đổi một cặp ở thế dễ hòa
+        assert!(cost(0.05, &prm) < 0.0011); // gần ngã ngũ: gần như không phạt
+        assert!((attitude(0.6, 0.4, 3.0, true, &prm) + attitude(0.4, 0.4, 3.0, false, &prm) - 1.0).abs() < 1e-9);
+        prm.contempt = -0.1; // ponder: gốc là đối thủ, đổi quân lại có lợi cho gốc
+        assert!(cost(0.8, &prm) < 0.0);
+        let pos = |f: &str| f.parse::<Fen>().unwrap().into_position::<Chess>(CastlingMode::Standard).unwrap();
+        assert_eq!(pairs_gone(&Chess::default()), 0.0);
+        assert_eq!(pairs_gone(&pos("4k3/pppp4/8/8/8/8/PPPP4/R3K3 w - - 0 1")), 6.5);
+    }
+
+    #[test]
+    fn sharp_likes_messy_positions() {
+        let mut prm = params(0.0);
+        assert!((attitude(0.5, 0.8, 0.0, true, &prm) - 0.42).abs() < 1e-12); // tắt: đúng contempt * D như cũ
+        prm.sharp = 0.1;
+        let up = |v: f64, d: f64| attitude(v, d, 0.0, true, &prm) - v;
+        assert!(up(0.5, 0.94) >= 0.0 && up(0.5, 0.94) < 0.005); // thế chết
+        assert!(up(0.5, 0.5) > 3.0 * up(0.5, 0.8)); // thế rối được cộng nhiều hơn
+        // đối xứng: đổi góc nhìn thì phần cộng đổi dấu
+        assert!((attitude(0.6, 0.4, 0.0, true, &prm) + attitude(0.4, 0.4, 0.0, false, &prm) - 1.0).abs() < 1e-9);
+        assert!((attitude(0.5, 1.0, 0.0, true, &prm) - 0.4).abs() < 1e-12); // hòa chắc chắn: vẫn contempt
+        prm.contempt = -0.1; // ponder: gốc là đối thủ
+        assert!(attitude(0.5, 0.5, 0.0, true, &prm) < 0.5);
     }
 
     #[test]

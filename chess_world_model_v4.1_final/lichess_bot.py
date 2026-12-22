@@ -65,7 +65,7 @@ class Lichess:
             self.local.s.headers.update(self.headers)
         return self.local.s
 
-    def call(self, method: str, path: str, data=None, tries: int = 4, wait: bool = True):
+    def call(self, method: str, path: str, data=None, tries: int = 4, wait: bool = True, timeout=15):
         """(status, dữ liệu JSON). status 0 = lỗi mạng sau mọi lần thử. wait=False: không chờ khi đang bị 429."""
         for k in range(tries):
             pause = self.blocked_until - time.time()
@@ -74,7 +74,7 @@ class Lichess:
                     return 429, {}
                 time.sleep(pause)
             try:
-                r = self._s().request(method, self.base + path, data=data, timeout=15)
+                r = self._s().request(method, self.base + path, data=data, timeout=timeout)
             except requests.RequestException:
                 time.sleep(0.5 * 2 ** k)
                 continue
@@ -385,10 +385,14 @@ class Bot:
                 log(f"[{gid}] nhận hòa")
                 return
         t = time.time()
-        code, res = self.api.call("POST", f"/api/bot/game/{gid}/move/{r.move.uci()}")
+        code, res = self.api.call("POST", f"/api/bot/game/{gid}/move/{r.move.uci()}", timeout=(4, 6))
         self.lag = 0.8 * self.lag + 0.2 * min(1.0, time.time() - t + 0.05)
         log(f"[{gid}] {board.fullmove_number}{'.' if white else '...'}{board.san(r.move)} | điểm {r.root_q:.2f} | "
             f"{r.stats.nodes} nodes | đồng hồ {me:.0f}s" + ("" if code == 200 else f" | LỖI gửi nước {code} {res}"))
+        if code != 200:
+            # Nước chưa chắc đã tới: vẫn là lượt mình thì Lichess không gửi sự kiện nào nữa, ngồi chờ là hết giờ.
+            # Nối lại luồng để nhận thế cờ thật rồi đi tiếp (nước đã tới thì move() tự bỏ qua vì không còn lượt mình).
+            raise requests.ConnectionError(f"gửi nước hỏng, mã {code}")
 
     def finish(self, gid: str, opp: str, white: bool, state: dict):
         w = state.get("winner")

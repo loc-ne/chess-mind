@@ -4,12 +4,12 @@
 #   import os; from kaggle_secrets import UserSecretsClient; os.environ["GH_TOKEN"] = UserSecretsClient().get_secret("GH_TOKEN")
 #   !rm -rf /kaggle/working/chess-mind && git clone -q --depth 1 https://$GH_TOKEN@github.com/loc-ne/chess-mind /kaggle/working/chess-mind && git -C /kaggle/working/chess-mind remote remove origin
 #   %run -i /kaggle/working/chess-mind/chess_world_model_v5/kaggle_solo_v5.py
-# Đổi được trước khi %run:  HOURS, NODES, GAMES = 6, 400, 96;  IDEAS = [["fog=0.5"], ["tilt=4"]]
+# Đổi được trước khi %run:  HOURS, NODES, GAMES = 6, 400, 96;  IDEAS = [["fog=0.5"], ["duel=0.03"]]
 # Kết quả ghi dần: /kaggle/working/solo_<k>.json và .log (bị ngắt vẫn còn các trận đã xong).
 import glob, os, shutil, subprocess, sys, time
 
 HOURS, NODES, GAMES = globals().get("HOURS", 6), globals().get("NODES", 400), globals().get("GAMES", 96)
-IDEAS = globals().get("IDEAS", [["fog=0.5"], ["tilt=4"]])
+IDEAS = globals().get("IDEAS", [["fog=0.5"], ["duel=0.03"]])
 COMBO = ["c_puct=0.5", "light=3.5", "forget=8", "reflex=5", "anchor=3", "root_c=0.6", "memory=0"]
 OUT = "/kaggle/working"
 V5 = f"{OUT}/chess-mind/chess_world_model_v5"

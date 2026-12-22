@@ -166,7 +166,8 @@ class PUCTv5:
                  compile_model: bool = False, cuda_graphs: bool = False, memory: float = 0.0, light: float = LIGHT,
                  reflex: float = REFLEX, forget: float = FORGET,
                  anchor: float = 1.0, root_c: float = 1.0, fog: float = 0.0, sweep: float = 0.0,
-                 live: float = 0.0, grow: float = 0.0, tilt: float = 0.0):
+                 live: float = 0.0, grow: float = 0.0, tilt: float = 0.0,
+                 duel: float = 0.0, sharp: float = 0.0, crowd: float = 0.0):
         self.dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ck = torch.load(ckpt, map_location="cpu", weights_only=False)
         self.cfg = V5Config(**ck["cfg"])
@@ -212,7 +213,7 @@ class PUCTv5:
         self.set_reflex(reflex)
         self.set_forget(forget)
         self.set_focus(anchor, root_c)
-        self.set_extra(fog, sweep, live, grow)
+        self.set_extra(fog, sweep, live, grow, duel, sharp, crowd)
         # "Nghiêng": prior P' ~ P * exp(clamp(tilt * (q_wdl - sum(P q_wdl)), -3, 3)): nước mà chính model chấm điểm cao thì được xét sớm hơn.
         # v5_main, tilt 4: puzzle >= 2000 top1 63.1% -> 68.5%, thế thường 53.0% -> 53.1%. 0 = tắt; CHƯA có Elo.
         self.tilt = tilt
@@ -264,15 +265,20 @@ class PUCTv5:
         elif (anchor, root_c) != (1.0, 1.0):
             raise RuntimeError("Neo + dồn gốc cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
 
-    def set_extra(self, fog: float = 0.0, sweep: float = 0.0, live: float = 0.0, grow: float = 0.0) -> None:
-        """"Sương mù" (fog, cần forget > 0), "tổng kiểm" (sweep), nhịp search (live, grow): xem search.rs. Tất cả 0 = như cũ. Chỉ có trong search Rust."""
-        self.fog, self.sweep, self.live, self.grow = fog, sweep, live, grow
-        if self.pool is not None and hasattr(self.pool, "set_fog"):
+    def set_extra(self, fog: float = 0.0, sweep: float = 0.0, live: float = 0.0, grow: float = 0.0,
+                  duel: float = 0.0, sharp: float = 0.0, crowd: float = 0.0) -> None:
+        """"Sương mù" (fog, cần forget > 0), "tổng kiểm" (sweep), nhịp search (live, grow),
+        "đấu tay đôi" (duel), "rát" (sharp), "giữ quân" (crowd): xem search.rs. Tất cả 0 = như cũ. Chỉ có trong search Rust."""
+        self.fog, self.sweep, self.live, self.grow, self.duel, self.sharp, self.crowd = fog, sweep, live, grow, duel, sharp, crowd
+        if self.pool is not None and hasattr(self.pool, "set_crowd"):
             self.pool.set_fog(fog)
             self.pool.set_sweep(sweep)
             self.pool.set_pace(bool(live), grow)
-        elif any((fog, sweep, live, grow)):
-            raise RuntimeError("fog / sweep / live / grow cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+            self.pool.set_duel(duel)
+            self.pool.set_sharp(sharp)
+            self.pool.set_crowd(crowd)
+        elif any((fog, sweep, live, grow, duel, sharp, crowd)):
+            raise RuntimeError("fog / sweep / live / grow / duel / sharp / crowd cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
 
     # ------------------------------------------------------------ model
     @torch.no_grad()
