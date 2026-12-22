@@ -5,6 +5,7 @@
 #   AB, MINUTES, NODES, GAMES = ["memory=0.4"], 150, 800, 96  # đèn soi đang mặc định 2: AB = ["light=0"] là đấu tắt với bật
 # Bài thi chiến thuật (nhanh, chạy TRƯỚC khi đấu): cùng số node, đèn soi có tìm ra nhiều đòn hơn không:
 #   TACTICS, NODES = ["light=0.5", "light=1", "light=2"], 800
+#   thêm BASE_B = ["c_puct=0.5", ...] thì mỗi bộ TACTICS được cộng lên BASE_B và so với chính BASE_B
 # Cần trước: nối Drive, clone repo vào /content/chess-mind.
 import os, shutil, subprocess, sys
 
@@ -46,7 +47,7 @@ cmd = [sys.executable, "-u", "tune_v5.py", "--ckpt", ck, "--nodes", str(NODES), 
        "--minutes", str(MINUTES), "--out", out, *syz, *(x for v in AB for x in ("--ab", v)), *(x for v in BASE_B for x in ("--base", v))]
 if TACTICS:
     out = "/content/tactics_v5.json"
-    cmd = [sys.executable, "-u", "tactics_v5.py", "--ckpt", ck, "--nodes", str(NODES), "--out", out, *(x for v in TACTICS for x in ("--try", v))]
+    cmd = [sys.executable, "-u", "tactics_v5.py", "--ckpt", ck, "--nodes", str(NODES), "--out", out, *(x for v in TACTICS for x in ("--try", v)), *(x for v in BASE_B for x in ("--base", v))]
 p = subprocess.Popen(cmd, cwd=V5, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                      env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"})
 for line in p.stdout:

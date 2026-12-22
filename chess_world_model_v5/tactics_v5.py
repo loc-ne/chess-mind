@@ -63,6 +63,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--try", dest="tries", action="append", required=True, metavar="TÊN=GIÁ_TRỊ[,...]")
+    ap.add_argument("--base", action="append", default=[], metavar="TÊN=GIÁ_TRỊ", help="Đổi bộ gốc để so (mặc định: tắt hết); mỗi --try cộng thêm lên bộ này")
     ap.add_argument("--data", default=os.path.join(ROOT, "output", "a_puzzle.parquet"))
     ap.add_argument("--nodes", type=int, default=800)
     ap.add_argument("--count", type=int, default=1500)
@@ -76,6 +77,7 @@ def main():
     a = ap.parse_args()
     try:
         overs = [parse_over(x.split(",")) for x in a.tries]
+        base_over = parse_over(a.base)
     except ValueError as e:
         ap.error(str(e))
     a.syzygy, a.games = None, 2 * a.batch  # Tuner làm nóng tới batch = games / 2 * vl_batch
@@ -96,10 +98,10 @@ def main():
             ok += [solved(b, r.move, m) for (b, m, _, _), r in zip(part, e.search_many([x[0] for x in part], nodes=a.nodes))]
         return ok, time.time() - t
 
-    plain = {**BASE, "light": 0.0, "memory": 0.0, "reflex": 0.0, "forget": 0.0}  # gốc = tắt hết
+    plain = {**BASE, "light": 0.0, "memory": 0.0, "reflex": 0.0, "forget": 0.0, **base_over}  # gốc = tắt hết, trừ --base
     base, sec = run(plain)
     pct = lambda ok, g: 100 * sum(o for o, k in zip(ok, g) if k) / max(1, sum(g))
-    print(f"gốc ({sec:.0f}s): " + " | ".join(f"{k} {pct(base, g):.1f}%" for k, g in groups.items()), flush=True)
+    print(f"gốc {base_over or ''} ({sec:.0f}s): " + " | ".join(f"{k} {pct(base, g):.1f}%" for k, g in groups.items()), flush=True)
     rep = {"nodes": a.nodes, "n": len(ps), "base": {k: pct(base, g) for k, g in groups.items()}, "tries": []}
     for over in overs:
         ok, sec = run({**plain, **over})

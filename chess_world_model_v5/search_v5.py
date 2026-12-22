@@ -165,7 +165,8 @@ class PUCTv5:
                  policy_temp: float = 1.0, q_init: float = 0.5, fpu: float = 0.15, syzygy_path: Optional[str] = None,
                  compile_model: bool = False, cuda_graphs: bool = False, memory: float = 0.0, light: float = LIGHT,
                  reflex: float = REFLEX, forget: float = FORGET,
-                 anchor: float = 1.0, root_c: float = 1.0):
+                 anchor: float = 1.0, root_c: float = 1.0, fog: float = 0.0, sweep: float = 0.0,
+                 live: float = 0.0, grow: float = 0.0, tilt: float = 0.0):
         self.dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ck = torch.load(ckpt, map_location="cpu", weights_only=False)
         self.cfg = V5Config(**ck["cfg"])
@@ -211,6 +212,10 @@ class PUCTv5:
         self.set_reflex(reflex)
         self.set_forget(forget)
         self.set_focus(anchor, root_c)
+        self.set_extra(fog, sweep, live, grow)
+        # "Nghiêng": prior P' ~ P * exp(clamp(tilt * (q_wdl - sum(P q_wdl)), -3, 3)): nước mà chính model chấm điểm cao thì được xét sớm hơn.
+        # v5_main, tilt 4: puzzle >= 2000 top1 63.1% -> 68.5%, thế thường 53.0% -> 53.1%. 0 = tắt; CHƯA có Elo.
+        self.tilt = tilt
         self.tb, self.tb_max = None, 0
         if syzygy_path:
             import chess.syzygy
@@ -258,6 +263,16 @@ class PUCTv5:
             self.pool.set_focus(anchor, root_c)
         elif (anchor, root_c) != (1.0, 1.0):
             raise RuntimeError("Neo + dồn gốc cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+
+    def set_extra(self, fog: float = 0.0, sweep: float = 0.0, live: float = 0.0, grow: float = 0.0) -> None:
+        """"Sương mù" (fog, cần forget > 0), "tổng kiểm" (sweep), nhịp search (live, grow): xem search.rs. Tất cả 0 = như cũ. Chỉ có trong search Rust."""
+        self.fog, self.sweep, self.live, self.grow = fog, sweep, live, grow
+        if self.pool is not None and hasattr(self.pool, "set_fog"):
+            self.pool.set_fog(fog)
+            self.pool.set_sweep(sweep)
+            self.pool.set_pace(bool(live), grow)
+        elif any((fog, sweep, live, grow)):
+            raise RuntimeError("fog / sweep / live / grow cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
 
     # ------------------------------------------------------------ model
     @torch.no_grad()
@@ -339,7 +354,7 @@ class PUCTv5:
 
     @torch.no_grad()
     def eval_jobs(self, d: dict, st: SearchStats):
-        """Lá từ PuctPoolV5.collect() -> (values (N,), priors (N,L), qinit (N,L) NaN = không có, draws (N,)), numpy float32."""
+        """Lá từ PuctPoolV5.collect() -> (values (N,), priors (N,L), qinit (N,L) NaN = không có, draws (N,)[, sd value head (N,) khi fog > 0]), numpy float32."""
         return self.finish(self.launch(d, st), st)
 
     @torch.no_grad()
@@ -372,8 +387,17 @@ class PUCTv5:
             q = qfull.gather(1, a)
         else:
             q = torch.full_like(p, float("nan"))
+        if self.tilt:
+            q0 = torch.where(q.isnan(), v[:, None], q)
+            p = p * (self.tilt * (q0 - (p * q0).sum(-1, keepdim=True))).clamp(-3.0, 3.0).exp()
+            p = p / p.sum(-1, keepdim=True).clamp(min=1e-9)
         st.t_gpu += time.perf_counter() - c2
-        return v, p, q, wdl[:, 1]
+        if not self.fog:
+            return v, p, q, wdl[:, 1]
+        pv = F.softmax(out["value_logits"].float(), -1)  # độ bè của value head = model mơ hồ cỡ nào
+        x = (torch.arange(pv.shape[1], device=dev, dtype=pv.dtype) + 0.5) / pv.shape[1]
+        sd = ((pv * x * x).sum(-1) - (pv * x).sum(-1) ** 2).clamp(min=0.0).sqrt()
+        return v, p, q, wdl[:, 1], sd
 
     def finish(self, h, st: SearchStats):
         c = time.perf_counter()
@@ -578,9 +602,9 @@ class PUCTv5:
         t_start, n0 = time.time(), self.pool.total_nodes()
 
         def apply_oldest():
-            v, p, q, dr = self.finish(pend.pop(0), st)
+            res = self.finish(pend.pop(0), st)
             c = time.perf_counter()
-            self.pool.apply(v, p, q, dr)
+            self.pool.apply(*res)
             st.t_tree += time.perf_counter() - c
             st.batches += 1
 

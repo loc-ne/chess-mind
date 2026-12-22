@@ -31,6 +31,16 @@
 //! "Neo + dồn gốc" (set_focus, mặc định anchor = 1, root_c = 1 = như cũ): anchor = trọng số của điểm model tại chính nút (v0) trong V(s)
 //! ở trên, tính như bấy nhiêu lá => nút ít lá bớt bị vài lá nhiễu lôi đi (chỉ có tác dụng khi forget > 0).
 //! root_c: nhân c_puct riêng ở GỐC; < 1 = dồn lượt thăm cho các nước đang dẫn.
+//!
+//! "Sương mù" (set_fog, 0 = TẮT, cần forget > 0): value head (HL-Gauss 64 mức) cho cả phân bố; độ lệch chuẩn sd của nó = model mơ hồ cỡ nào.
+//! Lá nặng w = clamp((FOG_SD / sd)^fog, 1/3, 3) thay vì 1 trong V(s) ở trên (cả m_b lẫn neo của nút đó); thế kết thúc / tablebase: w = 3.
+//! Đo trên v5_main (4.964 thế có điểm Stockfish): cùng mức điểm, nửa có sd cao sai gấp 1.5 - 2.2 lần nửa có sd thấp.
+//!
+//! "Tổng kiểm" (set_sweep, 0 = TẮT): nút có >= sweep * (số nước) lượt thăm thì nước nào chưa thăm được thăm một lần (tốn <= 1 / sweep
+//! ngân sách). Policy không giấu được nước nào ở nút quan trọng; nên bật forget để các lượt này không kéo lệch điểm nút.
+//!
+//! set_pace (mặc định như cũ): live = FPU tính từ điểm search hiện tại của nút thay vì value lúc mở nút (như lc0);
+//! grow: c_puct nhân 1 + grow * 2.2315 * ln(1 + N / 38739), grow = 1 là đường tăng của lc0.
 
 use crate::see::{see_move, see_val};
 use crate::action::{chess_to_canonical_board, flip_sq, move_to_canonical_aid};
@@ -54,6 +64,7 @@ const NHIST: usize = 7;
 struct CacheEntry {
     v: f32,
     d: f32, // xác suất hòa (cho contempt)
+    sd: f32, // độ bè của value head (cho "sương mù")
     p: Box<[f32]>,
     q: Box<[f32]>,
 }
@@ -96,6 +107,7 @@ struct Node {
     n_moves: u16,
     v0: f64, // value lúc mở nút, đã tính contempt (cho "quên nước dở")
     v: f64, // value dùng trong search (đã sửa theo trí nhớ nếu bật)
+    trust: f64, // trọng số w của chính nút theo "sương mù" (1 = bình thường)
     hash: u64,
     expanded: bool,
     terminal: bool,
@@ -275,6 +287,7 @@ struct Tree {
     e_p: Vec<f64>,
     e_raw: Vec<f64>, // prior gốc của model (e_p = prior dùng trong search, đã qua phản xạ nếu bật)
     e_m: Vec<f64>, // số lá đã về qua cạnh (e_n trừ virtual loss)
+    e_k: Vec<f64>, // tổng trọng số "sương mù" của các lá đó (tắt: = e_m)
     e_key: Vec<u32>, // khóa phản xạ k2
     e_c: Vec<(f64, f64)>, // phần cạnh này đang góp vào bảng phản xạ (S, D)
     e_q: Vec<f32>, // q_wdl (W + 0.5D, góc nhìn bên đi tại nút); NaN = không có
@@ -308,6 +321,10 @@ struct Params {
     forget: f64,
     anchor: f64,
     root_c: f64,
+    fog: f64,
+    sweep: f64,
+    live: bool,
+    grow: f64,
     contempt: f64, // hòa kém hơn bao nhiêu với bên đi ở GỐC (dương = gốc không muốn hòa); hòa của đối phương tốt lên tương ứng
 }
 
@@ -315,6 +332,18 @@ enum Descend {
     Collision,
     Revisit,
     New,
+}
+
+/// Độ bè (sd của value head) điển hình của v5_main trên thế thường: lá có sd này nặng đúng 1.
+const FOG_SD: f64 = 0.06;
+
+/// Trọng số của một lá theo "sương mù"; sd <= 0 = điểm chính xác.
+fn fog_weight(fog: f64, sd: f64) -> f64 {
+    if fog == 0.0 {
+        1.0
+    } else {
+        (FOG_SD / sd.max(1e-6)).powf(fog).clamp(1.0 / 3.0, 3.0)
+    }
 }
 
 fn zhash(pos: &Chess) -> u64 {
@@ -386,6 +415,7 @@ impl Tree {
             e_raw: Vec::new(),
             e_key: Vec::new(),
             e_m: Vec::new(),
+            e_k: Vec::new(),
             e_c: Vec::new(),
             e_q: Vec::new(),
             e_t: Vec::new(),
@@ -403,7 +433,7 @@ impl Tree {
             reflex: HashMap::new(),
             memory: HashMap::new(),
         };
-        t.nodes.push(Node { first: 0, n_moves: 0, v0: 0.5, v: 0.5, hash: h, expanded: false, terminal: false, pending: true, mem: NodeMem::default(), lit: false });
+        t.nodes.push(Node { first: 0, n_moves: 0, v0: 0.5, v: 0.5, trust: 1.0, hash: h, expanded: false, terminal: false, pending: true, mem: NodeMem::default(), lit: false });
         Ok(t)
     }
 
@@ -459,17 +489,30 @@ impl Tree {
         let nd = &self.nodes[node as usize];
         let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
         let (mut n_sum, mut p_vis, mut any) = (0.0, 0.0, false);
+        let (mut w_sum, mut m_sum) = (nd.v0, 1.0);
         for i in r.clone() {
             n_sum += self.e_n[i];
+            w_sum += self.e_w[i];
+            m_sum += self.e_m[i];
             if self.e_n[i] > 0.0 {
                 p_vis += self.e_p[i];
                 any = true;
             }
         }
-        let fpu = if any { nd.v - prm.fpu * f64::sqrt(p_vis) } else { nd.v };
+        if prm.sweep > 0.0 && n_sum >= prm.sweep * nd.n_moves as f64 {
+            let hidden = r.clone().filter(|&i| self.e_n[i] == 0.0).max_by(|&a, &b| self.e_p[a].total_cmp(&self.e_p[b]));
+            if let Some(i) = hidden {
+                return i as u32;
+            }
+        }
+        let base = if prm.live { w_sum / m_sum } else { nd.v };
+        let fpu = if any { base - prm.fpu * f64::sqrt(p_vis) } else { base };
         let sq = f64::max(n_sum, 1.0).sqrt();
         let eps = if nd.lit { self.epsilon(&nd.mem, &prm.light) } else { 0.0 };
-        let c_puct = if node == 0 { prm.c_puct * prm.root_c } else { prm.c_puct };
+        let mut c_puct = if node == 0 { prm.c_puct * prm.root_c } else { prm.c_puct };
+        if prm.grow > 0.0 {
+            c_puct *= 1.0 + prm.grow * 2.2315 * (n_sum / 38739.0).ln_1p();
+        }
         let (mut best, mut best_s) = (r.start, f64::NEG_INFINITY);
         for i in r {
             let n = self.e_n[i];
@@ -491,15 +534,16 @@ impl Tree {
 
     /// leaf_value theo bên đi tại lá; draw = xác suất hòa của lá. Contempt: lá cùng bên với gốc (đường đi chẵn) thì hòa
     /// bị trừ contempt, lá của đối phương thì hòa được cộng.
-    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64, draw: f64, contempt: f64, forget: f64, anchor: f64) {
+    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64, draw: f64, weight: f64, prm: &Params) {
         let s = if path.len() % 2 == 0 { 1.0 } else { -1.0 };
-        let leaf_value = leaf_value - s * contempt * draw;
+        let leaf_value = leaf_value - s * prm.contempt * draw;
         let mut v = 1.0 - leaf_value;
         for (k, &(_, e)) in path.iter().enumerate().rev() {
             let e = e as usize;
             self.e_m[e] += 1.0;
-            if forget > 0.0 && k + 1 < path.len() {
-                self.e_w[e] = self.e_m[e] * (1.0 - self.pooled(path[k + 1].0, forget, anchor));
+            self.e_k[e] += weight;
+            if prm.forget > 0.0 && k + 1 < path.len() {
+                self.e_w[e] = self.e_m[e] * (1.0 - self.pooled(path[k + 1].0, prm.forget, prm.anchor));
             } else {
                 self.e_w[e] += v;
             }
@@ -511,8 +555,9 @@ impl Tree {
     fn pooled(&self, node: u32, gamma: f64, anchor: f64) -> f64 {
         let nd = &self.nodes[node as usize];
         let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
-        let seen = || r.clone().filter(|&i| self.e_m[i] > 0.0).map(|i| (self.e_m[i], self.e_w[i] / self.e_m[i]));
+        let seen = || r.clone().filter(|&i| self.e_m[i] > 0.0).map(|i| (self.e_k[i], self.e_w[i] / self.e_m[i]));
         let top = seen().map(|(m, q)| q - 0.15 / m.sqrt()).fold(f64::NEG_INFINITY, f64::max);
+        let anchor = anchor * nd.trust;
         let (mut a, mut b) = (anchor * nd.v0, anchor);
         for (m, q) in seen() {
             let w = m * (-gamma * m.sqrt() * (top - q).max(0.0)).exp();
@@ -716,6 +761,7 @@ impl Tree {
             self.e_t.push(0.0);
             self.e_n.push(0.0);
             self.e_m.push(0.0);
+            self.e_k.push(0.0);
             self.e_w.push(0.0);
             self.e_child.push(0);
         }
@@ -779,7 +825,7 @@ impl Tree {
                 self.stats.nodes += 1;
                 self.stats.terminal_hits += 1;
                 self.depth(path.len());
-                self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt, prm.forget, prm.anchor);
+                self.backup(&path, v, (v == 0.5) as u8 as f64, fog_weight(prm.fog, 0.0), prm);
                 self.remember(&path, v, prm);
                 return Descend::Revisit;
             }
@@ -792,14 +838,14 @@ impl Tree {
         let id = self.nodes.len() as u32;
         self.e_child[path.last().unwrap().1 as usize] = id;
         self.nodes.push(Node {
-            first: 0, n_moves: 0, v0: 0.5, v: exact.unwrap_or(0.5), hash: h, expanded: false, terminal: exact.is_some(),
+            first: 0, n_moves: 0, v0: 0.5, v: exact.unwrap_or(0.5), trust: 1.0, hash: h, expanded: false, terminal: exact.is_some(),
             pending: exact.is_none(), mem: NodeMem::default(), lit: false,
         });
         if let Some(v) = exact {
             self.stats.tb_hits += from_tb as u64;
             self.stats.nodes += 1;
             self.stats.terminal_hits += 1;
-            self.backup(&path, v, (v == 0.5) as u8 as f64, prm.contempt, prm.forget, prm.anchor);
+            self.backup(&path, v, (v == 0.5) as u8 as f64, fog_weight(prm.fog, 0.0), prm);
             self.remember(&path, v, prm);
             return Descend::New;
         }
@@ -808,13 +854,15 @@ impl Tree {
         if let Some(hit) = key.as_ref().and_then(|k| prm.cache.get(k)) {
             if hit.p.len() == legal.len() {
                 let v = self.corrected(id, &pos, hit.v as f64, &prm.memory);
+                let w = fog_weight(prm.fog, hit.sd as f64);
+                self.nodes[id as usize].trust = w;
                 self.expand(id, path.last().map(|x| x.1), pos.turn().is_white(), &legal, &hit.p, &hit.q, v);
                 self.reprior(id, &prm.reflex);
                 self.shine(id, &pos, hit.v as f64, &prm.light);
                 self.stats.nodes += 1;
                 self.stats.cache_hits += 1;
                 self.nodes[id as usize].v0 = v - if path.len() % 2 == 0 { 1.0 } else { -1.0 } * prm.contempt * hit.d as f64;
-                self.backup(&path, v, hit.d as f64, prm.contempt, prm.forget, prm.anchor);
+                self.backup(&path, v, hit.d as f64, w, prm);
                 self.remember(&path, hit.v as f64, prm);
                 return Descend::New;
             }
@@ -921,6 +969,7 @@ impl Tree {
         self.e_t.clear();
         self.e_n.clear();
         self.e_m.clear();
+        self.e_k.clear();
         self.e_w.clear();
         self.e_child.clear();
         self.nodes.push(rn.clone());
@@ -939,6 +988,7 @@ impl Tree {
                 self.e_n.push(old.e_n[e] * keep);
                 self.e_w.push(old.e_w[e] * keep);
                 self.e_m.push(old.e_m[e] * keep);
+                self.e_k.push(old.e_k[e] * keep);
                 let c = old.e_child[e] as usize;
                 let child = if c != 0 && !old.nodes[c].pending {
                     let id = self.nodes.len();
@@ -995,7 +1045,7 @@ impl Tree {
         b
     }
 
-    fn apply(&mut self, values: &[f32], draws: &[f32], priors: &[f32], qinit: &[f32], l: usize, prm: &Params) {
+    fn apply(&mut self, values: &[f32], draws: &[f32], fogs: &[f32], priors: &[f32], qinit: &[f32], l: usize, prm: &Params) {
         for (k, j) in self.batches.pop_front().unwrap_or_default().into_iter().enumerate() {
             let v = values[k];
             let d = draws.get(k).copied().unwrap_or(0.0);
@@ -1003,17 +1053,20 @@ impl Tree {
             let p = &priors[k * l..k * l + n];
             let q = &qinit[k * l..k * l + n];
             let vc = self.corrected(j.node, &j.pos, v as f64, &prm.memory);
+            let sd = fogs.get(k).copied().unwrap_or(FOG_SD as f32);
+            let w = fog_weight(prm.fog, sd as f64);
+            self.nodes[j.node as usize].trust = w;
             self.expand(j.node, j.path.last().map(|x| x.1), j.pos.turn().is_white(), &j.moves, p, q, vc);
             self.reprior(j.node, &prm.reflex);
             self.shine(j.node, &j.pos, v as f64, &prm.light);
             if let Some(key) = j.key {
-                prm.cache.put(key, CacheEntry { v, d, p: p.into(), q: q.into() });
+                prm.cache.put(key, CacheEntry { v, d, sd, p: p.into(), q: q.into() });
             }
             if j.node == 0 {
                 self.root_v_raw = v as f64;
             }
             self.nodes[j.node as usize].v0 = vc - if j.path.len() % 2 == 0 { 1.0 } else { -1.0 } * prm.contempt * d as f64;
-            self.backup(&j.path, vc, d as f64, prm.contempt, prm.forget, prm.anchor);
+            self.backup(&j.path, vc, d as f64, w, prm);
             self.remember(&j.path, v as f64, prm);
             self.stats.nodes += 1;
             self.stats.gpu_evals += 1;
@@ -1048,7 +1101,7 @@ impl PuctPoolV5 {
             prm: Params { c_puct, fpu, q_init, vl_batch: vl_batch.max(1), tb, tb_max, cache: Cache::new(cache_size), contempt: 0.0,
                 memory: Memory { lambda: 0.0, kappa: 30.0, alpha: 0.5, decay: 0.7 },
                 light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 },
-                reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0 },
+                reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0 },
             trees: Vec::new(),
             counts: VecDeque::new(),
         })
@@ -1260,9 +1313,49 @@ impl PuctPoolV5 {
         Ok(())
     }
 
+    /// Sương mù (xem đầu file): 0 = tắt. Đổi tham số thì bỏ các cây đang giữ.
+    fn set_fog(&mut self, fog: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_fog() khi còn lượt chưa apply()"));
+        }
+        if !(0.0..=4.0).contains(&fog) {
+            return Err(PyValueError::new_err("set_fog: cần fog trong [0, 4]"));
+        }
+        self.prm.fog = fog;
+        self.trees.clear();
+        Ok(())
+    }
+
+    /// Tổng kiểm (xem đầu file): 0 = tắt; nếu bật thì phải >= 2 (tốn nhiều nhất 1 / sweep ngân sách).
+    fn set_sweep(&mut self, sweep: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_sweep() khi còn lượt chưa apply()"));
+        }
+        if !(sweep == 0.0 || (sweep >= 2.0 && sweep.is_finite())) {
+            return Err(PyValueError::new_err("set_sweep: cần 0 hoặc >= 2"));
+        }
+        self.prm.sweep = sweep;
+        self.trees.clear();
+        Ok(())
+    }
+
+    /// FPU theo điểm search hiện tại (live) và c_puct tăng theo lượt thăm (grow); (false, 0) = như cũ.
+    fn set_pace(&mut self, live: bool, grow: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_pace() khi còn lượt chưa apply()"));
+        }
+        if !(grow >= 0.0 && grow.is_finite()) {
+            return Err(PyValueError::new_err("set_pace: cần grow >= 0"));
+        }
+        (self.prm.live, self.prm.grow) = (live, grow);
+        self.trees.clear();
+        Ok(())
+    }
+
     /// values (N,), priors (N,L), qinit (N,L) cùng thứ tự với aids của collect(); qinit NaN = không có q_wdl.
     /// draws (N,): xác suất hòa của từng lá (cho contempt; bỏ trống = 0).
-    #[pyo3(signature = (values, priors, qinit, draws=None))]
+    /// fogs (N,): sd của value head (cho "sương mù"; bỏ trống = bình thường).
+    #[pyo3(signature = (values, priors, qinit, draws=None, fogs=None))]
     fn apply(
         &mut self,
         py: Python<'_>,
@@ -1270,9 +1363,14 @@ impl PuctPoolV5 {
         priors: PyReadonlyArray2<'_, f32>,
         qinit: PyReadonlyArray2<'_, f32>,
         draws: Option<PyReadonlyArray1<'_, f32>>,
+        fogs: Option<PyReadonlyArray1<'_, f32>>,
     ) -> PyResult<()> {
         let v = values.as_slice()?;
         let dr: &[f32] = match &draws {
+            Some(a) => a.as_slice()?,
+            None => &[],
+        };
+        let fg: &[f32] = match &fogs {
             Some(a) => a.as_slice()?,
             None => &[],
         };
@@ -1286,12 +1384,15 @@ impl PuctPoolV5 {
         if v.len() != total || priors.shape()[0] != total || qinit.shape() != priors.shape() {
             return Err(PyValueError::new_err(format!("cần {total} thế, nhận {} / {:?} / {:?}", v.len(), priors.shape(), qinit.shape())));
         }
+        if (!dr.is_empty() && dr.len() != total) || (!fg.is_empty() && fg.len() != total) {
+            return Err(PyValueError::new_err(format!("draws / fogs phải có {total} phần tử")));
+        }
         let mut off = 0;
         let offs: Vec<usize> = counts.iter().map(|c| { let o = off; off += c; o }).collect();
         let prm = &self.prm;
         let trees = &mut self.trees;
         // mọi cây bỏ lượt cũ nhất (cây không có lá ở lượt đó: lượt rỗng)
-        py.allow_threads(|| trees.par_iter_mut().zip(offs).for_each(|(t, o)| t.apply(&v[o..], if dr.is_empty() { &[] } else { &dr[o..] }, &p[o * l..], &q[o * l..], l, prm)));
+        py.allow_threads(|| trees.par_iter_mut().zip(offs).for_each(|(t, o)| t.apply(&v[o..], if dr.is_empty() { &[] } else { &dr[o..] }, if fg.is_empty() { &[] } else { &fg[o..] }, &p[o * l..], &q[o * l..], l, prm)));
         self.counts.pop_front();
         Ok(())
     }
@@ -1370,6 +1471,10 @@ impl PuctPoolV5 {
 }
 
 #[cfg(test)]
+#[path = "arena.rs"]
+mod arena;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1402,7 +1507,7 @@ mod tests {
         Params { c_puct: 1.75, fpu: 0.15, q_init: 0.5, vl_batch: 8, tb: None, tb_max: 0, cache: Cache::new(10_000), contempt: 0.1,
                  memory: Memory { lambda, kappa: 30.0, alpha: 0.5, decay: 0.7 },
                  light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 },
-                 reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0 }
+                 reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0 }
     }
 
     /// Model giả: value theo hash thế cờ cộng thiên lệch `bias` cho bên Trắng, prior đều.
@@ -1419,7 +1524,7 @@ mod tests {
             }
             let q = vec![f32::NAN; p.len()];
             let d = vec![0.4f32; v.len()];
-            t.apply(&v, &d, &p, &q, l, prm);
+            t.apply(&v, &d, &[], &p, &q, l, prm);
         }
     }
 
@@ -1541,6 +1646,7 @@ mod tests {
         // 100 lá ở q = 0.6 và 100 lá ở q = 0.4: trung bình 0.5, quên thì theo đúng công thức
         let mut t = run(0.0);
         t.e_m.iter_mut().for_each(|m| *m = 0.0);
+        (t.e_k[0], t.e_k[1]) = (100.0, 100.0);
         (t.e_m[0], t.e_w[0], t.e_m[1], t.e_w[1], t.nodes[0].v0) = (100.0, 60.0, 100.0, 40.0, 0.5);
         assert!((t.pooled(0, 0.0, 200.0) - 0.5).abs() < 1e-12);
         t.nodes[0].v0 = 0.8;
@@ -1550,6 +1656,34 @@ mod tests {
         let w = 100.0 * (-10.0f64 * (0.6 - 0.015 - 0.4)).exp();
         assert!((t.pooled(0, 1.0, 1.0) - (0.5 + 60.0 + 0.4 * w) / (101.0 + w)).abs() < 1e-12);
         assert!(c.e_w.iter().zip(&c.e_m).all(|(w, m)| *w >= -1e-9 - 0.2 * m && *w <= 1.2 * m + 1e-9));
+    }
+
+    #[test]
+    fn fog_weighs_leaves() {
+        assert_eq!(fog_weight(0.0, 0.2), 1.0);
+        assert!((fog_weight(1.0, FOG_SD) - 1.0).abs() < 1e-12);
+        assert!((fog_weight(1.0, 2.0 * FOG_SD) - 0.5).abs() < 1e-12);
+        assert_eq!((fog_weight(1.0, 0.0), fog_weight(1.0, 9.0)), (3.0, 1.0 / 3.0));
+        // tắt: tổng trọng số đúng bằng số lá
+        let mut prm = params(0.0);
+        prm.forget = 8.0;
+        let mut t = Tree::new(PAWN_END, &[], Some(800)).unwrap();
+        run_fake(&mut t, &prm, 0.0);
+        assert!(t.e_k == t.e_m);
+    }
+
+    #[test]
+    fn sweep_visits_every_root_move() {
+        let run = |sweep: f64| {
+            let mut prm = params(0.0);
+            prm.sweep = sweep;
+            prm.c_puct = 0.05;
+            let mut t = Tree::new("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", &[], Some(400)).unwrap();
+            run_fake(&mut t, &prm, 0.0);
+            (0..t.nodes[0].n_moves as usize).filter(|&i| t.e_n[i] == 0.0).count()
+        };
+        assert!(run(0.0) > 0);
+        assert_eq!(run(8.0), 0);
     }
 
     #[test]
@@ -1611,7 +1745,7 @@ mod tests {
                     }
                 }
                 let (v, q) = (vec![0.5f32; jobs.len()], vec![0.4f32; p.len()]);
-                t.apply(&v, &vec![0.0; v.len()], &p, &q, l, &prm);
+                t.apply(&v, &vec![0.0; v.len()], &[], &p, &q, l, &prm);
             }
             let n = (0..t.nodes[0].n_moves as usize).filter(|&i| is_forcing(&t.root_pos, &t.e_move[i])).map(|i| t.e_n[i]).sum();
             let mut c = t.root_pos.clone();

@@ -72,7 +72,8 @@ class EngineV5:
         self.s = PUCTv5(args.ckpt, vl_batch=args.vl_batch, c_puct=args.c_puct, policy_temp=args.policy_temp,
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile,
                         cuda_graphs=args.cuda_graphs, memory=args.memory, light=args.light, reflex=args.reflex, forget=args.forget,
-                        anchor=args.anchor, root_c=args.root_c)
+                        anchor=args.anchor, root_c=args.root_c, fog=args.fog,
+                        sweep=args.sweep, live=args.live, grow=args.grow, tilt=args.tilt)
         self.s.contempt = args.contempt
         self.s.keep = args.keep
         lb.log("Làm nóng model" + (" (compile + ghi CUDA graphs, vài phút)" if args.compile or args.cuda_graphs else ""))
@@ -192,6 +193,12 @@ if __name__ == "__main__":
                           help="Neo: điểm model tại nút nặng bằng mấy lá (1 = như cũ, thử 3; cần forget > 0; CHƯA có Elo với v5)")
         self.add_argument("--root-c", type=float, default=1.0,
                           help="Dồn gốc: nhân c_puct riêng ở gốc (1 = như cũ, thử 0.6; CHƯA có Elo với v5)")
+        for name, text in (("fog", "Sương mù: lá mà value head mơ hồ thì tính nhẹ hơn, thử 1 (cần forget > 0)"),
+                           ("sweep", "Tổng kiểm: nút >= sweep x số nước lượt thăm thì mọi nước được chấm ít nhất một lần"),
+                           ("live", "1 = điểm nước chưa thăm tính theo điểm search hiện tại của nút (như lc0)"),
+                           ("tilt", "Nghiêng: tăng prior của nước mà q_wdl của model chấm cao, thử 4"),
+                           ("grow", "c_puct tăng theo số lượt thăm; 1 = đường tăng của lc0")):
+            self.add_argument(f"--{name}", type=float, default=0.0, help=text + " (0 = tắt; CHƯA có Elo với v5)")
         self.add_argument("--keep", type=float, default=1.0,
                           help="Trọng lượng của lượt thăm giữ lại từ nước trước, (0, 1]. 1 = như mới; 0.3 = dễ đổi ý khi nghĩ tiếp thấy khác")
         self.add_argument("--compile", action="store_true", help="torch.compile model (chậm lúc đầu, nhanh về sau)")
