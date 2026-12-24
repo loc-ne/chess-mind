@@ -56,7 +56,7 @@ class V5Config:
 
     # Head moves-left (số nửa nước còn lại, thang log1p), giữ cả lúc suy luận để search dùng. Mặc định tắt: checkpoint cũ không có
     use_moves_left: bool = False
-    # Head policy mềm (chỉ lúc train): học nhãn Leela làm phẳng pi^(1/2) => phân biệt cả các nước gần ngang nhau. Mặc định tắt
+    # Head policy mềm (chỉ lúc train): học nhãn Leela làm phẳng pi^(1/4) => phân biệt cả các nước gần ngang nhau. Mặc định tắt
     use_soft_policy: bool = False
 
     @property

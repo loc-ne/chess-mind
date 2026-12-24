@@ -80,8 +80,26 @@ def test_soft_policy_train_only_and_prefers_order_of_small_moves():
     batch = {"board": torch.zeros(1, 64), "pi": pi, "aids": aids, "wdl": torch.full((1, 3), 1 / 3)}
     crit, opt = V5LossSuite(use_surprise=False, w_soft=1.0), torch.optim.Adam([x], 0.3)
     for _ in range(300):
-        loss, logs = crit.compute_leela_loss({"policy_logits": torch.zeros(1, 1858), "wdl_logits": torch.zeros(1, 3), "soft_policy_logits": x}, batch, 0, 100)
+        loss, logs = crit.compute_leela_loss({"policy_logits": torch.zeros(1, 1858), "wdl_logits": torch.zeros(1, 3), "soft_policy_logits": x}, batch, 50, 100)
         opt.zero_grad(); loss.backward(); opt.step()
     assert logs["soft"] < 0.01                                  # KL về 0: khớp đúng nhãn mềm
     p = torch.softmax(x, -1)[0, aids[0, :4]]
-    assert p[0] > p[1] > p[2] > p[3] and abs(p[2] / p[3] - (0.012 / 0.008) ** 0.5) < 0.05     # giữ thứ tự cả hai nước nhỏ
+    assert p[0] > p[1] > p[2] > p[3] and abs(p[2] / p[3] - (0.012 / 0.008) ** 0.25) < 0.05     # giữ thứ tự cả hai nước nhỏ
+
+
+def test_soft_policy_weight_ramp_and_truncated_labels():
+    base = {"policy_logits": torch.zeros(1, 1858), "wdl_logits": torch.zeros(1, 3)}
+    crit = V5LossSuite(use_surprise=False)
+    assert (crit.w_soft, crit.tau_soft) == (8.0, 4.0)
+
+    def g(n, step):
+        b = {"board": torch.zeros(1, 64), "pi": torch.full((1, 24), 1.0 / n) * (torch.arange(24) < n), "aids": torch.where(torch.arange(24) < n, torch.arange(24), -1)[None],
+             "wdl": torch.full((1, 3), 1 / 3)}
+        x = torch.randn(1, 1858, generator=torch.Generator().manual_seed(1)).requires_grad_()
+        crit.compute_leela_loss({**base, "soft_policy_logits": x}, b, step, 1000)[0].backward()
+        assert torch.isfinite(x.grad).all()
+        return x.grad[0]
+
+    assert torch.allclose(g(10, 25) * 2, g(10, 50), atol=1e-6) and torch.allclose(g(10, 50), g(10, 900))   # tăng dần rồi giữ
+    assert g(10, 900)[24:].abs().sum() > 0          # nhãn đủ: nước không có trong nhãn bị đẩy xuống
+    assert g(24, 900)[24:].abs().sum() < 1e-5       # nhãn kín 24 ô: không phạt nước có thể đã bị cắt

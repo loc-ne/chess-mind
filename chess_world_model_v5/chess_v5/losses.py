@@ -6,6 +6,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .t80 import TOP
+
 from .action_space import ACTION_DST, ACTION_MIRROR, ACTION_SRC
 from .chess_ops import extract_attack_bitmasks, step_batch_positions
 from .features import build_features, hl_gauss_target
@@ -412,8 +414,8 @@ class V5LossSuite(nn.Module):
         w_z: float = 0.10,
         w_f: float = 0.15,
         w_mlh: float = 0.10,
-        w_soft: float = 0.25,
-        tau_soft: float = 2.0,
+        w_soft: float = 8.0,       # T=4, trọng số 8: đúng số của Leela (arXiv 2409.12272, phụ lục B) và KataGo
+        tau_soft: float = 4.0,
         use_surprise: bool = True,
     ):
         super().__init__()
@@ -532,8 +534,12 @@ class V5LossSuite(nn.Module):
             t = torch.where(t > 0, t.clamp(min=1e-12).pow(1.0 / self.tau_soft), torch.zeros_like(t))
             t = t / t.sum(dim=-1, keepdim=True).clamp(min=1e-8)
             lp = F.log_softmax(out["soft_policy_logits"].float(), dim=-1).gather(1, safe_aids)
+            # Nhãn chỉ lưu TOP nước. Thế kín cả TOP ô thì có nước bị cắt mất: chỉ so giữa các nước có nhãn, đừng dạy nước bị cắt = 0
+            full = (valid_a * (batch["pi"] > 0)).sum(dim=-1, keepdim=True) >= TOP
+            lp = torch.where(full, lp - torch.logsumexp(lp.masked_fill(valid_a == 0, -1e9), dim=-1, keepdim=True), lp)
             l_soft = (t * (t.clamp(min=1e-12).log() - lp)).sum(dim=-1).mean()
-            loss = loss + self.w_soft * l_soft
+            # Train tiếp từ model cũ: head này mới, lỗi ban đầu lớn => tăng dần trong 5% đầu để không kéo lệch thân mạng
+            loss = loss + self.w_soft * min(1.0, max(0.02, step / max(1.0, 0.05 * total_steps))) * l_soft
             logs["soft"] = float(l_soft.detach())
 
         # Moves-left: Huber trên log1p(số nửa nước còn lại)
