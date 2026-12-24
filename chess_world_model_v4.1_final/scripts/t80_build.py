@@ -59,12 +59,12 @@ def games_of(f):
             yield data
 
 
-def list_files(dirs, min_bytes: int):
+def list_files(dirs, min_bytes: int, max_bytes: float = float("inf")):
     out = []
     for d in dirs:
         with get(BASE + d + "/") as r:
             html = r.read().decode()
-        out += [f"{d}/{m[0]}" for m in re.findall(r'href="(training-[\w.-]+\.tar)">.*?</a>\s+\S+ \S+\s+(\d+)', html) if int(m[1]) >= min_bytes]
+        out += [f"{d}/{m[0]}" for m in re.findall(r'href="(training-[\w.-]+\.tar)">.*?</a>\s+\S+ \S+\s+(\d+)', html) if min_bytes <= int(m[1]) < max_bytes]
     return sorted(out)
 
 
@@ -75,7 +75,18 @@ def url_of(name: str) -> str:
 TICK = float(os.environ.get("T80_TICK", 30))      # giây giữa hai dòng tiến độ của mỗi luồng
 
 
-def build(name: str, out: str, rows: int, per_game: int, seed: int, ctx: bool = False) -> dict:
+def smart_idx(g, k: int, rng):
+    """Như t80.sample_idx nhưng thế Leela phải nghĩ lại nhiều (kld: policy đổi sau search; |orig_q - best_q|: điểm đổi sau search) được bốc
+    với trọng số 1..3. Vẫn rải theo ván, vẫn giữ thế thường. Mốc 0.34 và 0.07 = phân vị 90 đo trên test91 (24/12/2026)."""
+    ok, zq, zd = t80.sample_idx(g, len(g), rng)            # mọi thế hợp lệ
+    if len(ok) > k:
+        hard = np.nan_to_num(g["kld"][ok] / 0.34).clip(0, 1) + np.nan_to_num(np.abs(g["orig_q"][ok] - g["best_q"][ok]) / 2 / 0.07).clip(0, 1)
+        c = np.cumsum(1.0 + hard)
+        ok = ok[np.unique(np.searchsorted(c, (np.arange(k) + rng.random(k)) * c[-1] / k, side="right").clip(0, len(ok) - 1))]
+    return ok, zq, zd
+
+
+def build(name: str, out: str, rows: int, per_game: int, seed: int, ctx: bool = False, smart: bool = False) -> dict:
     """Một shard. Ghi file tạm rồi đổi tên: có file = shard trọn vẹn. File gần như toàn ván Chess960 => {"skip": True}."""
     for attempt in range(6):
         rng = np.random.default_rng([seed, attempt])
@@ -113,7 +124,7 @@ def build(name: str, out: str, rows: int, per_game: int, seed: int, ctx: bool = 
                                 return {"skip": True, "shard": os.path.basename(out), "chess960": odd, "games": games}
                             continue
                         if ctx:
-                            idx, zq, zd = t80.sample_idx(g, per_game, rng)
+                            idx, zq, zd = (smart_idx if smart else t80.sample_idx)(g, per_game, rng)
                             buf.append(t80.convert_ctx(g, idx, zq, zd))
                         else:
                             buf.append(t80.sample_game(g, per_game, rng))
@@ -158,13 +169,24 @@ def main():
     ap.add_argument("--ctx", action="store_true", help="Bản ghi có ngữ cảnh ván (t80.REC_CTX, 474 byte): 7 thế trước, bàn cờ sau 8/16/32 nửa nước, 4 nước tiếp theo")
     ap.add_argument("--since", default="", help="YYYYMM: chỉ lấy file từ tháng này trở đi (theo ngày trong tên file ...-YYYYMMDD-HHMM.tar)")
     ap.add_argument("--min-mb", type=float, default=0, help="Bỏ file tar nhỏ hơn (MB). 0 = theo cỡ shard (test80) / 100 (bt4)")
+    ap.add_argument("--max-mb", type=float, default=0, help="Chỉ lấy file tar nhỏ hơn ngần này MB (0 = không chặn). Lượt t91c cũ chỉ lấy file >= 715 MB => 715 là không trùng file nào")
+    ap.add_argument("--all-files", action="store_true", help="Dùng mọi file đạt điều kiện, không tỉa còn ~1000 file (cần khi cào hơn ~400M thế hoặc file nhỏ)")
+    ap.add_argument("--smart", action="store_true", help="Bốc khéo: thế Leela phải nghĩ lại nhiều được bốc nhiều hơn, tối đa 3 lần (cần --ctx)")
     a = ap.parse_args()
+    if a.smart and not a.ctx:
+        ap.error("--smart cần --ctx")
     os.makedirs(a.out, exist_ok=True)
     cfg = {"per_shard": a.per_shard, "per_game": a.per_game, "val_rows": a.val_rows, "source": a.source}
     if a.ctx:                                                # chỉ ghi khi có, để files.json cũ vẫn khớp
         cfg["ctx"] = True
     if a.since:                                              # chỉ ghi khi có, để files.json cũ vẫn khớp
         cfg["since"] = a.since
+    if a.smart:
+        cfg["smart"] = True
+    if a.max_mb:
+        cfg.update(min_mb=a.min_mb, max_mb=a.max_mb)
+    if a.all_files:
+        cfg["all_files"] = True
     meta = f"{a.out}/files.json"
     if os.path.exists(meta):
         with open(meta) as f:
@@ -174,12 +196,12 @@ def main():
             raise SystemExit(f"LỖI: {a.out} đã có shard của cấu hình khác {m['cfg']}. Dùng thư mục khác.")
     else:                                                    # trộn cố định; muốn nhiều shard hơn về sau thì lấy tiếp trong danh sách
         mb = a.min_mb or (100 if a.source == "bt4" else a.per_shard / a.per_game * 22_000 * 1.3 / 1e6)
-        fs = list_files(SOURCES[a.source], int(mb * 1e6))
+        fs = list_files(SOURCES[a.source], int(mb * 1e6), a.max_mb * 1e6 if a.max_mb else float("inf"))
         if a.since:
             fs = [f for f in fs if re.search(r"-(\d{6})\d\d-\d{4}\.tar$", f).group(1) >= a.since]
             if not fs:
                 raise SystemExit(f"LỖI: không có file nào từ {a.since}")
-        if a.source != "bt4":                                # kho lớn: rải đều theo thời gian
+        if a.source != "bt4" and not a.all_files:                                # kho lớn: rải đều theo thời gian
             fs = fs[::max(1, len(fs) // 1000)]
         random.Random(80).shuffle(fs)
         m = {"cfg": cfg, "val": fs[:8], "train": fs[8:]}     # val: file đầu tiên không bị bỏ trong 8 file này
@@ -230,7 +252,7 @@ def main():
                 j = next_job()
                 if j is None:
                     return
-                running[ex.submit(build, *j[:5], a.ctx)] = j
+                running[ex.submit(build, *j[:5], a.ctx, a.smart and not j[1].endswith("val.npy"))] = j      # val luôn bốc đều
         submit()
         while running:
             f = next(as_completed(list(running)))

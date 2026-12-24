@@ -67,15 +67,19 @@ class Tuner:
         self.a = a
         self.base = PUCTv5(a.ckpt, vl_batch=a.vl_batch, syzygy_path=a.syzygy, compile_model=a.compile,
                            **{k: BASE[k] for k in ("q_init", "c_puct", "fpu", "policy_temp")})
+        self.base_b = None if not a.ckpt_b else PUCTv5(a.ckpt_b, vl_batch=a.vl_batch, syzygy_path=a.syzygy, compile_model=a.compile,
+                                                       **{k: BASE[k] for k in ("q_init", "c_puct", "fpu", "policy_temp")})
         t = time.time()
         print(f"Làm nóng model (compile, vài phút; batch tới {a.games // 2 * a.vl_batch})", flush=True)
-        self.base.warmup(max_batch=a.games // 2 * a.vl_batch)
+        for e in (self.base, self.base_b):
+            if e is not None:
+                e.warmup(max_batch=a.games // 2 * a.vl_batch)
         print(f"  xong {time.time() - t:.0f}s", flush=True)
         from chess_wm.openings import load_openings
         self.openings = load_openings("book")
 
-    def engine(self, prm: dict) -> PUCTv5:
-        e = copy.copy(self.base)  # dùng chung model (đã compile); pool Rust + cache riêng
+    def engine(self, prm: dict, base=None) -> PUCTv5:
+        e = copy.copy(base or self.base)  # dùng chung model (đã compile); pool Rust + cache riêng
         e.c_puct, e.temp, e.q_init, e.fpu = prm["c_puct"], prm["policy_temp"], prm["q_init"], prm["fpu"]
         e.cache, e.stop = {}, threading.Event()
         e.pool = chess_v5_rust.PuctPoolV5(prm["c_puct"], prm["fpu"], prm["q_init"], self.a.vl_batch, 400_000, self.a.syzygy)
@@ -91,7 +95,7 @@ class Tuner:
 
     def match(self, pa: dict, pb: dict, off: int, deadline: float = float("inf")):
         """A vs B, self.a.games ván (quá deadline thì dừng, chỉ tính các cặp khai cuộc đã xong cả hai ván). Trả (điểm A 0..1, ±Elo 95% theo cặp, w, d, l)."""
-        A, B = self.engine(pa), self.engine(pb)
+        A, B = self.engine(pa), self.engine(pb, self.base_b)
         n = self.a.games
         boards = [chess.Board(self.openings[(off + g // 2) % len(self.openings)]) for g in range(n)]
         a_white = [g % 2 == 0 for g in range(n)]
@@ -141,7 +145,8 @@ class Tuner:
             W = [x + y for x, y in zip(W, (w, d, l))]
             e, ci = elo(sum(pairs) / len(pairs)), pair_ci(pairs)
             verdict = "A MẠNH HƠN" if e > ci else "A YẾU HƠN" if e < -ci else "chưa phân biệt được"
-            line = f"{over} vs {self.a.base_over or 'gốc'} ({self.a.nodes} nodes, {sum(W)} ván): +{W[0]} ={W[1]} -{W[2]} => {e:+.0f} ±{ci:.0f} Elo => {verdict} (trận này {sec / 60:.1f} phút)"
+            name = f"[{self.a.ckpt} vs {self.a.ckpt_b}] " if self.a.ckpt_b else ""
+            line = f"{name}{over} vs {self.a.base_over or 'gốc'} ({self.a.nodes} nodes, {sum(W)} ván): +{W[0]} ={W[1]} -{W[2]} => {e:+.0f} ±{ci:.0f} Elo => {verdict} (trận này {sec / 60:.1f} phút)"
             print(line, flush=True)
             log.append(line)
             with open(self.a.out, "w", encoding="utf-8") as f:  # ngắt giữa chừng vẫn còn kết quả
@@ -179,6 +184,7 @@ class Tuner:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--ckpt-b", default=None, help="Model riêng cho bên B trong --ab (bỏ trống = cùng model với A)")
     ap.add_argument("--nodes", type=int, default=300)
     ap.add_argument("--games", type=int, default=96, help="ván mỗi trận (chẵn)")
     ap.add_argument("--minutes", type=float, default=75)
@@ -191,6 +197,8 @@ if __name__ == "__main__":
     ap.add_argument("--base", action="append", default=[], metavar="TÊN=GIÁ_TRỊ", help="Đổi BASE của bên B trong --ab, vd --base light=0")
     a = ap.parse_args()
     a.games -= a.games % 2
+    if a.ckpt_b and not a.ab:
+        ap.error("--ckpt-b cần --ab")
     if a.ab:
         try:
             over, a.base_over = parse_over(a.ab), parse_over(a.base)

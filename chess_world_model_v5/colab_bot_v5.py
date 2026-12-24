@@ -13,6 +13,7 @@ VL_BATCH = globals().get("VL_BATCH", 64)    # số lá chấm cùng một lần 
 PONDER = globals().get("PONDER", True)      # nghĩ trong giờ của đối thủ (cây được giữ lại cho nước sau)
 HARD_MULT = globals().get("HARD_MULT", 2.5)  # search chưa ổn định: nghĩ tới hệ số này x thời gian dự định
 EXTRA = globals().get("EXTRA", [])          # vd ["--bots-only", "--range", "400"]
+COMBO = globals().get("COMBO", False)       # True: bộ search mới (+223 ±69 tự đấu ở 400 nodes). Bật sau khi colab_duel_v5.py xác nhận ở 3200 nodes
 CKPT = globals().get("CKPT", "")
 REPO = "/content/chess-mind"
 CODE = f"{REPO}/chess_world_model_v5"
@@ -54,7 +55,8 @@ if sh(f"cd {REPO}/chess_world_model_v4.1_final && {sys.executable} scripts/downl
     syz = ["--syzygy", f"{TMP}/syzygy"]
 
 cmd = [sys.executable, "-u", "lichess_bot_v5.py", "--ckpt", ck, "--tc", TC, "--hours", str(HOURS), "--q-init", str(Q_INIT), "--vl-batch", str(VL_BATCH),
-       *(["--cuda-graphs"] if COMPILE == "graphs" else ["--compile"] if COMPILE else []), *([] if PONDER else ["--no-ponder"]), "--hard-mult", str(HARD_MULT), *syz, *EXTRA]
+       *(["--cuda-graphs"] if COMPILE == "graphs" else ["--compile"] if COMPILE else []), *([] if PONDER else ["--no-ponder"]), "--hard-mult", str(HARD_MULT), *syz,
+       *(["--c-puct", "0.5", "--light", "3.5", "--forget", "8", "--reflex", "5", "--anchor", "3", "--root-c", "0.6"] if COMBO else []), *EXTRA]
 p = subprocess.Popen(cmd, cwd=CODE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                      env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 stopped = False
