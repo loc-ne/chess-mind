@@ -83,6 +83,7 @@ def parse_args(argv=None):
     p.add_argument("--muon-weight-decay", type=float, default=0.01)
     p.add_argument("--ema", type=float, default=0.999)
     p.add_argument("--q-mix", type=float, default=0.7)
+    p.add_argument("--val-q-mix", type=float, default=-1.0, help="q_mix khi chấm val (-1 = như --q-mix); giữ 0.7 để ce_wdl so được với các lượt cũ")
     p.add_argument("--w-mirror-cons", type=float, default=0.08, help="[B] Step 2 mirror consistency max weight (after 5%->10% warmup)")
     p.add_argument("--c960-frac", type=float, default=0.08, help="[I] Initial Chess960 fraction (cools down to 0)")
     p.add_argument("--syzygy-frac", type=float, default=0.03, help="[G] Syzygy batch fraction")
@@ -668,6 +669,7 @@ def main(argv=None):
     pairs_data = dict(np.load(args.pairs)) if args.pairs else None
     golden_stream = GoldenMultiPVStream(args.golden, batch_size=args.golden_batch, seed=args.data_seed + 11) if args.golden else None
 
+    val_q_mix = args.q_mix if args.val_q_mix < 0 else args.val_q_mix
     grad_accum = max(1, args.grad_accum)
     total = max(1, int(args.epochs * n_rows) // (args.batch_size * grad_accum))
     sig = {
@@ -685,6 +687,8 @@ def main(argv=None):
     }
     if args.init_from:
         sig["init_from"] = os.path.basename(args.init_from)
+    if args.q_mix != 0.7:
+        sig["q_mix"] = args.q_mix
     if args.subtle:
         sig["subtle_frac"] = args.subtle_frac
     print(
@@ -710,12 +714,19 @@ def main(argv=None):
     elif args.init_from:
         c0 = torch.load(args.init_from, map_location="cpu", weights_only=False)
         sd0 = c0["model"] if isinstance(c0, dict) and "model" in c0 else c0
+        if cfg.use_soft_policy and not any(k.startswith("aux_heads.soft_policy.") for k in sd0):
+            # head mới: bắt đầu từ chính policy_head đã học, khỏi học lại từ ngẫu nhiên
+            sd0 = {**sd0, **{"aux_heads.soft_policy." + k[len("policy_head."):]: v for k, v in sd0.items() if k.startswith("policy_head.")}}
+            print(f"[{args.name}] head policy mềm chép từ policy_head", flush=True)
         missing, unexpected = model.load_state_dict(sd0, strict=False)
         miss_aux = [k for k in missing if k.startswith("aux_heads.")]
         if miss_aux:
             raise SystemExit(f"LỖI --init-from: checkpoint thiếu {len(miss_aux)} tham số aux_heads (đây là bản *_infer.pt?). "
                              "Dùng ckpt_best.pt / ckpt_latest.pt (đủ head phụ), không thì head phụ bị khởi tạo ngẫu nhiên.")
-        if [k for k in missing if not k.startswith("aux_heads.")]:
+        moi = [k for k in missing if k.startswith("mlh_head.")]      # head mới thêm: checkpoint cũ không có là đúng
+        if moi:
+            print(f"[{args.name}] head moves-left khởi tạo mới ({len(moi)} tensor)", flush=True)
+        if [k for k in missing if not k.startswith(("aux_heads.", "mlh_head."))]:
             raise SystemExit(f"LỖI --init-from: thiếu tham số thân model: {missing[:5]}... (sai preset / sai checkpoint?)")
         ema_model.load_state_dict(model.state_dict())
         print(
@@ -940,7 +951,7 @@ def main(argv=None):
             run_logs, run_n, t0 = {}, 0, time.time()
 
         if args.val_every and step % args.val_every == 0 and step < end:
-            m = evaluate_leela(ema_model, val_raw, cfg, dev, cast, args.q_mix)
+            m = evaluate_leela(ema_model, val_raw, cfg, dev, cast, val_q_mix)
             maybe_save_best(m)
             curve.append({"step": step, "seen": step * args.batch_size * grad_accum, **m})
             print(f"  >>> VAL @ {step}: " + " | ".join(f"{k} {v:.4f}" for k, v in m.items()), flush=True)
@@ -951,7 +962,7 @@ def main(argv=None):
     stop.set()
     save(latest)
     secs = time.time() - t_begin
-    m = evaluate_leela(ema_model, val_raw, cfg, dev, cast, args.q_mix)
+    m = evaluate_leela(ema_model, val_raw, cfg, dev, cast, val_q_mix)
     maybe_save_best(m)
     curve.append({"step": step, "seen": step * args.batch_size * grad_accum, **m})
     print(f"  >>> VAL final @ {step}: " + " | ".join(f"{k} {v:.4f}" for k, v in m.items()), flush=True)

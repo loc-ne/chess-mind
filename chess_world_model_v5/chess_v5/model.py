@@ -13,6 +13,7 @@ from .heads import (
     ConceptsHead,
     FutureBoardHead,
     HLGaussValueHead,
+    MovesLeftHead,
     MoveReasoningHead,
     MultiMoveHead,
     ProphylaxisThreatModule,
@@ -85,6 +86,7 @@ class ChessModelV5(nn.Module):
         self.policy_head = BilinearActionHead(D, cfg.policy_proj)
         self.wdl_head = WDLHead(D)
         self.value_head = HLGaussValueHead(D, cfg.value_bins)
+        self.mlh_head = MovesLeftHead(D) if cfg.use_moves_left else None
 
         self.move_head = (
             MoveReasoningHead(
@@ -107,6 +109,8 @@ class ChessModelV5(nn.Module):
             aux["multimove"] = MultiMoveHead(D, d_proj=min(64, cfg.policy_proj))
         if cfg.use_concepts_head:
             aux["concepts"] = ConceptsHead(D)
+        if cfg.use_soft_policy:
+            aux["soft_policy"] = BilinearActionHead(D, cfg.policy_proj)
         self.aux_heads = nn.ModuleDict(aux)
 
         if cfg.use_mup:
@@ -252,6 +256,8 @@ class ChessModelV5(nn.Module):
             return out
 
         out["value_logits"] = self.value_head(z_out, logit_scale=lscale)
+        if self.mlh_head is not None:
+            out["moves_left"] = self.mlh_head(z_out)
         base_logits = self.policy_head(z_out[:, :64, :], logit_scale=lscale)
 
         if self.move_head is not None and move_aid is not None:
@@ -279,6 +285,8 @@ class ChessModelV5(nn.Module):
                 out.update(self.aux_heads["future"](z_out, logit_scale=lscale))
             if "multimove" in self.aux_heads:
                 out["multimove_logits"] = self.aux_heads["multimove"](z_out, logit_scale=lscale)
+            if "soft_policy" in self.aux_heads:
+                out["soft_policy_logits"] = self.aux_heads["soft_policy"](z_out[:, :64, :], logit_scale=lscale)
             if "concepts" in self.aux_heads:
                 out.update(self.aux_heads["concepts"](z_out, logit_scale=lscale))
 

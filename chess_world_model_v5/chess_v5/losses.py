@@ -411,6 +411,9 @@ class V5LossSuite(nn.Module):
         w_q_nxt: float = 0.20,
         w_z: float = 0.10,
         w_f: float = 0.15,
+        w_mlh: float = 0.10,
+        w_soft: float = 0.25,
+        tau_soft: float = 2.0,
         use_surprise: bool = True,
     ):
         super().__init__()
@@ -426,6 +429,9 @@ class V5LossSuite(nn.Module):
         self.w_q_nxt = w_q_nxt
         self.w_z = w_z
         self.w_f = w_f
+        self.w_mlh = w_mlh
+        self.w_soft = w_soft
+        self.tau_soft = tau_soft
         self.use_surprise = use_surprise
 
     def compute_leela_loss(
@@ -519,6 +525,25 @@ class V5LossSuite(nn.Module):
         pred_top1 = out["policy_logits"].argmax(dim=-1)
         tgt_top1 = batch["aids"][:, 0]
         logs["top1"] = float((pred_top1 == tgt_top1).float().mean().detach())
+
+        # Policy mềm: KL với pi^(1/tau) CHƯA cắt tỉa (policy chính bỏ nước < 1.5% và làm nhọn, mất chênh lệch nhỏ giữa các nước)
+        if "soft_policy_logits" in out:
+            t = batch["pi"].float().clamp(min=0.0) * valid_a
+            t = torch.where(t > 0, t.clamp(min=1e-12).pow(1.0 / self.tau_soft), torch.zeros_like(t))
+            t = t / t.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+            lp = F.log_softmax(out["soft_policy_logits"].float(), dim=-1).gather(1, safe_aids)
+            l_soft = (t * (t.clamp(min=1e-12).log() - lp)).sum(dim=-1).mean()
+            loss = loss + self.w_soft * l_soft
+            logs["soft"] = float(l_soft.detach())
+
+        # Moves-left: Huber trên log1p(số nửa nước còn lại)
+        if "moves_left" in out and "plies_left" in batch:
+            pl = batch["plies_left"].float()
+            ok = (torch.isfinite(pl) & (pl >= 0)).float()
+            tgt = torch.log1p(torch.nan_to_num(pl, nan=0.0, posinf=0.0, neginf=0.0).clamp(0.0, 400.0))
+            l_mlh = (F.smooth_l1_loss(out["moves_left"].float(), tgt, beta=0.5, reduction="none") * ok).sum() / ok.sum().clamp(min=1.0)
+            loss = loss + self.w_mlh * l_mlh
+            logs["mlh"] = float(l_mlh.detach())
 
         # [E] Future Board
         if "fut_sq_logits" in out and "fut_board" in batch:

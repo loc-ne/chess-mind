@@ -97,6 +97,7 @@ def unpack_ctx(raw: torch.Tensor, q_mix: float = 0.7) -> Dict[str, torch.Tensor]
         out["fmask"] = fmask
         out["rep_byte"] = rep_byte
         out["rep_bits"] = rep_bits
+        out["plies_left"] = col(_CTX_OFF["plies_left"], torch.float16, 2).float().squeeze(-1)
     else:
         out["hist_boards"] = torch.zeros((B, 7, 64), dtype=torch.uint8, device=dev)
         out["fut_board"] = torch.zeros((B, 3, 64), dtype=torch.uint8, device=dev)

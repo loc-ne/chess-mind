@@ -54,6 +54,22 @@ class WDLHead(nn.Module):
         return self.mlp(torch.cat([pooled, rule_tok], dim=-1)) * logit_scale
 
 
+class MovesLeftHead(nn.Module):
+    """log1p(số nửa nước còn lại tới hết ván). Lớp cuối khởi tạo 0 => lúc đầu đoán đúng mức trung vị của data (~120 nửa nước)."""
+    CENTER = 4.8
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.attn_score = nn.Linear(d_model, 1, bias=False)
+        self.mlp = nn.Sequential(nn.Linear(2 * d_model, d_model // 2), nn.SiLU(), nn.Linear(d_model // 2, 1))
+        nn.init.zeros_(self.mlp[2].weight)
+        nn.init.zeros_(self.mlp[2].bias)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        pooled = (z * F.softmax(self.attn_score(z), dim=1)).sum(dim=1)
+        return self.CENTER + self.mlp(torch.cat([pooled, z[:, 64, :]], dim=-1)).squeeze(-1).float()
+
+
 class HLGaussValueHead(nn.Module):
     """Distributional 64-bin HL-Gauss Value Head over Win Probability [0, 1]."""
     def __init__(self, d_model: int, num_bins: int = 64):

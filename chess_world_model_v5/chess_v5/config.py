@@ -54,6 +54,11 @@ class V5Config:
     use_multimove_head: bool = True
     use_concepts_head: bool = True
 
+    # Head moves-left (số nửa nước còn lại, thang log1p), giữ cả lúc suy luận để search dùng. Mặc định tắt: checkpoint cũ không có
+    use_moves_left: bool = False
+    # Head policy mềm (chỉ lúc train): học nhãn Leela làm phẳng pi^(1/2) => phân biệt cả các nước gần ngang nhau. Mặc định tắt
+    use_soft_policy: bool = False
+
     @property
     def total_tokens(self) -> int:
         return 64 + 1 + self.num_registers
