@@ -165,13 +165,15 @@ def train_cmd(a, name: str, limit: int, compile_: bool, extra) -> list:
     in_ram = size + 1 if ram > size + 30 else 0.0       # đủ RAM: nạp hết để trộn đều cả tập; không đủ: đọc lần lượt từng shard
     cmd = [py(), "-u", f"{V5}/train_v5.py", "--t80", data, "--val-npy", a.val or VAL, "--limit", str(limit), "--in-ram-gb", f"{in_ram:.1f}",
            "--preset", a.preset, "--batch-size", str(a.batch_size), "--lr-muon", str(a.lr_muon), "--lr-adam", str(a.lr_muon / 10),
-           "--q-mix", str(a.q_mix), "--val-q-mix", "0.7", "--name", name, "--ab-dir", RUNS]
+           "--q-mix", str(a.q_mix), "--val-q-mix", "0.7", "--lr-decay", a.lr_decay, "--name", name, "--ab-dir", RUNS]
     if a.init != "none":
         cmd += ["--init-from", a.init or INIT]
     if not a.no_moves_left:
         cmd += ["--flag", "use_moves_left=1"]
     if not a.no_soft_policy:
         cmd += ["--flag", "use_soft_policy=1"]
+    if a.optimistic:
+        cmd += ["--flag", "use_optimistic=1"]
     return cmd + (["--compile"] if compile_ else []) + list(extra)
 
 
@@ -219,7 +221,7 @@ def dau(a):
     print(f"A = {ck[0]}\nB = {ck[1]}", flush=True)
     sh([py(), "-u", f"{V5}/tune_v5.py", "--ckpt", ck[0], "--ckpt-b", ck[1], "--nodes", str(a.nodes), "--games", str(a.games), "--minutes", str(a.phut),
         "--out", f"{RUNS}/dau_{int(time.time())}.json", *(x for v in combo for k in ("--ab", "--base") for x in (k, v)),
-        *([] if (read_json(SPEED) or {}).get("compile") else ["--no-compile"])], env=env())
+        "--ab", f"optim={a.optim}", *([] if (read_json(SPEED) or {}).get("compile") else ["--no-compile"])], env=env())
 
 
 def backup(name: str) -> bool:
@@ -360,7 +362,10 @@ def main():
     ap.add_argument("--batch-size", type=int, default=2048)
     ap.add_argument("--lr-muon", type=float, default=2e-3, help="LR đỉnh Muon; AdamW = 1/10. 2e-3 là mức đã thắng +63 ở v5_b2_565")
     ap.add_argument("--q-mix", type=float, default=0.9, help="Tỉ lệ điểm search trong nhãn value; phần còn lại là kết quả ván. Các lượt cũ: 0.7")
+    ap.add_argument("--lr-decay", default="sqrt:0.2:0.01", help="20%% cuối, kiểu 1 - sqrt: tốt nhất trong arXiv 2405.18392 và 2602.02522 (bài sau dùng Muon). Lượt cũ: cos:0.15:0.05")
     ap.add_argument("--no-soft-policy", action="store_true")
+    ap.add_argument("--optimistic", action="store_true", help="Train thêm optimistic policy. Để đợt sau: cần data có nhãn điểm ngắn hạn (t80_check.py in ra tỉ lệ)")
+    ap.add_argument("--optim", type=float, default=0.0, help="Lệnh dau: bên A dùng optimistic policy mức này (0..1)")
     ap.add_argument("--a", default="", help="Lệnh dau: lượt / file model bên A")
     ap.add_argument("--b", default="", help="Lệnh dau: lượt / file model bên B")
     ap.add_argument("--nodes", type=int, default=400)

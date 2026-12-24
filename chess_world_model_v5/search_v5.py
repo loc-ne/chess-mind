@@ -167,7 +167,7 @@ class PUCTv5:
                  reflex: float = REFLEX, forget: float = FORGET,
                  anchor: float = 1.0, root_c: float = 1.0, fog: float = 0.0, sweep: float = 0.0,
                  live: float = 0.0, grow: float = 0.0, tilt: float = 0.0,
-                 duel: float = 0.0, sharp: float = 0.0, crowd: float = 0.0):
+                 duel: float = 0.0, sharp: float = 0.0, crowd: float = 0.0, optim: float = 0.0):
         self.dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ck = torch.load(ckpt, map_location="cpu", weights_only=False)
         self.cfg = V5Config(**ck["cfg"])
@@ -176,6 +176,8 @@ class PUCTv5:
         bad = [k for k in missing if not k.startswith("aux_heads.")]
         if bad or unexpected:
             raise RuntimeError(f"checkpoint không khớp model: thiếu {bad[:5]}, thừa {list(unexpected)[:5]}")
+        if optim and not self.cfg.use_optimistic:
+            raise ValueError("optim > 0 nhưng model này không có optimistic policy")
         self.model = m.to(self.dev).eval()
         # Độn batch / số nước lên vài cỡ cố định khi compile: ít lần biên dịch lại, và CUDA graphs ghi được mỗi cỡ một lần.
         # Hằng số GPU mà model tạo lười (features._dev_tensor, vd bit_shifts_8 trong unpack_atk_bits_gpu) phải có sẵn
@@ -199,6 +201,7 @@ class PUCTv5:
         self.vl_batch, self.c_puct, self.temp, self.q_init, self.fpu = vl_batch, c_puct, policy_temp, q_init, fpu
         self.cache: Dict[tuple, tuple] = {}
         self.stop = threading.Event()
+        self.optim = optim  # 0 = policy thường, 1 = optimistic policy (model phải có opt_head)
         self.keep = 1.0  # trọng lượng lượt thăm giữ lại từ nước trước (1 = như mới); < 1 thì ý kiến cũ dễ bị lật
         self.contempt = 0.0  # hòa kém hơn bao nhiêu với bên mình (bot); đặt từ ngoài   # đặt từ luồng khác để dừng search đang chạy (ponder)
         self.pool = None
@@ -382,7 +385,7 @@ class PUCTv5:
         a = aids.clamp(min=0)
         wdl = F.softmax(out["wdl_logits"].float(), -1)
         v = wdl[:, 0] + 0.5 * wdl[:, 1]
-        lg = (out["policy_logits"].float().gather(1, a) / self.temp).masked_fill(~valid, -1e9)
+        lg = (self._policy(out).gather(1, a) / self.temp).masked_fill(~valid, -1e9)
         p = F.softmax(lg, -1) * valid
         if "q_wdl" in out:
             qw = F.softmax(out["q_wdl"].float(), -1)
@@ -404,6 +407,14 @@ class PUCTv5:
         x = (torch.arange(pv.shape[1], device=dev, dtype=pv.dtype) + 0.5) / pv.shape[1]
         sd = ((pv * x * x).sum(-1) - (pv * x).sum(-1) ** 2).clamp(min=0.0).sqrt()
         return v, p, q, wdl[:, 1], sd
+
+    def _policy(self, out) -> torch.Tensor:
+        lg = out["policy_logits"].float()
+        if not self.optim:
+            return lg
+        if "opt_policy_logits" not in out:
+            raise ValueError("optim > 0 nhưng model này không có optimistic policy")
+        return lg + self.optim * (out["opt_policy_logits"].float() - lg)
 
     def finish(self, h, st: SearchStats):
         c = time.perf_counter()
@@ -445,7 +456,7 @@ class PUCTv5:
         )
         out, ext = self._run_model(sq_cur, sq_hist, rule, ext)
         wdl = F.softmax(out["wdl_logits"].float(), -1).cpu().numpy()
-        logits = out["policy_logits"].float().cpu().numpy()
+        logits = self._policy(out).cpu().numpy()
         has_q = "q_wdl" in out
         if has_q:
             qw = F.softmax(out["q_wdl"].float(), -1)

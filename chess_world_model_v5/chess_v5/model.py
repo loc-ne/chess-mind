@@ -6,6 +6,7 @@ from typing import Dict, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .config import V5Config
 from .heads import (
@@ -14,6 +15,7 @@ from .heads import (
     FutureBoardHead,
     HLGaussValueHead,
     MovesLeftHead,
+    ShortTermHead,
     MoveReasoningHead,
     MultiMoveHead,
     ProphylaxisThreatModule,
@@ -88,6 +90,9 @@ class ChessModelV5(nn.Module):
         self.value_head = HLGaussValueHead(D, cfg.value_bins)
         self.mlh_head = MovesLeftHead(D) if cfg.use_moves_left else None
 
+        # Phần cộng thêm vào policy (đã detach): k_dst = 0 => lúc đầu giống hệt policy chính
+        self.opt_head = BilinearActionHead(D, cfg.policy_proj) if cfg.use_optimistic else None
+
         self.move_head = (
             MoveReasoningHead(
                 d_model=D,
@@ -111,6 +116,10 @@ class ChessModelV5(nn.Module):
             aux["concepts"] = ConceptsHead(D)
         if cfg.use_soft_policy:
             aux["soft_policy"] = BilinearActionHead(D, cfg.policy_proj)
+        if cfg.use_optimistic:
+            aux["st"] = ShortTermHead(D)
+            for w in (self.opt_head.k_dst.weight, self.opt_head.promo_head.weight, self.opt_head.promo_head.bias):
+                nn.init.zeros_(w)
         self.aux_heads = nn.ModuleDict(aux)
 
         if cfg.use_mup:
@@ -275,6 +284,9 @@ class ChessModelV5(nn.Module):
         else:
             out["policy_logits"] = base_logits
 
+        if self.opt_head is not None:
+            out["opt_policy_logits"] = out["policy_logits"].detach() + self.opt_head(z_out[:, :64, :], logit_scale=lscale)
+
         if self.threat_mod is not None:
             if self.cfg.threat_mode == "aux":
                 _, threat_out = self.threat_mod(z_out)
@@ -285,6 +297,9 @@ class ChessModelV5(nn.Module):
                 out.update(self.aux_heads["future"](z_out, logit_scale=lscale))
             if "multimove" in self.aux_heads:
                 out["multimove_logits"] = self.aux_heads["multimove"](z_out, logit_scale=lscale)
+            if "st" in self.aux_heads:
+                p = F.softmax(out["wdl_logits"].float(), dim=-1).detach()
+                out["st_q"], out["st_logvar"] = self.aux_heads["st"](z_out, p[:, 0] - p[:, 2])
             if "soft_policy" in self.aux_heads:
                 out["soft_policy_logits"] = self.aux_heads["soft_policy"](z_out[:, :64, :], logit_scale=lscale)
             if "concepts" in self.aux_heads:

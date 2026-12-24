@@ -58,6 +58,8 @@ class V5Config:
     use_moves_left: bool = False
     # Head policy mềm (chỉ lúc train): học nhãn Leela làm phẳng pi^(1/4) => phân biệt cả các nước gần ngang nhau. Mặc định tắt
     use_soft_policy: bool = False
+    # Optimistic policy (KataGo): policy học nặng ở các thế mà điểm ngắn hạn tốt hơn hẳn model tưởng. Cần nhãn trong data. Mặc định tắt
+    use_optimistic: bool = False
 
     @property
     def total_tokens(self) -> int:

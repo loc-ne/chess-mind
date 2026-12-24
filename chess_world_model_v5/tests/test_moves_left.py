@@ -103,3 +103,56 @@ def test_soft_policy_weight_ramp_and_truncated_labels():
     assert torch.allclose(g(10, 25) * 2, g(10, 50), atol=1e-6) and torch.allclose(g(10, 50), g(10, 900))   # tăng dần rồi giữ
     assert g(10, 900)[24:].abs().sum() > 0          # nhãn đủ: nước không có trong nhãn bị đẩy xuống
     assert g(24, 900)[24:].abs().sum() < 1e-5       # nhãn kín 24 ô: không phạt nước có thể đã bị cắt
+
+
+def test_optimistic_starts_equal_exports_and_weights_surprises():
+    from chess_v5.features import unpack_atk_bits_gpu  # noqa: F401
+    m = ChessModelV5(make_config("tiny", use_optimistic=True))
+    z = torch.randn(2, 64, 64)
+    assert m.opt_head(z).abs().max() == 0
+    keys = m.export_inference_state_dict()
+    assert any(k.startswith("opt_head.") for k in keys) and not any(".st." in k for k in keys)
+    where = {n: g for g, xs in partition_parameters(m).items() for n, _ in xs}
+    assert where["opt_head.k_dst.weight"] == "adamw_head_decay" and where["aux_heads.st.mlp.0.weight"] == "muon_hidden"
+
+    n = 4
+    x = torch.zeros(n, 1858, requires_grad=True)
+    st = torch.zeros(n, requires_grad=True)
+    out = {"policy_logits": torch.zeros(n, 1858), "wdl_logits": torch.zeros(n, 3), "opt_policy_logits": x, "st_q": st, "st_logvar": torch.full((n,), -4.0)}
+    batch = {"board": torch.zeros(n, 64), "pi": torch.ones(n, 1), "aids": torch.zeros(n, 1, dtype=torch.long), "wdl": torch.full((n, 3), 1 / 3),
+             "q_st": torch.tensor([0.6, 0.0, -0.6, 0.6]), "has_st": torch.tensor([True, True, True, False])}
+    loss, logs = V5LossSuite(use_surprise=False).compute_leela_loss(out, batch, 50, 100)
+    loss.backward()
+    g = x.grad.abs().sum(1)
+    assert g[0] > 50 * g[1] > 0 and g[1] > 10 * g[2] and g[3] == 0 and st.grad[3] == 0     # bất ngờ tốt >> thường >> xấu; thiếu nhãn = 0
+    batch["has_st"] = torch.zeros(n, dtype=torch.bool)                                      # cả lô là shard cũ
+    assert torch.isfinite(V5LossSuite(use_surprise=False).compute_leela_loss(out, batch, 50, 100)[0])
+
+
+def test_short_term_label_roundtrip():
+    import os
+    import sys
+    sys.path.insert(1, os.path.join(os.path.dirname(__file__), "..", "..", "chess_world_model_v4.1_final"))
+    from chess_wm.t80 import short_term_q, st_code
+    g = np.zeros(4, [("best_q", "<f4"), ("played_q", "<f4")])
+    g["best_q"] = g["played_q"] = [0.1, -0.1, 0.1, -0.1]
+    assert np.allclose(short_term_q(g), g["best_q"])                       # điểm đứng yên => không lệch
+    g["best_q"] = g["played_q"] = [0.0, 0.0, 0.9, -0.9]
+    s = short_term_q(g)
+    assert s[0] > 0.5 and s[1] < -0.6                                      # về sau tốt cho bên đi ở thế 0, xấu cho đối thủ
+    g["played_q"][1] = -0.5                                                # đối thủ đi hớ ngẫu nhiên ở thế 1: không tính là mình giỏi
+    assert abs(short_term_q(g)[0]) < 1e-6
+    q = np.array([0.0, 0.2, -0.5, 0.9, 0.3], np.float32)
+    st = np.array([0.0, 0.31, 0.4, -0.9, np.nan], np.float32)
+    rec = np.zeros(5, REC_CTX)
+    rec["q"], rec["pad"] = q, st_code(st, q)
+    b = unpack_ctx(torch.from_numpy(rec.view(np.uint8).reshape(5, -1).copy()))
+    assert b["has_st"].tolist() == [True] * 4 + [False] and np.abs(b["q_st"].numpy()[:4] - st[:4]).max() < 0.02
+
+
+def test_lr_decay_shapes():
+    from chess_v5.optim import wsd_lr_scale as f
+    new = [f(s, 1000, decay_frac=0.2, min_ratio=0.01, shape="sqrt") for s in range(1001)]
+    assert new[50] == new[799] == 1.0 and abs(new[850] - (0.01 + 0.99 * 0.5)) < 1e-9 and new[1000] == 0.01
+    assert all(a >= b for a, b in zip(new[800:], new[801:]))
+    assert f(849, 1000) == 1.0 and abs(f(925, 1000) - 0.525) < 1e-9          # mặc định y như các lượt cũ

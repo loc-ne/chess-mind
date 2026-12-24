@@ -41,9 +41,11 @@ def main():
         src = json.load(f)
     rng, hs, bad, n_legal, bad_label = np.random.default_rng(0), [], 0, 0, 0
     phase, score, nmove, top, months, ctx = np.zeros(3, np.int64), np.zeros(3, np.int64), 0.0, 0.0, {}, np.zeros(4, np.int64)
+    n_st = 0
     for p in files:
         x = np.load(p)
         hs.append(keys(x))
+        n_st += int((x["pad"] > 0).sum()) if "pad" in x.dtype.names else 0
         cnt = ((x["board"] & 15) > 0).sum(1) + ((x["board"] >> 4) > 0).sum(1)
         phase += [(cnt >= 25).sum(), ((cnt >= 15) & (cnt < 25)).sum(), (cnt < 15).sum()]
         e = np.abs(x["q"].astype(np.float32))
@@ -64,6 +66,8 @@ def main():
             nxt_ok = "nxt" not in x.dtype.names or (r["nxt"][0] >= 0 and action_id_to_uci(int(r["nxt"][0])) in legal)    # nước đã đi phải hợp lệ
             bad += not (nxt_ok and c.is_valid() and c.is_check() == bool(r["flags"] >> 4 & 1) and all(action_id_to_uci(int(k)) in legal for k in r["aids"] if k >= 0))
     n = sum(map(len, hs))
+    if n_st:
+        print(f"Có nhãn điểm ngắn hạn (optimistic policy): {n_st / 1e6:.1f}M thế ({n_st / n:.0%})")
     h = np.concatenate(hs)
     h.sort()
     uniq = 1 + int((h[1:] != h[:-1]).sum())

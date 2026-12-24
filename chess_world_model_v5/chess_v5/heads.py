@@ -70,6 +70,21 @@ class MovesLeftHead(nn.Module):
         return self.CENTER + self.mlp(torch.cat([pooled, z[:, 64, :]], dim=-1)).squeeze(-1).float()
 
 
+class ShortTermHead(nn.Module):
+    """Điểm ngắn hạn = điểm WDL hiện tại + phần lệch, và log phương sai của sai số. Chỉ dùng lúc train để biết thế nào là "bất ngờ"."""
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.attn_score = nn.Linear(d_model, 1, bias=False)
+        self.mlp = nn.Sequential(nn.Linear(2 * d_model, d_model // 2), nn.SiLU(), nn.Linear(d_model // 2, 2))
+        nn.init.zeros_(self.mlp[2].weight)
+        nn.init.zeros_(self.mlp[2].bias)
+
+    def forward(self, z: torch.Tensor, q: torch.Tensor):
+        pooled = (z * F.softmax(self.attn_score(z), dim=1)).sum(dim=1)
+        o = self.mlp(torch.cat([pooled, z[:, 64, :]], dim=-1)).float()
+        return q + o[:, 0], (o[:, 1] - 4.0).clamp(-9.0, 1.0)       # exp(-4) ~ sai số 0.14
+
+
 class HLGaussValueHead(nn.Module):
     """Distributional 64-bin HL-Gauss Value Head over Win Probability [0, 1]."""
     def __init__(self, d_model: int, num_bins: int = 64):

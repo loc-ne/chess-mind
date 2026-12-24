@@ -75,7 +75,7 @@ class EngineV5:
                         q_init=args.q_init, fpu=args.fpu, syzygy_path=args.syzygy, compile_model=args.compile,
                         cuda_graphs=args.cuda_graphs, memory=args.memory, light=args.light, reflex=args.reflex, forget=args.forget,
                         anchor=args.anchor, root_c=args.root_c, fog=args.fog,
-                        sweep=args.sweep, live=args.live, grow=args.grow, tilt=args.tilt, duel=args.duel, sharp=args.sharp, crowd=args.crowd)
+                        sweep=args.sweep, live=args.live, grow=args.grow, tilt=args.tilt, duel=args.duel, sharp=args.sharp, crowd=args.crowd, optim=args.optim)
         self.s.contempt = args.contempt
         self.s.keep = args.keep
         lb.log("Làm nóng model" + (" (compile + ghi CUDA graphs, vài phút)" if args.compile or args.cuda_graphs else ""))
@@ -198,6 +198,7 @@ if __name__ == "__main__":
         for name, text in (("fog", "Sương mù: lá mà value head mơ hồ thì tính nhẹ hơn, thử 1 (cần forget > 0)"),
                            ("sweep", "Tổng kiểm: nút >= sweep x số nước lượt thăm thì mọi nước được chấm ít nhất một lần"),
                            ("live", "1 = điểm nước chưa thăm tính theo điểm search hiện tại của nút (như lc0)"),
+                           ("optim", "Optimistic policy: 1 = dùng hẳn, cần model train từ 24/12/2026"),
                            ("tilt", "Nghiêng: tăng prior của nước mà q_wdl của model chấm cao, thử 4"),
                            ("duel", "Đấu tay đôi: hai nước đầu ở gốc chênh nhau dưới mức này thì đọc đều rồi chọn theo điểm, thử 0.03"),
                            ("sharp", "Rát: contempt kiểu lc0, cộng điểm cho thế rối thay vì trừ theo tỉ lệ hòa, thử 0.1"),

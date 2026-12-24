@@ -542,6 +542,25 @@ class V5LossSuite(nn.Module):
             loss = loss + self.w_soft * min(1.0, max(0.02, step / max(1.0, 0.05 * total_steps))) * l_soft
             logs["soft"] = float(l_soft.detach())
 
+        # Optimistic policy (KataGo): cùng nhãn với policy chính, trọng số sigmoid(3 (z - 1.5)), z = (điểm ngắn hạn - dự đoán) / độ lệch dự đoán
+        if "opt_policy_logits" in out and "st_q" in out and "has_st" in batch:
+            has = batch["has_st"].float()
+            n_st = has.sum().clamp(min=1.0)
+            err = torch.where(batch["has_st"], batch["q_st"].float() - out["st_q"], torch.zeros_like(out["st_q"]))
+            lv = out["st_logvar"]
+            l_st = (err.square() * has).sum() / n_st
+            l_var = 0.5 * ((lv + err.detach().square() * torch.exp(-lv)) * has).sum() / n_st
+            with torch.no_grad():
+                w_opt = torch.sigmoid(3.0 * (err * torch.exp(-0.5 * lv) - 1.5)) * has
+            ce = -(pi_clean * F.log_softmax(out["opt_policy_logits"].float(), dim=-1).gather(1, safe_aids) * valid_a).sum(dim=-1)
+            l_opt = (w_opt * ce).sum() / n_st
+            loss = loss + l_opt + l_st + 0.1 * l_var
+            logs["opt"] = float((w_opt * ce.detach()).sum() / w_opt.sum().clamp(min=1e-6))
+            logs["opt_nen"] = float((w_opt * pol_per_sample.detach()).sum() / w_opt.sum().clamp(min=1e-6))     # policy chính trên CÙNG các thế
+            logs["opt_w"] = float(w_opt.sum() / n_st)
+            logs["st"] = float(l_st.detach())
+            logs["st_co"] = float(has.mean())
+
         # Moves-left: Huber trên log1p(số nửa nước còn lại)
         if "moves_left" in out and "plies_left" in batch:
             pl = batch["plies_left"].float()

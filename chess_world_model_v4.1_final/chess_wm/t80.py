@@ -159,6 +159,23 @@ def deblunder(g: np.ndarray, thr: float = 0.1) -> Tuple[np.ndarray, np.ndarray]:
     return zq, zd
 
 
+def short_term_q(g: np.ndarray, lam: float = 5 / 6, thr: float = 0.1) -> np.ndarray:
+    """Điểm ngắn hạn: trung bình mũ của điểm search từ thế này trở đi (tầm ~6 nửa nước), góc nhìn bên đi tại thế đó. Nhãn cho optimistic policy.
+    Nước đi ngẫu nhiên của Leela (kém nước tốt nhất quá thr) hoặc hết ván thì dừng: phần sau lấy bằng điểm tại đó."""
+    best, bad = g["best_q"].astype(np.float32), g["best_q"] - g["played_q"] > thr
+    st = best.copy()
+    for i in range(len(g) - 2, -1, -1):
+        if not bad[i] and np.isfinite(st[i + 1]):
+            st[i] = (1 - lam) * best[i] - lam * st[i + 1]
+    return st
+
+
+def st_code(st: np.ndarray, q: np.ndarray) -> np.ndarray:
+    """Chênh lệch st - q vào 1 byte: 0 = không có nhãn, 128 = bằng nhau, thang căn bậc hai (mịn ở quanh 0)."""
+    d = np.clip(st - q, -2, 2)
+    return np.where(np.isfinite(d), 128 + np.rint(127 * np.sign(d) * np.sqrt(np.abs(d) / 2)), 0).astype(np.uint8)
+
+
 def read_game(gz: bytes) -> np.ndarray:
     raw = zlib.decompressobj(31).decompress(gz, 100_000_000)
     ver = int.from_bytes(raw[:4], "little") if len(raw) >= 4 else 0
@@ -228,6 +245,7 @@ def convert_ctx(g: np.ndarray, idx: np.ndarray, zq: np.ndarray, zd: np.ndarray) 
         j = idx + k
         r["nxt"][:, k] = np.where(j < n, played[np.minimum(j, n - 1)], -1)
     r["plies_left"] = g["plies_left"][idx]
+    r["pad"] = st_code(short_term_q(g), g["best_q"])[idx]                # shard cào trước 24/12/2026: 0 = không có nhãn
     return r
 
 

@@ -44,8 +44,9 @@ def wsd_lr_scale(
     warmup_frac: float = 0.05,
     decay_frac: float = 0.15,
     min_ratio: float = 0.05,
+    shape: str = "cos",
 ) -> float:
-    """Warmup-Stable-Decay (WSD) multiplier in [min_ratio, 1.0]."""
+    """Warmup-Stable-Decay (WSD) multiplier in [min_ratio, 1.0]. shape: đoạn giảm kiểu "cos" (các lượt cũ) hoặc "sqrt" = 1 - sqrt(x) (arXiv 2405.18392)."""
     if total_steps <= 0:
         return 1.0
     w_steps = max(1, int(round(warmup_frac * total_steps)))
@@ -59,6 +60,8 @@ def wsd_lr_scale(
     if step >= total_steps:
         return min_ratio
     prog = float(step - stable_end) / float(max(1, total_steps - stable_end))
+    if shape == "sqrt":
+        return min_ratio + (1.0 - min_ratio) * (1.0 - math.sqrt(prog))
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
 
 
@@ -87,6 +90,9 @@ def partition_parameters(model: nn.Module) -> Dict[str, List[Tuple[str, nn.Param
         "value_head.mlp.2.",
         "mlh_head.attn_score.",
         "mlh_head.mlp.2.",
+        "opt_head.",
+        "aux_heads.st.attn_score.",
+        "aux_heads.st.mlp.2.",
         "aux_heads.future.sq_head.",
         "aux_heads.future.kp_head.",
         "aux_heads.future.attn_score.",
@@ -122,6 +128,7 @@ def partition_parameters(model: nn.Module) -> Dict[str, List[Tuple[str, nn.Param
         "wdl_head.mlp.0.",
         "value_head.mlp.0.",
         "mlh_head.mlp.0.",
+        "aux_heads.st.mlp.0.",
         "aux_heads.future.surv_head.0.",
         "aux_heads.concepts.global_head.0.",
     )

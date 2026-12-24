@@ -82,6 +82,7 @@ def parse_args(argv=None):
     p.add_argument("--weight-decay", type=float, default=0.05)
     p.add_argument("--muon-weight-decay", type=float, default=0.01)
     p.add_argument("--ema", type=float, default=0.999)
+    p.add_argument("--lr-decay", default="cos:0.15:0.05", help="Đoạn giảm LR: kiểu(cos|sqrt):phần cuối lượt:LR cuối / LR đỉnh")
     p.add_argument("--q-mix", type=float, default=0.7)
     p.add_argument("--val-q-mix", type=float, default=-1.0, help="q_mix khi chấm val (-1 = như --q-mix); giữ 0.7 để ce_wdl so được với các lượt cũ")
     p.add_argument("--w-mirror-cons", type=float, default=0.08, help="[B] Step 2 mirror consistency max weight (after 5%->10% warmup)")
@@ -689,6 +690,12 @@ def main(argv=None):
         sig["init_from"] = os.path.basename(args.init_from)
     if args.q_mix != 0.7:
         sig["q_mix"] = args.q_mix
+    kind, frac, low = args.lr_decay.split(":")
+    lr_dec = (kind, float(frac), float(low))
+    if kind not in ("cos", "sqrt") or not (0.0 < lr_dec[1] <= 0.95 and 0.0 <= lr_dec[2] < 1.0):
+        raise SystemExit(f"LỖI --lr-decay {args.lr_decay!r}: dạng cos:0.15:0.05")
+    if args.lr_decay != "cos:0.15:0.05":
+        sig["lr_decay"] = args.lr_decay
     if args.subtle:
         sig["subtle_frac"] = args.subtle_frac
     print(
@@ -719,14 +726,14 @@ def main(argv=None):
             sd0 = {**sd0, **{"aux_heads.soft_policy." + k[len("policy_head."):]: v for k, v in sd0.items() if k.startswith("policy_head.")}}
             print(f"[{args.name}] head policy mềm chép từ policy_head", flush=True)
         missing, unexpected = model.load_state_dict(sd0, strict=False)
-        miss_aux = [k for k in missing if k.startswith("aux_heads.")]
+        miss_aux = [k for k in missing if k.startswith("aux_heads.") and not k.startswith("aux_heads.st.")]
         if miss_aux:
             raise SystemExit(f"LỖI --init-from: checkpoint thiếu {len(miss_aux)} tham số aux_heads (đây là bản *_infer.pt?). "
                              "Dùng ckpt_best.pt / ckpt_latest.pt (đủ head phụ), không thì head phụ bị khởi tạo ngẫu nhiên.")
-        moi = [k for k in missing if k.startswith("mlh_head.")]      # head mới thêm: checkpoint cũ không có là đúng
+        moi = [k for k in missing if k.startswith(("mlh_head.", "opt_head.", "aux_heads.st."))]      # head mới thêm: checkpoint cũ không có là đúng
         if moi:
             print(f"[{args.name}] head moves-left khởi tạo mới ({len(moi)} tensor)", flush=True)
-        if [k for k in missing if not k.startswith(("aux_heads.", "mlh_head."))]:
+        if [k for k in missing if not k.startswith(("aux_heads.", "mlh_head.", "opt_head."))]:
             raise SystemExit(f"LỖI --init-from: thiếu tham số thân model: {missing[:5]}... (sai preset / sai checkpoint?)")
         ema_model.load_state_dict(model.state_dict())
         print(
@@ -890,7 +897,7 @@ def main(argv=None):
         if extra_loss is not None:
             scaler.scale(extra_loss).backward()
 
-        lr_scale = wsd_lr_scale(step, total)
+        lr_scale = wsd_lr_scale(step, total, decay_frac=lr_dec[1], min_ratio=lr_dec[2], shape=lr_dec[0])
         opt.set_lr_scale(lr_scale)
 
         scaler.unscale_(opt)

@@ -97,6 +97,10 @@ def unpack_ctx(raw: torch.Tensor, q_mix: float = 0.7) -> Dict[str, torch.Tensor]
         out["fmask"] = fmask
         out["rep_byte"] = rep_byte
         out["rep_bits"] = rep_bits
+        # pad = điểm ngắn hạn (chess_wm/t80.py: st_code). 0 = shard cũ, không có nhãn
+        c = raw[:, _CTX_OFF["pad"]].float() - 128.0
+        out["has_st"] = c > -128.0
+        out["q_st"] = (v[:, 0] + 2.0 * c.sign() * (c / 127.0).square()).clamp(-1.0, 1.0)
         out["plies_left"] = col(_CTX_OFF["plies_left"], torch.float16, 2).float().squeeze(-1)
     else:
         out["hist_boards"] = torch.zeros((B, 7, 64), dtype=torch.uint8, device=dev)
