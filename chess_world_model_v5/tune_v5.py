@@ -31,6 +31,10 @@ BASE = {"q_init": 0.5, "c_puct": 1.75, "fpu": 0.15, "policy_temp": 1.0,
         "reflex": REFLEX, "reflex_kappa": 20.0, "reflex_decay": 0.5,  # reflex = beta của "phản xạ" (0 = tắt)
         "anchor": 1.0, "root_c": 1.0, "forget": FORGET,  # gamma của "quên nước dở" (0 = tắt)
         "fog": 0.0, "sweep": 0.0, "live": 0.0, "grow": 0.0, "tilt": 0.0, "duel": 0.0,  # sương mù, tổng kiểm, nhịp search, nghiêng prior theo q_wdl (0 = tắt)
+        "trap": 0.0,  # "gài bẫy": coi đối thủ có thể đi theo bản năng (0 = tắt)
+        "scl": 0.0,  # "đóng băng địch" (search-contempt): số lượt thăm trước khi đóng băng nút đối thủ (0 = tắt)
+        "vloss": 1.0,  # lá đang chờ GPU: 1 = tính là thua (cách cũ), 0 = như lc0
+        "haste": 0.0, "haste_q": 0.8,  # "dứt điểm" theo head moves-left (0 = tắt; 1 và 0.8 = như lc0)
         "optim": 0.0,  # 1 = dùng optimistic policy
         "keep": 1.0}  # light = độ sáng "đèn soi góc chết" (0 = tắt)
 # thứ tự dò: tham số nghi ảnh hưởng nhiều nhất trước
@@ -91,6 +95,10 @@ class Tuner:
         e.set_forget(prm["forget"])
         e.set_focus(prm["anchor"], prm["root_c"])
         e.set_extra(prm["fog"], prm["sweep"], prm["live"], prm["grow"], prm["duel"])
+        e.set_haste(prm["haste"], prm["haste_q"])
+        e.set_vloss(prm["vloss"])
+        e.set_trap(prm["trap"])
+        e.set_scl(prm["scl"])
         e.tilt = prm["tilt"]
         e.optim = prm["optim"]
         return e

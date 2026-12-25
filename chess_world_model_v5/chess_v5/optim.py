@@ -91,6 +91,8 @@ def partition_parameters(model: nn.Module) -> Dict[str, List[Tuple[str, nn.Param
         "mlh_head.attn_score.",
         "mlh_head.mlp.2.",
         "opt_head.",
+        "intent.me.",
+        "intent.opp.",
         "aux_heads.st.attn_score.",
         "aux_heads.st.mlp.2.",
         "aux_heads.future.sq_head.",
@@ -124,7 +126,7 @@ def partition_parameters(model: nn.Module) -> Dict[str, List[Tuple[str, nn.Param
         ".ffn.w_up.",
         ".ffn.w_down.",
         "move_head.in_proj.",
-        "bias_net.dyn_mlp.0.",
+        ".dyn_mlp.0.",
         "wdl_head.mlp.0.",
         "value_head.mlp.0.",
         "mlh_head.mlp.0.",
@@ -146,6 +148,7 @@ def partition_parameters(model: nn.Module) -> Dict[str, List[Tuple[str, nn.Param
             or "alpha" in name
             or "v_mix" in name
             or "W_atk" in name
+            or "W_int" in name
             or "static_geo_weights" in name
             or "static_learned_weights" in name
             or "non_board_bias" in name

@@ -7,3 +7,6 @@ output/puzzle_game_ids.tsv
 output/puzzle_test_candidates.jsonl
 __pycache__/
 *.pyc
+# key SSH vào máy AMD, KHÔNG commit
+chessmind_cty
+chessmind_cty.pub

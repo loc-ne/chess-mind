@@ -60,6 +60,14 @@ class V5Config:
     use_soft_policy: bool = False
     # Optimistic policy (KataGo): policy học nặng ở các thế mà điểm ngắn hạn tốt hơn hẳn model tưởng. Cần nhãn trong data. Mặc định tắt
     use_optimistic: bool = False
+    # Mắt mở từng tầng: mỗi tầng (từ tầng 2) tính lại bản đồ chú ý động từ những gì ĐANG nghĩ, như smolgen của Leela.
+    # Cộng thêm vào bản đồ chung, khởi tạo 0 => gắn vào checkpoint cũ thì lúc đầu ra y hệt. Mặc định tắt
+    use_bias_refresh: bool = False
+    d_refresh_sq: int = 8
+    d_refresh_hidden: int = 128
+    # Đồ thị ý định: giữa thân, nháp nước mình muốn đi + nước địch đáp, thành đường nối chú ý cho các tầng sau. Khởi tạo 0. Mặc định tắt
+    use_intent: bool = False
+    intent_layer: int = 5
 
     @property
     def total_tokens(self) -> int:

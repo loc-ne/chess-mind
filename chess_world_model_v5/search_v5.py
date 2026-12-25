@@ -167,7 +167,8 @@ class PUCTv5:
                  reflex: float = REFLEX, forget: float = FORGET,
                  anchor: float = 1.0, root_c: float = 1.0, fog: float = 0.0, sweep: float = 0.0,
                  live: float = 0.0, grow: float = 0.0, tilt: float = 0.0,
-                 duel: float = 0.0, sharp: float = 0.0, crowd: float = 0.0, optim: float = 0.0):
+                 duel: float = 0.0, sharp: float = 0.0, crowd: float = 0.0, optim: float = 0.0,
+                 haste: float = 0.0, haste_q: float = 0.8, trap: float = 0.0, scl: float = 0.0, vloss: float = 1.0):
         self.dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ck = torch.load(ckpt, map_location="cpu", weights_only=False)
         self.cfg = V5Config(**ck["cfg"])
@@ -217,6 +218,10 @@ class PUCTv5:
         self.set_forget(forget)
         self.set_focus(anchor, root_c)
         self.set_extra(fog, sweep, live, grow, duel, sharp, crowd)
+        self.set_haste(haste, haste_q)
+        self.set_vloss(vloss)
+        self.set_trap(trap)
+        self.set_scl(scl)
         # "Nghiêng": prior P' ~ P * exp(clamp(tilt * (q_wdl - sum(P q_wdl)), -3, 3)): nước mà chính model chấm điểm cao thì được xét sớm hơn.
         # v5_main, tilt 4: puzzle >= 2000 top1 63.1% -> 68.5%, thế thường 53.0% -> 53.1%. 0 = tắt; CHƯA có Elo.
         self.tilt = tilt
@@ -282,6 +287,42 @@ class PUCTv5:
             self.pool.set_crowd(crowd)
         elif any((fog, sweep, live, grow, duel, sharp, crowd)):
             raise RuntimeError("fog / sweep / live / grow / duel / sharp / crowd cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+
+    def set_trap(self, trap: float) -> None:
+        """"Gài bẫy" (search.rs): coi đối thủ có thể đi theo bản năng, ưu tiên thế mà họ dễ sai. 0 = tắt; cần forget > 0. Không dùng khi ponder."""
+        if trap and not self.forget:
+            raise ValueError("trap cần forget > 0")
+        self.trap = trap
+        if self.pool is not None and hasattr(self.pool, "set_trap"):
+            self.pool.set_trap(trap)
+        elif trap:
+            raise RuntimeError("trap cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+
+    def set_scl(self, scl: float) -> None:
+        """"Đóng băng địch" (search.rs, search-contempt): 0 = tắt; nhỏ = coi đối thủ càng yếu. Không dùng khi ponder."""
+        self.scl = scl
+        if self.pool is not None and hasattr(self.pool, "set_scl"):
+            self.pool.set_scl(scl)
+        elif scl:
+            raise RuntimeError("scl cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+
+    def set_vloss(self, vloss: float) -> None:
+        """Lá đang chờ GPU: 1 = tính là thua (cách cũ), 0 = không đụng tới điểm, chỉ giảm tò mò (như lc0)."""
+        self.vloss = vloss
+        if self.pool is not None and hasattr(self.pool, "set_vloss"):
+            self.pool.set_vloss(vloss)
+        elif vloss != 1.0:
+            raise RuntimeError("vloss cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
+
+    def set_haste(self, haste: float, haste_q: float = 0.8) -> None:
+        """"Dứt điểm" (search.rs): đang hơn thì thích đường ngắn, đang kém thì kéo dài, theo head moves-left. 0 = tắt; (1, 0.8) = như lc0."""
+        if haste and not self.cfg.use_moves_left:
+            raise ValueError("haste > 0 nhưng model này không có head moves-left")
+        self.haste, self.haste_q = haste, haste_q
+        if self.pool is not None and hasattr(self.pool, "set_haste"):
+            self.pool.set_haste(haste, haste_q)
+        elif haste:
+            raise RuntimeError("haste cần chess_v5_rust bản mới: build lại crate rust/chess_v5_rust")
 
     # ------------------------------------------------------------ model
     @torch.no_grad()
@@ -363,7 +404,7 @@ class PUCTv5:
 
     @torch.no_grad()
     def eval_jobs(self, d: dict, st: SearchStats):
-        """Lá từ PuctPoolV5.collect() -> (values (N,), priors (N,L), qinit (N,L) NaN = không có, draws (N,)[, sd value head (N,) khi fog > 0]), numpy float32."""
+        """Lá từ PuctPoolV5.collect() -> (values (N,), priors (N,L), qinit (N,L) NaN = không có, draws (N,)[, sd value head (N,) khi fog hoặc haste > 0[, số nửa nước còn lại (N,) khi haste > 0]]), numpy float32."""
         return self.finish(self.launch(d, st), st)
 
     @torch.no_grad()
@@ -401,12 +442,14 @@ class PUCTv5:
             p = p * (self.tilt * (q0 - (p * q0).sum(-1, keepdim=True))).clamp(-3.0, 3.0).exp()
             p = p / p.sum(-1, keepdim=True).clamp(min=1e-9)
         st.t_gpu += time.perf_counter() - c2
-        if not self.fog:
+        if not self.fog and not self.haste:
             return v, p, q, wdl[:, 1]
         pv = F.softmax(out["value_logits"].float(), -1)  # độ bè của value head = model mơ hồ cỡ nào
         x = (torch.arange(pv.shape[1], device=dev, dtype=pv.dtype) + 0.5) / pv.shape[1]
         sd = ((pv * x * x).sum(-1) - (pv * x).sum(-1) ** 2).clamp(min=0.0).sqrt()
-        return v, p, q, wdl[:, 1], sd
+        if not self.haste:
+            return v, p, q, wdl[:, 1], sd
+        return v, p, q, wdl[:, 1], sd, torch.expm1(out["moves_left"].float()).clamp(0.0, 400.0)
 
     def _policy(self, out) -> torch.Tensor:
         lg = out["policy_logits"].float()

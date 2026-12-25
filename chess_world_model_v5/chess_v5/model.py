@@ -14,6 +14,7 @@ from .heads import (
     ConceptsHead,
     FutureBoardHead,
     HLGaussValueHead,
+    IntentGraph,
     MovesLeftHead,
     ShortTermHead,
     MoveReasoningHead,
@@ -21,7 +22,7 @@ from .heads import (
     ProphylaxisThreatModule,
     WDLHead,
 )
-from .layers import ChessformerAttackBias, RMSNorm, SwiGLU, V5CoreBlock
+from .layers import BiasRefresh, ChessformerAttackBias, RMSNorm, SwiGLU, V5CoreBlock
 
 
 class ChessModelV5(nn.Module):
@@ -81,6 +82,15 @@ class ChessModelV5(nn.Module):
             if cfg.threat_mode != "none"
             else None
         )
+
+        # Mắt mở từng tầng + đồ thị ý định: cộng thêm vào bản đồ chú ý, khởi tạo 0 (đầu ra lúc đầu y hệt)
+        assert not cfg.use_bias_refresh or cfg.gab_mode == "chessformer"
+        self.refresh = nn.ModuleList([
+            BiasRefresh(D, cfg.n_heads, self.bias_net.num_geo + cfg.d_gab_basis, cfg.d_refresh_sq, cfg.d_refresh_hidden)
+            for _ in range(cfg.n_sq_layers - 1)
+        ]) if cfg.use_bias_refresh else None
+        assert not cfg.use_intent or 0 < cfg.intent_layer < cfg.n_sq_layers
+        self.intent = IntentGraph(D, cfg.n_heads, cfg.n_sq_layers - cfg.intent_layer, cfg.policy_proj, min(64, cfg.policy_proj)) if cfg.use_intent else None
 
         self.out_norm = RMSNorm(D)
 
@@ -248,9 +258,19 @@ class ChessModelV5(nn.Module):
         bias_all = self.bias_net(z, atk_bits=atk_bits)
         v1 = None
         threat_out: Dict[str, torch.Tensor] = {}
+        basis = torch.cat([self.bias_net.geo_basis, self.bias_net.learned_basis], dim=0) if self.refresh is not None else None
+        edges, intent_out = None, {}
 
         for li, blk in enumerate(self.blocks):
             b_l = bias_all[li] if bias_all is not None else None
+            if self.refresh is not None and li > 0:
+                r = self.refresh[li - 1](z, basis)
+                b_l = r if b_l is None else b_l + r
+            if self.intent is not None and li >= self.cfg.intent_layer:
+                if edges is None:
+                    edges, intent_out = self.intent(z)
+                r = self.intent.bias(edges, li - self.cfg.intent_layer, z.shape[1])
+                b_l = r if b_l is None else b_l + r
             z, v1 = blk(z, b_l, v1)
             if self.threat_mod is not None and self.cfg.threat_mode == "feedback" and li == self.threat_layer_idx:
                 z, threat_out = self.threat_mod(z)
@@ -293,6 +313,7 @@ class ChessModelV5(nn.Module):
             out.update(threat_out)
 
         if return_aux:
+            out.update(intent_out)
             if "future" in self.aux_heads:
                 out.update(self.aux_heads["future"](z_out, logit_scale=lscale))
             if "multimove" in self.aux_heads:

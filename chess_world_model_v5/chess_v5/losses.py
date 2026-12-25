@@ -416,6 +416,7 @@ class V5LossSuite(nn.Module):
         w_mlh: float = 0.10,
         w_soft: float = 8.0,       # T=4, trọng số 8: đúng số của Leela (arXiv 2409.12272, phụ lục B) và KataGo
         tau_soft: float = 4.0,
+        w_intent: float = 0.15,
         use_surprise: bool = True,
     ):
         super().__init__()
@@ -433,6 +434,7 @@ class V5LossSuite(nn.Module):
         self.w_f = w_f
         self.w_mlh = w_mlh
         self.w_soft = w_soft
+        self.w_intent = w_intent
         self.tau_soft = tau_soft
         self.use_surprise = use_surprise
 
@@ -581,6 +583,17 @@ class V5LossSuite(nn.Module):
             l_q_nxt = multimove_loss(out["multimove_logits"], batch["nxt"])
             loss = loss + self.w_q_nxt * l_q_nxt
             logs["q_nxt"] = float(l_q_nxt.detach())
+
+        # Đồ thị ý định: nháp giữa thân học đúng nước đi thật (mình: nhãn policy; địch: nước đáp kế tiếp)
+        if "intent_me" in out:
+            l_i = -(pi_clean * F.log_softmax(out["intent_me"].float(), dim=-1).gather(1, safe_aids) * valid_a).sum(dim=-1).mean()
+            if "nxt" in batch:
+                t1 = batch["nxt"][:, 1].long()
+                ok = (t1 >= 0).float()
+                ce = F.cross_entropy(out["intent_opp"].float(), t1.clamp(min=0), reduction="none")
+                l_i = l_i + 0.5 * (ce * ok).sum() / ok.sum().clamp(min=1.0)
+            loss = loss + self.w_intent * min(1.0, max(0.02, step / max(1.0, 0.1 * total_steps))) * l_i
+            logs["intent"] = float(l_i.detach())
 
         # [Z] Chess Concepts
         if "concepts_global" in out and "concepts_global" in batch:

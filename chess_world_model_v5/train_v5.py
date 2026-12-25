@@ -725,6 +725,10 @@ def main(argv=None):
             # head mới: bắt đầu từ chính policy_head đã học, khỏi học lại từ ngẫu nhiên
             sd0 = {**sd0, **{"aux_heads.soft_policy." + k[len("policy_head."):]: v for k, v in sd0.items() if k.startswith("policy_head.")}}
             print(f"[{args.name}] head policy mềm chép từ policy_head", flush=True)
+        if cfg.use_intent and not any(k.startswith("intent.") for k in sd0):
+            # nháp bắt đầu từ policy_head và head "nước địch đáp" đã học
+            src = {"intent.me.": "policy_head.", "intent.opp.": "aux_heads.multimove.heads.0."}
+            sd0 = {**sd0, **{a + k[len(b):]: v * 0.5 for a, b in src.items() for k, v in sd0.items() if k.startswith(b)}}      # x0.5: tầng giữa chưa khớp, đừng quá tự tin
         missing, unexpected = model.load_state_dict(sd0, strict=False)
         miss_aux = [k for k in missing if k.startswith("aux_heads.") and not k.startswith("aux_heads.st.")]
         if miss_aux:
@@ -733,7 +737,7 @@ def main(argv=None):
         moi = [k for k in missing if k.startswith(("mlh_head.", "opt_head.", "aux_heads.st."))]      # head mới thêm: checkpoint cũ không có là đúng
         if moi:
             print(f"[{args.name}] head moves-left khởi tạo mới ({len(moi)} tensor)", flush=True)
-        if [k for k in missing if not k.startswith(("aux_heads.", "mlh_head.", "opt_head."))]:
+        if [k for k in missing if not k.startswith(("aux_heads.", "mlh_head.", "opt_head.", "refresh.", "intent."))]:
             raise SystemExit(f"LỖI --init-from: thiếu tham số thân model: {missing[:5]}... (sai preset / sai checkpoint?)")
         ema_model.load_state_dict(model.state_dict())
         print(

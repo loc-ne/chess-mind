@@ -241,6 +241,27 @@ class ChessformerAttackBias(nn.Module):
         return full
 
 
+class BiasRefresh(nn.Module):
+    """Phần cộng thêm (B, H, T, T) vào bản đồ chú ý của MỘT tầng, tính từ token hiện tại. Khuôn (geo + learned) dùng chung với bias_net."""
+    def __init__(self, d_model: int, n_heads: int, n_basis: int, d_sq: int = 8, d_hidden: int = 128):
+        super().__init__()
+        self.n_heads, self.n_basis = n_heads, n_basis
+        self.in_norm = RMSNorm(d_model)
+        self.sq_compress = nn.Linear(d_model, d_sq, bias=False)
+        self.dyn_mlp = nn.Sequential(nn.Linear(64 * d_sq + d_model, d_hidden), nn.SiLU(), nn.Linear(d_hidden, n_heads * n_basis))
+        nn.init.normal_(self.sq_compress.weight, std=0.02)
+        nn.init.normal_(self.dyn_mlp[0].weight, std=0.02)
+        for p in (self.dyn_mlp[0].bias, self.dyn_mlp[2].weight, self.dyn_mlp[2].bias):
+            nn.init.zeros_(p)
+
+    def forward(self, z: torch.Tensor, basis: torch.Tensor) -> torch.Tensor:
+        B, T, _ = z.shape
+        h = self.in_norm(z)
+        w = self.dyn_mlp(torch.cat([self.sq_compress(h[:, :64]).reshape(B, -1), h[:, 64]], dim=-1)).view(B, self.n_heads, self.n_basis)
+        bias = torch.matmul(w, basis.to(w.dtype).view(self.n_basis, 4096)).view(B, self.n_heads, 64, 64)
+        return F.pad(bias, (0, T - 64, 0, T - 64))
+
+
 class V5CoreBlock(nn.Module):
     """Square Transformer Block with split Q/K/V/O, QK-Norm, Gated Attn [AC], Value Residual [AD], Depth-uP [AG]."""
     def __init__(

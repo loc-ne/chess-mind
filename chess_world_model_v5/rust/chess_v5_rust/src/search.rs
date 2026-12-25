@@ -50,6 +50,19 @@
 //! "Giữ quân" (set_crowd, 0 = TẮT): bên ở gốc ghét hòa thêm crowd cho mỗi cặp quân (không kể tốt, vua) đã rời bàn, nên thế càng vơi
 //! càng kém hấp dẫn khi còn dễ hòa; sắp thắng (D nhỏ) thì đổi quân gần như không bị phạt. Tính theo số quân tuyệt đối nên cây giữ lại vẫn đúng.
 //!
+//! "Dứt điểm" (set_haste, 0 = TẮT): như moves-left của lc0. Mỗi cạnh giữ trung bình số nửa nước còn lại M (head moves-left). Lúc CHỌN nhánh, Q được
+//! cộng U = -haste * dấu(x) * 0.5 * clamp(0.0027 * (M_con - M_nút), ±0.0345) * (1.6521 a - 0.6521 a^2), x = 2Q - 1, a = max(0, |x| - haste_q) / (1 - haste_q),
+//! chỉ khi chính nút có |x| > haste_q: đang hơn thì thích đường ngắn, đang kém thì kéo dài. Điểm Q lưu trong cây không đổi. lc0: haste 1, haste_q 0.8.
+//!
+//! "Gài bẫy" (set_trap, 0 = TẮT, cần forget > 0): đối thủ thật không đi hoàn hảo. Ở nút tới lượt ĐỐI THỦ của bên ở gốc, điểm nút trả lên là
+//! V' = (1 - trap) * V + trap * min(V, sum_b P(b) Q(b) / sum_b P(b)), P = prior gốc của model, Q = điểm search (chưa thăm: q_wdl).
+//! Thế mà các nước "tự nhiên" của đối thủ phần nhiều là dở thì được chấm cao hơn thế có nhiều cách đáp ổn. Nút của bên mình giữ nguyên.
+//! Bên ở gốc suy từ độ sâu, nên chỉ dùng khi gốc là lượt mình (ponder: đặt 0).
+//!
+//! "Đóng băng địch" (set_scl, 0 = TẮT): search-contempt (Joshi 2025, arXiv 2504.07757). Nút tới lượt ĐỐI THỦ của bên ở gốc có >= scl lượt thăm thì
+//! phân bố lượt thăm bị đóng băng; các lượt sau chia theo đúng tỉ lệ đó (bản tất định của lấy mẫu) và điểm nút là trung bình thường (không quên nước dở),
+//! nên lỗi mà đối thủ hay mắc khi nghĩ ít được giữ trong điểm. Gốc phải là lượt mình (ponder: đặt 0).
+//!
 //! set_pace (mặc định như cũ): live = FPU tính từ điểm search hiện tại của nút thay vì value lúc mở nút (như lc0);
 //! grow: c_puct nhân 1 + grow * 2.2315 * ln(1 + N / 38739), grow = 1 là đường tăng của lc0.
 
@@ -76,6 +89,7 @@ struct CacheEntry {
     v: f32,
     d: f32, // xác suất hòa (cho contempt)
     sd: f32, // độ bè của value head (cho "sương mù")
+    m: f32,  // số nửa nước còn lại (cho "dứt điểm")
     p: Box<[f32]>,
     q: Box<[f32]>,
 }
@@ -118,12 +132,14 @@ struct Node {
     n_moves: u16,
     v0: f64, // value lúc mở nút, đã tính contempt (cho "quên nước dở")
     v: f64, // value dùng trong search (đã sửa theo trí nhớ nếu bật)
+    m0: f64, // số nửa nước còn lại model đoán tại nút (cho "dứt điểm")
     trust: f64, // trọng số w của chính nút theo "sương mù" (1 = bình thường)
     hash: u64,
     expanded: bool,
     terminal: bool,
     pending: bool,
     mem: NodeMem,
+    frozen: bool, // đã đóng băng phân bố lượt thăm (e_f)
     lit: bool, // có ít nhất một nước cưỡng bức (e_t của nút cộng lại = 1)
 }
 
@@ -298,6 +314,8 @@ struct Tree {
     e_p: Vec<f64>,
     e_raw: Vec<f64>, // prior gốc của model (e_p = prior dùng trong search, đã qua phản xạ nếu bật)
     e_m: Vec<f64>, // số lá đã về qua cạnh (e_n trừ virtual loss)
+    e_f: Vec<f64>, // phân bố lượt thăm đã đóng băng (cho "đóng băng địch")
+    e_l: Vec<f64>, // tổng số nửa nước còn lại, tính từ nút con, của các lá đó (cho "dứt điểm")
     e_k: Vec<f64>, // tổng trọng số "sương mù" của các lá đó (tắt: = e_m)
     e_key: Vec<u32>, // khóa phản xạ k2
     e_c: Vec<(f64, f64)>, // phần cạnh này đang góp vào bảng phản xạ (S, D)
@@ -339,6 +357,11 @@ struct Params {
     duel: f64,
     sharp: f64,
     crowd: f64,
+    trap: f64,
+    scl: f64,
+    haste: f64,
+    vloss: f64,
+    haste_q: f64,
     contempt: f64, // hòa kém hơn bao nhiêu với bên đi ở GỐC (dương = gốc không muốn hòa); hòa của đối phương tốt lên tương ứng
 }
 
@@ -382,6 +405,13 @@ fn attitude(v: f64, d: f64, gone: f64, even: bool, prm: &Params) -> f64 {
     };
     // chỉ cộng phần chênh do dịch mu: sharp nhỏ thì về đúng v
     (v + win(mu + sign * prm.contempt.signum() * prm.sharp * s * s) - win(mu)).clamp(0.0, 1.0)
+}
+
+/// Dứt điểm (xem đầu file): phần cộng vào Q (thang [0, 1]) của nước có điểm q và dài hơn trung bình dm nửa nước.
+fn haste_bonus(q: f64, dm: f64, prm: &Params) -> f64 {
+    let x = 2.0 * q - 1.0;
+    let a = ((x.abs() - prm.haste_q) / (1.0 - prm.haste_q)).max(0.0);
+    -prm.haste * x.signum() * 0.5 * (0.0027 * dm).clamp(-0.0345, 0.0345) * (1.6521 * a - 0.6521 * a * a)
 }
 
 fn pairs_gone(pos: &Chess) -> f64 {
@@ -458,6 +488,8 @@ impl Tree {
             e_raw: Vec::new(),
             e_key: Vec::new(),
             e_m: Vec::new(),
+            e_f: Vec::new(),
+            e_l: Vec::new(),
             e_k: Vec::new(),
             e_c: Vec::new(),
             e_q: Vec::new(),
@@ -476,7 +508,7 @@ impl Tree {
             reflex: HashMap::new(),
             memory: HashMap::new(),
         };
-        t.nodes.push(Node { first: 0, n_moves: 0, v0: 0.5, v: 0.5, trust: 1.0, hash: h, expanded: false, terminal: false, pending: true, mem: NodeMem::default(), lit: false });
+        t.nodes.push(Node { first: 0, n_moves: 0, v0: 0.5, v: 0.5, m0: 0.0, trust: 1.0, hash: h, expanded: false, terminal: false, pending: true, mem: NodeMem::default(), frozen: false, lit: false });
         Ok(t)
     }
 
@@ -591,17 +623,27 @@ impl Tree {
         if prm.grow > 0.0 {
             c_puct *= 1.0 + prm.grow * 2.2315 * (n_sum / 38739.0).ln_1p();
         }
+        // dứt điểm: M trung bình của nút, chỉ tính khi thế đã nghiêng quá ngưỡng
+        let hurry = (prm.haste > 0.0 && (2.0 * w_sum / m_sum - 1.0).abs() > prm.haste_q)
+            .then(|| (nd.m0 + r.clone().map(|i| self.e_l[i] + self.e_m[i]).sum::<f64>()) / m_sum);
         let (mut best, mut best_s) = (r.start, f64::NEG_INFINITY);
         for i in r {
             let n = self.e_n[i];
-            let q = if n > 0.0 {
-                self.e_w[i] / n
+            // lượt đang chờ GPU (n - e_m): vloss = 1 coi như thua, 0 = không đụng tới q (như lc0), chỉ làm giảm phần tò mò
+            let seen = self.e_m[i] + prm.vloss * (n - self.e_m[i]);
+            let q = if n > 0.0 && seen > 0.0 {
+                self.e_w[i] / seen
             } else {
                 let qi = self.e_q[i];
                 if qi.is_nan() { fpu } else { prm.q_init * qi as f64 + (1.0 - prm.q_init) * fpu }
             };
             let p = if eps > 0.0 { (1.0 - eps) * self.e_p[i] + eps * self.e_t[i] as f64 } else { self.e_p[i] };
-            let s = q + c_puct * p * (sq / (1.0 + n));
+            let mut s = q + c_puct * p * (sq / (1.0 + n));
+            if let Some(m) = hurry {
+                if self.e_m[i] > 0.0 {
+                    s += haste_bonus(self.e_w[i] / self.e_m[i], self.e_l[i] / self.e_m[i] + 1.0 - m, prm);
+                }
+            }
             if s > best_s {
                 best = i;
                 best_s = s;
@@ -612,15 +654,20 @@ impl Tree {
 
     /// leaf_value theo bên đi tại lá; draw = xác suất hòa của lá. Contempt: lá cùng bên với gốc (đường đi chẵn) thì hòa
     /// bị trừ contempt, lá của đối phương thì hòa được cộng.
-    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64, draw: f64, gone: f64, weight: f64, prm: &Params) {
+    fn backup(&mut self, path: &[(u32, u32)], leaf_value: f64, draw: f64, gone: f64, weight: f64, ml: f64, prm: &Params) {
         let leaf_value = attitude(leaf_value, draw, gone, path.len() % 2 == 0, prm);
         let mut v = 1.0 - leaf_value;
         for (k, &(_, e)) in path.iter().enumerate().rev() {
             let e = e as usize;
             self.e_m[e] += 1.0;
+            self.e_l[e] += ml + (path.len() - 1 - k) as f64;
             self.e_k[e] += weight;
             if prm.forget > 0.0 && k + 1 < path.len() {
-                self.e_w[e] = self.e_m[e] * (1.0 - self.pooled(path[k + 1].0, prm.forget, prm.anchor));
+                let c = path[k + 1].0;
+                let v = if self.nodes[c as usize].frozen { self.plain(c, prm.anchor) } else { self.pooled(c, prm.forget, prm.anchor) };
+                // nút ở độ sâu lẻ (k + 1) = lượt đối thủ của bên ở gốc
+                let v = if prm.trap > 0.0 && k % 2 == 0 { v - prm.trap * (v - self.natural(c)).max(0.0) } else { v };
+                self.e_w[e] = self.e_m[e] * (1.0 - v);
             } else {
                 self.e_w[e] += v;
             }
@@ -642,6 +689,46 @@ impl Tree {
             b += w;
         }
         a / b
+    }
+
+    /// Đóng băng địch: nút đủ scl lượt thăm thì chia lượt theo phân bố đã đóng băng; None = chưa đủ.
+    fn habit(&mut self, node: u32, scl: f64) -> Option<u32> {
+        let nd = &mut self.nodes[node as usize];
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let n: f64 = self.e_n[r.clone()].iter().sum();
+        if !nd.frozen {
+            if n < scl {
+                return None;
+            }
+            nd.frozen = true;
+            for i in r.clone() {
+                self.e_f[i] = self.e_n[i] / n;
+            }
+        }
+        let lag = |i: usize| self.e_f[i] * (n + 1.0) - self.e_n[i];
+        r.filter(|&i| self.e_f[i] > 0.0).max_by(|&a, &b| lag(a).total_cmp(&lag(b))).map(|i| i as u32)
+    }
+
+    /// Điểm trung bình thường của nút (góc nhìn bên đi tại nút).
+    fn plain(&self, node: u32, anchor: f64) -> f64 {
+        let nd = &self.nodes[node as usize];
+        let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+        let a = anchor * nd.trust;
+        (a * nd.v0 + self.e_w[r.clone()].iter().sum::<f64>()) / (a + self.e_m[r].iter().sum::<f64>())
+    }
+
+    /// Điểm trung bình (góc nhìn bên đi tại nút) nếu bên đi chọn nước theo bản năng, tức theo prior gốc của model.
+    fn natural(&self, node: u32) -> f64 {
+        let nd = &self.nodes[node as usize];
+        let (mut a, mut b) = (0.0, 0.0);
+        for i in nd.first as usize..nd.first as usize + nd.n_moves as usize {
+            let q = if self.e_m[i] > 0.0 { self.e_w[i] / self.e_m[i] } else { self.e_q[i] as f64 };
+            if !q.is_nan() {
+                a += self.e_raw[i] * q;
+                b += self.e_raw[i];
+            }
+        }
+        if b > 0.0 { a / b } else { nd.v0 }
     }
 
     fn epsilon(&self, m: &NodeMem, l: &Light) -> f64 {
@@ -838,6 +925,8 @@ impl Tree {
             self.e_t.push(0.0);
             self.e_n.push(0.0);
             self.e_m.push(0.0);
+            self.e_f.push(0.0);
+            self.e_l.push(0.0);
             self.e_k.push(0.0);
             self.e_w.push(0.0);
             self.e_child.push(0);
@@ -879,7 +968,9 @@ impl Tree {
         let mut line: Vec<Abs> = Vec::with_capacity(16); // bàn tuyệt đối các thế đã qua (không gồm gốc, không gồm lá)
         let mut node = 0u32;
         loop {
-            let e = self.select(node, prm);
+            // độ sâu lẻ = lượt đối thủ của bên ở gốc
+            let habit = if prm.scl > 0.0 && path.len() % 2 == 1 { self.habit(node, prm.scl) } else { None };
+            let e = habit.unwrap_or_else(|| self.select(node, prm));
             self.e_n[e as usize] += 1.0;
             if !path.is_empty() {
                 line.push(abs_board(&pos));
@@ -898,11 +989,11 @@ impl Tree {
                 return Descend::Collision;
             }
             if c.terminal {
-                let v = c.v;
+                let (v, ml) = (c.v, c.m0);
                 self.stats.nodes += 1;
                 self.stats.terminal_hits += 1;
                 self.depth(path.len());
-                self.backup(&path, v, (v == 0.5) as u8 as f64, pairs_gone(&pos), fog_weight(prm.fog, 0.0), prm);
+                self.backup(&path, v, (v == 0.5) as u8 as f64, pairs_gone(&pos), fog_weight(prm.fog, 0.0), ml, prm);
                 self.remember(&path, v, prm);
                 return Descend::Revisit;
             }
@@ -915,14 +1006,17 @@ impl Tree {
         let id = self.nodes.len() as u32;
         self.e_child[path.last().unwrap().1 as usize] = id;
         self.nodes.push(Node {
-            first: 0, n_moves: 0, v0: 0.5, v: exact.unwrap_or(0.5), trust: 1.0, hash: h, expanded: false, terminal: exact.is_some(),
-            pending: exact.is_none(), mem: NodeMem::default(), lit: false,
+            first: 0, n_moves: 0, v0: 0.5, v: exact.unwrap_or(0.5), m0: 0.0, trust: 1.0, hash: h, expanded: false, terminal: exact.is_some(),
+            pending: exact.is_none(), mem: NodeMem::default(), frozen: false, lit: false,
         });
         if let Some(v) = exact {
+            // hết ván: còn 0 nửa nước; tablebase: không biết còn bao lâu, lấy theo nút cha
+            let ml = if from_tb { self.nodes[path.last().unwrap().0 as usize].m0 } else { 0.0 };
+            self.nodes[id as usize].m0 = ml;
             self.stats.tb_hits += from_tb as u64;
             self.stats.nodes += 1;
             self.stats.terminal_hits += 1;
-            self.backup(&path, v, (v == 0.5) as u8 as f64, pairs_gone(&pos), fog_weight(prm.fog, 0.0), prm);
+            self.backup(&path, v, (v == 0.5) as u8 as f64, pairs_gone(&pos), fog_weight(prm.fog, 0.0), ml, prm);
             self.remember(&path, v, prm);
             return Descend::New;
         }
@@ -933,13 +1027,14 @@ impl Tree {
                 let v = self.corrected(id, &pos, hit.v as f64, &prm.memory);
                 let w = fog_weight(prm.fog, hit.sd as f64);
                 self.nodes[id as usize].trust = w;
+                self.nodes[id as usize].m0 = hit.m as f64;
                 self.expand(id, path.last().map(|x| x.1), pos.turn().is_white(), &legal, &hit.p, &hit.q, v);
                 self.reprior(id, &prm.reflex);
                 self.shine(id, &pos, hit.v as f64, &prm.light);
                 self.stats.nodes += 1;
                 self.stats.cache_hits += 1;
                 self.nodes[id as usize].v0 = attitude(v, hit.d as f64, pairs_gone(&pos), path.len() % 2 == 0, prm);
-                self.backup(&path, v, hit.d as f64, pairs_gone(&pos), w, prm);
+                self.backup(&path, v, hit.d as f64, pairs_gone(&pos), w, hit.m as f64, prm);
                 self.remember(&path, hit.v as f64, prm);
                 return Descend::New;
             }
@@ -1046,6 +1141,8 @@ impl Tree {
         self.e_t.clear();
         self.e_n.clear();
         self.e_m.clear();
+        self.e_f.clear();
+        self.e_l.clear();
         self.e_k.clear();
         self.e_w.clear();
         self.e_child.clear();
@@ -1065,6 +1162,8 @@ impl Tree {
                 self.e_n.push(old.e_n[e] * keep);
                 self.e_w.push(old.e_w[e] * keep);
                 self.e_m.push(old.e_m[e] * keep);
+                self.e_f.push(old.e_f[e]);
+                self.e_l.push(old.e_l[e] * keep);
                 self.e_k.push(old.e_k[e] * keep);
                 let c = old.e_child[e] as usize;
                 let child = if c != 0 && !old.nodes[c].pending {
@@ -1122,7 +1221,7 @@ impl Tree {
         b
     }
 
-    fn apply(&mut self, values: &[f32], draws: &[f32], fogs: &[f32], priors: &[f32], qinit: &[f32], l: usize, prm: &Params) {
+    fn apply(&mut self, values: &[f32], draws: &[f32], fogs: &[f32], plies: &[f32], priors: &[f32], qinit: &[f32], l: usize, prm: &Params) {
         for (k, j) in self.batches.pop_front().unwrap_or_default().into_iter().enumerate() {
             let v = values[k];
             let d = draws.get(k).copied().unwrap_or(0.0);
@@ -1132,18 +1231,20 @@ impl Tree {
             let vc = self.corrected(j.node, &j.pos, v as f64, &prm.memory);
             let sd = fogs.get(k).copied().unwrap_or(FOG_SD as f32);
             let w = fog_weight(prm.fog, sd as f64);
+            let ml = plies.get(k).copied().unwrap_or(0.0);
             self.nodes[j.node as usize].trust = w;
+            self.nodes[j.node as usize].m0 = ml as f64;
             self.expand(j.node, j.path.last().map(|x| x.1), j.pos.turn().is_white(), &j.moves, p, q, vc);
             self.reprior(j.node, &prm.reflex);
             self.shine(j.node, &j.pos, v as f64, &prm.light);
             if let Some(key) = j.key {
-                prm.cache.put(key, CacheEntry { v, d, sd, p: p.into(), q: q.into() });
+                prm.cache.put(key, CacheEntry { v, d, sd, m: ml, p: p.into(), q: q.into() });
             }
             if j.node == 0 {
                 self.root_v_raw = v as f64;
             }
             self.nodes[j.node as usize].v0 = attitude(vc, d as f64, pairs_gone(&j.pos), j.path.len() % 2 == 0, prm);
-            self.backup(&j.path, vc, d as f64, pairs_gone(&j.pos), w, prm);
+            self.backup(&j.path, vc, d as f64, pairs_gone(&j.pos), w, ml as f64, prm);
             self.remember(&j.path, v as f64, prm);
             self.stats.nodes += 1;
             self.stats.gpu_evals += 1;
@@ -1178,7 +1279,7 @@ impl PuctPoolV5 {
             prm: Params { c_puct, fpu, q_init, vl_batch: vl_batch.max(1), tb, tb_max, cache: Cache::new(cache_size), contempt: 0.0,
                 memory: Memory { lambda: 0.0, kappa: 30.0, alpha: 0.5, decay: 0.7 },
                 light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 },
-                reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0, duel: 0.0, sharp: 0.0, crowd: 0.0 },
+                reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0, duel: 0.0, sharp: 0.0, crowd: 0.0, trap: 0.0, scl: 0.0, haste: 0.0, vloss: 1.0, haste_q: 0.8 },
             trees: Vec::new(),
             counts: VecDeque::new(),
         })
@@ -1455,6 +1556,62 @@ impl PuctPoolV5 {
         Ok(())
     }
 
+    /// Đóng băng địch (xem đầu file): 0 = tắt, thử 8 - 100. Đổi tham số thì bỏ các cây đang giữ.
+    fn set_scl(&mut self, scl: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_scl() khi còn lượt chưa apply()"));
+        }
+        if !(scl == 0.0 || (scl >= 1.0 && scl.is_finite())) {
+            return Err(PyValueError::new_err("set_scl: cần 0 hoặc >= 1"));
+        }
+        self.prm.scl = scl;
+        self.trees.clear();
+        Ok(())
+    }
+
+    /// Gài bẫy (xem đầu file): 0 = tắt, thử 0.1 - 0.3. Đổi tham số thì bỏ các cây đang giữ.
+    fn set_trap(&mut self, trap: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_trap() khi còn lượt chưa apply()"));
+        }
+        if !(0.0..=1.0).contains(&trap) {
+            return Err(PyValueError::new_err("set_trap: cần trap trong [0, 1]"));
+        }
+        self.prm.trap = trap;
+        self.trees.clear();
+        Ok(())
+    }
+
+    /// Virtual loss khi chấm nhiều lá một lượt: 1 = lá đang chờ tính là thua (cách cũ), 0 = q chỉ tính lá đã về (như lc0).
+    fn set_vloss(&mut self, vloss: f64) -> PyResult<()> {
+        if self.pending() > 0 {
+            return Err(PyRuntimeError::new_err("set_vloss() khi còn lượt chưa apply()"));
+        }
+        if !(0.0..=1.0).contains(&vloss) {
+            return Err(PyValueError::new_err("set_vloss: cần vloss trong [0, 1]"));
+        }
+        self.prm.vloss = vloss;
+        Ok(())
+    }
+
+    /// Dứt điểm (xem đầu file): haste 0 = tắt, 1 = mức lc0; haste_q = ngưỡng |2Q - 1| bắt đầu có tác dụng. Đổi tham số thì bỏ các cây đang giữ và cache
+    /// (mục cache ghi lúc tắt không có số nước còn lại).
+    #[pyo3(signature = (haste, haste_q=0.8))]
+    fn set_haste(&mut self, haste: f64, haste_q: f64) -> PyResult<()> {
+        if !self.counts.is_empty() {
+            return Err(PyRuntimeError::new_err("set_haste() khi còn lượt chưa apply()"));
+        }
+        if !(0.0..=20.0).contains(&haste) || !(0.0..1.0).contains(&haste_q) {
+            return Err(PyValueError::new_err("set_haste: cần haste trong [0, 20], haste_q trong [0, 1)"));
+        }
+        if haste > 0.0 && self.prm.haste == 0.0 {
+            self.prm.cache.clear();
+        }
+        (self.prm.haste, self.prm.haste_q) = (haste, haste_q);
+        self.trees.clear();
+        Ok(())
+    }
+
     /// Đấu tay đôi (xem đầu file): khoảng chênh Q coi là "sát nhau", vd 0.03; 0 = tắt.
     fn set_duel(&mut self, duel: f64) -> PyResult<()> {
         if !self.counts.is_empty() {
@@ -1470,8 +1627,9 @@ impl PuctPoolV5 {
 
     /// values (N,), priors (N,L), qinit (N,L) cùng thứ tự với aids của collect(); qinit NaN = không có q_wdl.
     /// draws (N,): xác suất hòa của từng lá (cho contempt; bỏ trống = 0).
+    /// plies (N,): số nửa nước còn lại (cho "dứt điểm"; bắt buộc khi haste > 0).
     /// fogs (N,): sd của value head (cho "sương mù"; bỏ trống = bình thường).
-    #[pyo3(signature = (values, priors, qinit, draws=None, fogs=None))]
+    #[pyo3(signature = (values, priors, qinit, draws=None, fogs=None, plies=None))]
     fn apply(
         &mut self,
         py: Python<'_>,
@@ -1480,6 +1638,7 @@ impl PuctPoolV5 {
         qinit: PyReadonlyArray2<'_, f32>,
         draws: Option<PyReadonlyArray1<'_, f32>>,
         fogs: Option<PyReadonlyArray1<'_, f32>>,
+        plies: Option<PyReadonlyArray1<'_, f32>>,
     ) -> PyResult<()> {
         let v = values.as_slice()?;
         let dr: &[f32] = match &draws {
@@ -1487,6 +1646,10 @@ impl PuctPoolV5 {
             None => &[],
         };
         let fg: &[f32] = match &fogs {
+            Some(a) => a.as_slice()?,
+            None => &[],
+        };
+        let ml: &[f32] = match &plies {
             Some(a) => a.as_slice()?,
             None => &[],
         };
@@ -1500,15 +1663,18 @@ impl PuctPoolV5 {
         if v.len() != total || priors.shape()[0] != total || qinit.shape() != priors.shape() {
             return Err(PyValueError::new_err(format!("cần {total} thế, nhận {} / {:?} / {:?}", v.len(), priors.shape(), qinit.shape())));
         }
-        if (!dr.is_empty() && dr.len() != total) || (!fg.is_empty() && fg.len() != total) {
-            return Err(PyValueError::new_err(format!("draws / fogs phải có {total} phần tử")));
+        if (!dr.is_empty() && dr.len() != total) || (!fg.is_empty() && fg.len() != total) || (!ml.is_empty() && ml.len() != total) {
+            return Err(PyValueError::new_err(format!("draws / fogs / plies phải có {total} phần tử")));
+        }
+        if self.prm.haste > 0.0 && total > 0 && ml.is_empty() {
+            return Err(PyValueError::new_err("haste > 0 thì apply() cần plies"));
         }
         let mut off = 0;
         let offs: Vec<usize> = counts.iter().map(|c| { let o = off; off += c; o }).collect();
         let prm = &self.prm;
         let trees = &mut self.trees;
         // mọi cây bỏ lượt cũ nhất (cây không có lá ở lượt đó: lượt rỗng)
-        py.allow_threads(|| trees.par_iter_mut().zip(offs).for_each(|(t, o)| t.apply(&v[o..], if dr.is_empty() { &[] } else { &dr[o..] }, if fg.is_empty() { &[] } else { &fg[o..] }, &p[o * l..], &q[o * l..], l, prm)));
+        py.allow_threads(|| trees.par_iter_mut().zip(offs).for_each(|(t, o)| t.apply(&v[o..], if dr.is_empty() { &[] } else { &dr[o..] }, if fg.is_empty() { &[] } else { &fg[o..] }, if ml.is_empty() { &[] } else { &ml[o..] }, &p[o * l..], &q[o * l..], l, prm)));
         self.counts.pop_front();
         Ok(())
     }
@@ -1626,7 +1792,7 @@ mod tests {
         Params { c_puct: 1.75, fpu: 0.15, q_init: 0.5, vl_batch: 8, tb: None, tb_max: 0, cache: Cache::new(10_000), contempt: 0.1,
                  memory: Memory { lambda, kappa: 30.0, alpha: 0.5, decay: 0.7 },
                  light: Light { eps0: 0.0, eps1: 0.0, sigma: 0.1, tau: 3.0, beta: 1.0 },
-                 reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0, duel: 0.0, sharp: 0.0, crowd: 0.0 }
+                 reflex: Reflex { beta: 0.0, kappa: 20.0, decay: 0.5 }, forget: 0.0, anchor: 1.0, root_c: 1.0, fog: 0.0, sweep: 0.0, live: false, grow: 0.0, duel: 0.0, sharp: 0.0, crowd: 0.0, trap: 0.0, scl: 0.0, haste: 0.0, vloss: 1.0, haste_q: 0.8 }
     }
 
     /// Model giả: value theo hash thế cờ cộng thiên lệch `bias` cho bên Trắng, prior đều.
@@ -1643,7 +1809,7 @@ mod tests {
             }
             let q = vec![f32::NAN; p.len()];
             let d = vec![0.4f32; v.len()];
-            t.apply(&v, &d, &[], &p, &q, l, prm);
+            t.apply(&v, &d, &[], &[], &p, &q, l, prm);
         }
     }
 
@@ -1838,6 +2004,159 @@ mod tests {
         assert!(attitude(0.5, 0.5, 0.0, true, &prm) < 0.5);
     }
 
+    /// Đóng băng địch: chỉ nút của đối thủ bị đóng băng, và lượt thăm sau đó bám đúng tỉ lệ đã đóng băng.
+    #[test]
+    fn scl_freezes_only_the_opponent() {
+        let mut prm = params(0.0);
+        (prm.scl, prm.forget) = (20.0, 8.0);
+        let mut t = Tree::new("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3", &[], Some(3000)).unwrap();
+        run_fake(&mut t, &prm, 0.0);
+        let mut frozen = 0;
+        let mut stack = vec![(0usize, 0usize)];
+        while let Some((id, depth)) = stack.pop() {
+            let nd = &t.nodes[id];
+            let r = nd.first as usize..nd.first as usize + nd.n_moves as usize;
+            let n: f64 = t.e_n[r.clone()].iter().sum();
+            assert!(!nd.frozen || depth % 2 == 1);
+            if nd.frozen {
+                frozen += 1;
+                assert!((t.e_f[r.clone()].iter().sum::<f64>() - 1.0).abs() < 1e-9);
+                for i in r.clone() {
+                    assert!((t.e_n[i] - t.e_f[i] * n).abs() <= 2.0, "{} {}", t.e_n[i], t.e_f[i] * n);
+                }
+            } else {
+                assert!(depth % 2 == 0 || n <= 20.0);
+            }
+            stack.extend(r.filter(|&i| t.e_child[i] != 0).map(|i| (t.e_child[i] as usize, depth + 1)));
+        }
+        assert!(frozen > 0);
+    }
+
+    /// Gài bẫy: nước khiến đối thủ dễ sai được chấm cao hơn; tắt thì điểm không đổi; nút của bên mình không đổi.
+    #[test]
+    fn trap_likes_positions_where_natural_replies_lose() {
+        let run = |trap: f64| {
+            let mut prm = params(0.0);
+            (prm.trap, prm.forget) = (trap, 8.0);
+            let mut t = Tree::new("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3", &[], Some(800)).unwrap();
+            run_fake(&mut t, &prm, 0.0);
+            t
+        };
+        let (a, b) = (run(0.0), run(0.5));
+        // dựng tay một nút của đối thủ có 2 cách đáp: 0.5 và 0.1. Đáp án dở càng "tự nhiên" (prior cao) thì điểm theo bản năng càng thấp
+        let mut t = run(0.0);
+        let c = t.e_child[t.most_visited()];
+        let f = t.nodes[c as usize].first as usize;
+        for i in f..f + t.nodes[c as usize].n_moves as usize {
+            (t.e_raw[i], t.e_m[i], t.e_w[i]) = (0.0, 0.0, 0.0);
+        }
+        for (p_bad, want) in [(0.1, 0.46), (0.8, 0.18)] {
+            (t.e_raw[f], t.e_m[f], t.e_w[f]) = (1.0 - p_bad, 10.0, 5.0);
+            (t.e_raw[f + 1], t.e_m[f + 1], t.e_w[f + 1]) = (p_bad, 10.0, 1.0);
+            assert!((t.natural(c) - want).abs() < 1e-9);
+        }
+        let prm = params(0.0);
+        for (t, trap) in [(&a, 0.0), (&b, 0.5)] {
+            for i in (0..t.nodes[0].n_moves as usize).filter(|&i| t.e_m[i] > 1.0) {
+                let c = t.e_child[i];
+                let v = t.pooled(c, 8.0, prm.anchor);
+                let want = v - trap * (v - t.natural(c)).max(0.0);
+                assert!((1.0 - t.e_w[i] / t.e_m[i] - want).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn haste_prefers_short_wins_and_long_losses() {
+        let mut prm = params(0.0);
+        (prm.haste, prm.haste_q) = (1.0, 0.5);
+        assert!(haste_bonus(0.95, -10.0, &prm) > 0.0 && haste_bonus(0.95, 10.0, &prm) < 0.0);
+        assert!(haste_bonus(0.05, -10.0, &prm) < 0.0 && haste_bonus(0.05, 10.0, &prm) > 0.0);
+        assert_eq!(haste_bonus(0.6, -10.0, &prm), 0.0); // chưa qua ngưỡng
+        assert!((haste_bonus(1.0, -1000.0, &prm) - 0.5 * 0.0345).abs() < 1e-12); // chặn trên
+    }
+
+    /// Tổng M ở mỗi cạnh đúng bằng tính lại từ các lá bên dưới, kể cả sau khi giữ cây sang nước sau; haste tắt thì search không đổi.
+    #[test]
+    fn haste_plies_add_up() {
+        let run = |haste: f64| {
+            let mut prm = params(0.0);
+            (prm.haste, prm.haste_q, prm.forget) = (haste, 0.0, 8.0);
+            let mut t = Tree::new("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 0 1", &[], Some(600)).unwrap();
+            while !t.done {
+                t.collect(&prm);
+                let jobs = t.batches.back().unwrap();
+                let l = jobs.iter().map(|j| j.aids.len()).max().unwrap_or(1);
+                let (mut v, mut m, mut p) = (vec![], vec![], vec![0f32; jobs.len() * l]);
+                for (k, j) in jobs.iter().enumerate() {
+                    let h = zhash(&j.pos);
+                    v.push(0.3 + (h % 400) as f32 / 1000.0);
+                    m.push((h % 97) as f32);
+                    p[k * l..k * l + j.aids.len()].fill(1.0 / j.aids.len() as f32);
+                }
+                let q = vec![f32::NAN; p.len()];
+                t.apply(&v, &vec![0.0; v.len()], &[], &m, &p, &q, l, &prm);
+            }
+            t
+        };
+        let check = |t: &Tree| {
+            for i in (0..t.e_m.len()).filter(|&i| t.e_m[i] > 0.0) {
+                let c = &t.nodes[t.e_child[i] as usize];
+                let want = if c.terminal { t.e_m[i] * c.m0 } else {
+                    c.m0 + (c.first as usize..c.first as usize + c.n_moves as usize).map(|k| t.e_l[k] + t.e_m[k]).sum::<f64>()
+                };
+                assert!((t.e_l[i] - want).abs() < 1e-6 * want.max(1.0), "{} {}", t.e_l[i], want);
+            }
+        };
+        let (a, b) = (run(0.0), run(20.0));
+        check(&a);
+        check(&b);
+        assert_ne!(a.e_n, b.e_n);
+        // nước nhiều lượt nhất có thể là chiếu hết (Qxf7#): giữ cây theo nước nhiều lượt nhất mà ván còn tiếp
+        let e = (0..b.nodes[0].n_moves as usize).filter(|&i| b.nodes[b.e_child[i] as usize].expanded && b.e_child[i] != 0)
+            .max_by(|&x, &y| b.e_m[x].total_cmp(&b.e_m[y])).unwrap();
+        let u = move_uci(&b.e_move[e]);
+        let mut n = Tree::new(&b.fen, &[u.clone()], Some(10)).unwrap();
+        assert!(n.graft_from(&b, &[u], 1.0) > 0);
+        check(&n);
+    }
+
+    /// Chấm từng lá thì vloss không đổi gì. Có lượt đang chờ: vloss = 0 giữ nguyên điểm của nước, vloss = 1 dìm nó xuống.
+    #[test]
+    fn vloss_only_matters_in_batches() {
+        let run = |vloss: f64, vl: u64| {
+            let mut prm = params(0.0);
+            (prm.vloss, prm.vl_batch, prm.c_puct) = (vloss, vl, 0.5);
+            let mut t = Tree::new("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3", &[], Some(1500)).unwrap();
+            while !t.done {
+                t.collect(&prm);
+                let jobs = t.batches.back().unwrap();
+                let l = jobs.iter().map(|j| j.aids.len()).max().unwrap_or(1);
+                let (mut v, mut p) = (vec![], vec![0f32; jobs.len() * l]);
+                for (k, j) in jobs.iter().enumerate() {
+                    v.push(0.3 + (zhash(&j.pos) % 400) as f32 / 1000.0);
+                    p[k * l..k * l + j.aids.len()].fill(1.0 / j.aids.len() as f32);
+                }
+                let q = vec![f32::NAN; p.len()];
+                t.apply(&v, &vec![0.0; v.len()], &[], &[], &p, &q, l, &prm);
+            }
+            assert!(t.e_n.iter().zip(&t.e_m).all(|(a, b)| a == b)); // xong thì không còn lượt chờ
+            t
+        };
+        let one = run(1.0, 1);
+        assert_eq!(one.e_n, run(0.0, 1).e_n);
+        assert_ne!(run(0.0, 16).e_n, run(1.0, 16).e_n);
+        let mut t = one;
+        let mut prm = params(0.0);
+        (prm.c_puct, prm.fpu) = (0.0, 1.0); // không còn phần tò mò: chỉ chọn theo điểm
+        let best = t.select(0, &prm);
+        t.e_n[best as usize] += 1000.0;
+        prm.vloss = 0.0;
+        assert_eq!(t.select(0, &prm), best);
+        prm.vloss = 1.0;
+        assert_ne!(t.select(0, &prm), best);
+    }
+
     #[test]
     fn sweep_visits_every_root_move() {
         let run = |sweep: f64| {
@@ -1911,7 +2230,7 @@ mod tests {
                     }
                 }
                 let (v, q) = (vec![0.5f32; jobs.len()], vec![0.4f32; p.len()]);
-                t.apply(&v, &vec![0.0; v.len()], &[], &p, &q, l, &prm);
+                t.apply(&v, &vec![0.0; v.len()], &[], &[], &p, &q, l, &prm);
             }
             let n = (0..t.nodes[0].n_moves as usize).filter(|&i| is_forcing(&t.root_pos, &t.e_move[i])).map(|i| t.e_n[i]).sum();
             let mut c = t.root_pos.clone();

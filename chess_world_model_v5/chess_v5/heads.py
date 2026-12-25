@@ -54,6 +54,37 @@ class WDLHead(nn.Module):
         return self.mlp(torch.cat([pooled, rule_tok], dim=-1)) * logit_scale
 
 
+class IntentGraph(nn.Module):
+    """
+    Đồ thị ý định: từ token giữa thân, nháp nước của mình và nước địch đáp lại => 4 kênh cạnh (B, 4, 64, 64):
+    mình đi, chiều ngược, địch đáp, chiều ngược; thang log1p(64 p). Mỗi tầng sau / mỗi head chú ý một trọng số riêng, khởi tạo 0.
+    """
+    def __init__(self, d_model: int, n_heads: int, n_after: int, d_me: int = 128, d_opp: int = 64):
+        super().__init__()
+        self.in_norm = RMSNorm(d_model)
+        self.me = BilinearActionHead(d_model, d_me)
+        self.opp = BilinearActionHead(d_model, d_opp)      # góc nhìn của địch (lật hàng), như MultiMoveHead k = 1
+        self.W_int = nn.Parameter(torch.zeros(n_after, n_heads, 4))
+        s, t = torch.from_numpy(ACTION_SRC).long(), torch.from_numpy(ACTION_DST).long()
+        self.register_buffer("e_me", s * 64 + t, persistent=False)
+        self.register_buffer("e_opp", (s ^ 56) * 64 + (t ^ 56), persistent=False)
+        self.register_buffer("flip_rank", torch.from_numpy(SQ_FLIP_RANK), persistent=False)
+
+    def forward(self, z: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        B = z.shape[0]
+        h = self.in_norm(z)[:, :64]
+        a, b = self.me(h), self.opp(h.index_select(1, self.flip_rank))
+        ch = []
+        for lg, e in ((a, self.e_me), (b, self.e_opp)):
+            p = F.softmax(lg.float(), dim=-1)
+            m = torch.log1p(64.0 * p.new_zeros(B, 4096).index_add(1, e, p)).view(B, 64, 64)
+            ch += [m, m.transpose(1, 2)]
+        return torch.stack(ch, dim=1), {"intent_me": a, "intent_opp": b}
+
+    def bias(self, edges: torch.Tensor, i: int, T: int) -> torch.Tensor:
+        return F.pad(torch.einsum("hr,brij->bhij", self.W_int[i].to(edges.dtype), edges), (0, T - 64, 0, T - 64))
+
+
 class MovesLeftHead(nn.Module):
     """log1p(số nửa nước còn lại tới hết ván). Lớp cuối khởi tạo 0 => lúc đầu đoán đúng mức trung vị của data (~120 nửa nước)."""
     CENTER = 4.8
