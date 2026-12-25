@@ -1,0 +1,54 @@
+diff
+--- a/chess_world_model_v5/chess_v5/config.py	2026-12-25 11:09:03.880358584 +0700
++++ b/chess_world_model_v5/chess_v5/config.py	2026-12-25 15:16:50.000000000 +0700
+@@ -67,6 +67,7 @@
+     d_refresh_hidden: int = 128
+     # Đồ thị ý định: giữa thân, nháp nước mình muốn đi + nước địch đáp, thành đường nối chú ý cho các tầng sau. Khởi tạo 0. Mặc định tắt
+     use_intent: bool = False
++    n_loops: int = 1
+     intent_layer: int = 5
+ 
+     @property
+@@ -79,7 +80,7 @@
+ 
+     @property
+     def depth_mult(self) -> float:
+-        return self.n_sq_layers / float(self.l_base)
++        return self.n_sq_layers * self.n_loops / float(self.l_base)
+ 
+ 
+ PRESETS = {
+diff
+--- a/chess_world_model_v5/chess_v5/model.py	2026-12-25 11:09:34.056264365 +0700
++++ b/chess_world_model_v5/chess_v5/model.py	2026-12-25 15:16:50.000000000 +0700
+@@ -93,6 +93,7 @@
+         self.intent = IntentGraph(D, cfg.n_heads, cfg.n_sq_layers - cfg.intent_layer, cfg.policy_proj, min(64, cfg.policy_proj)) if cfg.use_intent else None
+ 
+         self.out_norm = RMSNorm(D)
++        self.loop_emb = nn.Parameter(torch.zeros(cfg.n_loops, 1, D)) if cfg.n_loops > 1 else None
+ 
+         # Inference heads
+         self.policy_head = BilinearActionHead(D, cfg.policy_proj)
+@@ -261,7 +262,12 @@
+         basis = torch.cat([self.bias_net.geo_basis, self.bias_net.learned_basis], dim=0) if self.refresh is not None else None
+         edges, intent_out = None, {}
+ 
+-        for li, blk in enumerate(self.blocks):
++        NL = len(self.blocks)
++        for ii in range(NL * self.cfg.n_loops):
++            li = ii % NL
++            blk = self.blocks[li]
++            if ii > 0 and li == 0:
++                z = z + self.loop_emb[ii // NL].to(z.dtype)
+             b_l = bias_all[li] if bias_all is not None else None
+             if self.refresh is not None and li > 0:
+                 r = self.refresh[li - 1](z, basis)
+@@ -272,7 +278,7 @@
+                 r = self.intent.bias(edges, li - self.cfg.intent_layer, z.shape[1])
+                 b_l = r if b_l is None else b_l + r
+             z, v1 = blk(z, b_l, v1)
+-            if self.threat_mod is not None and self.cfg.threat_mode == "feedback" and li == self.threat_layer_idx:
++            if self.threat_mod is not None and self.cfg.threat_mode == "feedback" and ii == NL * (self.cfg.n_loops - 1) + self.threat_layer_idx:
+                 z, threat_out = self.threat_mod(z)
+ 
+         z_out = self.out_norm(z)

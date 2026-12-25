@@ -1,0 +1,3 @@
+cd ~/v5work; [ -d hs4 ] || { mkdir hs4; cp -r hs3/chess_world_model_v5 hs3/chess_world_model_v4.1_final hs3/py hs4/; }
+mv /root/v5work/up4/search.rs /root/v5work/up4/arena.rs hs4/chess_world_model_v5/rust/chess_v5_rust/src/; mv up4/*.py hs4/chess_world_model_v5/; cd hs4/chess_world_model_v5/rust/chess_v5_rust; . ~/.cargo/env; export PYO3_PYTHON=$HOME/v5work/venv/bin/python
+find ~/v5work/hs4/py -name "*.so"; cargo build --release -j 12 2>&1 | tail -4; ls -la target/release/*.so; f=$(find ~/v5work/hs4/py -name "*.so" | head -1); cp target/release/libchess_v5_rust.so "$f"; cd ~/v5work/hs4; PYTHONPATH=py ~/v5work/venv/bin/python -c "import chess_v5_rust as c; print(c.__file__, hasattr(c.PuctPoolV5,'set_vloss'))"; echo DUNG_XONG

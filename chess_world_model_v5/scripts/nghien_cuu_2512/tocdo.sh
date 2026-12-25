@@ -1,0 +1,3 @@
+W=~/v5work; P=$W/venv/bin/python; cd ~/thu_nhan/chess_world_model_v5
+t(){ n=$1; shift; $P -u train_v5.py --t80 $W/data_deu --val-npy $W/val.npy --val-rows 2000 --limit 820000 --in-ram-gb 20 --preset pro_v2 --batch-size 2048 --lr-muon 0.0003 --lr-adam 0.00003 --q-mix 0.9 --val-q-mix 0.7 --lr-decay sqrt:0.6:0.01 --name td_$n --ab-dir $W/runs_than --flag use_moves_left=1 --compile --val-every 100000 --save-every 100000 "$@" > $W/hs3/td_$n.log 2>&1; }
+t du --flag use_soft_policy=1 & t gon --flag use_soft_policy=0 --flag use_future_head=0 --flag use_multimove_head=0 --flag use_concepts_head=0 --w-mirror-cons 0 & wait; echo XONG
