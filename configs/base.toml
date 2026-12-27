@@ -1,0 +1,18 @@
+# The network in the README: 184.8M parameters, 184M positions, one 80 GB+ GPU.
+
+[model]
+preset = "base"
+
+[train]
+steps = 90_000
+batch_size = 2048
+positions = 256_000_000
+lr_muon = 5e-3
+lr_adam = 5e-4
+lr_decay_shape = "sqrt"
+lr_decay_frac = 0.2
+lr_final = 0.01
+q_mix = 0.9
+in_ram_gb = 114.0
+seed = 1
+data_seed = 91

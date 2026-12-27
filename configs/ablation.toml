@@ -1,0 +1,18 @@
+# The short runs of the ablation figure: the first 5,000 steps of a 56,152-step schedule.
+# Combine with --ablation typed_ffn | no_rules | full.
+
+[model]
+preset = "base"
+
+[train]
+steps = 56_152
+stop_after = 5_000
+batch_size = 2048
+positions = 115_000_000
+lr_muon = 5e-3
+lr_adam = 5e-4
+val_every = 2_500
+val_positions = 20_000
+in_ram_gb = 60.0
+seed = 1
+data_seed = 91

@@ -1,0 +1,12 @@
+# 41M parameters, for quick experiments: 4M positions.
+
+[model]
+preset = "mini"
+
+[train]
+steps = 1_950
+batch_size = 2048
+positions = 4_000_000
+lr_decay_frac = 0.5
+val_every = 500
+save_every = 500
