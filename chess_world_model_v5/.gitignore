@@ -1,5 +1,0 @@
-.venv/
-rust/chess_v5_rust/target/
-__pycache__/
-.pytest_cache/
-runs/
