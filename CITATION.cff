@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: If you use this software, please cite it as below.
+title: "ChessMind: Learning to Look Ahead in a Single Forward Pass"
+type: software
+authors:
+  - alias: loc-ne
+year: 2026
+license: GPL-3.0-or-later
+repository-code: https://github.com/loc-ne/chess-mind
