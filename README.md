@@ -80,11 +80,19 @@ Same data in the same order, same learning rate, 5,000 steps each. One seed per 
 | v5 | 31.6M | 115M | 60.02 | 1.758 | 0.571 | −118 ± 28 |
 | v5, second run | 31.6M | 171M | 61.34 | 1.743 | 0.567 | −23 ± 27 |
 | v5, third run | 31.6M | 471M | **64.05** | **1.696** | **0.561** | +4 ± 28 ¹ |
-| **ChessMind (this repository)** | 184.8M | 10M of 184M | *training now* | | | |
+| **ChessMind (this repository)** | 184.8M | 20M of 184M | *training now* | | | |
 
 ¹ 400 games without search on either side, measured shortly before the end of that run.
 
-The final architecture is being trained from scratch on 184 million positions on a single AMD MI300X. After its first 10 million positions it stood at 55.6%, with the learning rate still at its peak. This table will be updated when the run ends, whatever the outcome.
+The final architecture is being trained from scratch on 184 million positions on a single AMD MI300X. The first checkpoints, with the learning rate still at its peak:
+
+| Positions seen | v5, first run | ChessMind | Difference |
+|---:|---:|---:|---:|
+| 10M | 52.55 | 55.60 | +3.05 |
+| 20M | 55.24 | **58.96** | +3.72 |
+| 102M | 58.52 | | |
+
+It passed at 20 million positions what v5 had reached at 102 million. ChessMind has about six times the parameters of v5, so this compares learning per position, not per parameter. The tables will be updated when the run ends, whatever the outcome.
 
 **What this does not show yet.** The gains above were measured early in training. Whether they survive hundreds of millions of positions is exactly what the current run is for. For scale, Leela's BT4 network, of similar size and trained on far more data, reaches roughly 72–73% on this measure.
 
