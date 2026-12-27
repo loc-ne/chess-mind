@@ -1,0 +1,19 @@
+{
+  "metric": "Top-1: how often the network's favourite move, from a single forward pass and without search, is the move Leela's own search liked best. Held-out Leela test91 positions.",
+  "generations": [
+    {"name": "v5", "parameters_m": 31.6, "positions_m": 115, "top1": 60.02, "ce_policy": 1.7581, "ce_wdl": 0.5706, "elo_vs_t1": -118, "elo_error": 28},
+    {"name": "v5, second run", "parameters_m": 31.6, "positions_m": 171, "top1": 61.34, "ce_policy": 1.7426, "ce_wdl": 0.5667, "elo_vs_t1": -23, "elo_error": 27},
+    {"name": "v5, third run", "parameters_m": 31.6, "positions_m": 471, "top1": 64.05, "ce_policy": 1.6957, "ce_wdl": 0.5611, "elo_vs_t1": 4, "elo_error": 28, "note": "Elo measured at step 115,000 of 146,496"}
+  ],
+  "elo_vs_t1": "Raw networks, no search on either side, 400 games over 200 openings against Leela T1-256x10-distilled (20.2M parameters) in lc0 0.32.1",
+  "ablation": {
+    "protocol": "Base trunk, first 5,000 steps (10.2M positions) of the same data in the same order with the same learning rate; 20,000 validation positions; one seed each",
+    "rows": [
+      {"name": "Typed FFN", "top1": 54.32},
+      {"name": "+ look-ahead cone", "top1": 55.10},
+      {"name": "+ reply ladder", "top1": 55.42},
+      {"name": "+ cone inside the trunk", "top1": 55.68},
+      {"name": "+ exact chess rules", "top1": 56.32}
+    ]
+  }
+}
