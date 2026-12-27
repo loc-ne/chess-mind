@@ -79,22 +79,27 @@ Same data in the same order, same learning rate, 5,000 steps each. One seed per 
 |---|---:|---:|---:|---:|---:|---:|
 | v5 | 31.6M | 115M | 60.02 | 1.758 | 0.571 | −118 ± 28 |
 | v5, second run | 31.6M | 171M | 61.34 | 1.743 | 0.567 | −23 ± 27 |
-| v5, third run | 31.6M | 471M | **64.05** | **1.696** | **0.561** | +4 ± 28 ¹ |
-| **ChessMind (this repository)** | 184.8M | 20M of 184M | *training now* | | | |
+| v5, third run | 31.6M | 471M | 64.05 | 1.696 | 0.561 | +4 ± 28 ¹ |
+| **ChessMind (this repository)** | 184.8M | 184M | **65.91** | **1.606** ² | **0.558** | not measured |
 
 ¹ 400 games without search on either side, measured shortly before the end of that run.
+² Policy cross-entropy favours ChessMind: v5 was trained on sharpened labels, ChessMind on the raw ones. Top-1 is the fair comparison.
 
-The final architecture is being trained from scratch on 184 million positions on a single AMD MI300X. The first checkpoints, with the learning rate still at its peak:
+The final architecture was trained from scratch on 184 million positions in 11 hours on a single AMD MI300X:
 
 | Positions seen | v5, first run | ChessMind | Difference |
 |---:|---:|---:|---:|
 | 10M | 52.55 | 55.60 | +3.05 |
-| 20M | 55.24 | **58.96** | +3.72 |
-| 102M | 58.52 | | |
+| 20M | 55.24 | 58.96 | +3.72 |
+| 102M | 58.52 | 63.05 | +4.53 |
+| 143M, learning rate still at its peak | | 63.58 | |
+| 184M, end | | **65.91** | |
 
-It passed at 20 million positions what v5 had reached at 102 million. ChessMind has about six times the parameters of v5, so this compares learning per position, not per parameter. The tables will be updated when the run ends, whatever the outcome.
+It ends 1.86 points above the best v5 after seeing 39% as many positions. ChessMind has about six times the parameters of v5, so this compares learning per position, not per parameter.
 
-**What this does not show yet.** The gains above were measured early in training. Whether they survive hundreds of millions of positions is exactly what the current run is for. For scale, Leela's BT4 network, of similar size and trained on far more data, reaches roughly 72–73% on this measure.
+**Where it does not win.** On 2,400 puzzles built around a sacrifice, looking once, ChessMind finds the first move 43.4% of the time and the best v5 45.7% (difference −2.3 ± 1.5). On 2,400 other tactical puzzles they are level at 73.6%.
+
+**What this does not show yet.** Playing strength: the final network has not been matched against v5 on the board, and it is slower per position. For scale, Leela's BT4 network, of similar size and trained on far more data, reaches roughly 72–73% on this measure.
 
 ## The journey
 
@@ -103,14 +108,14 @@ ChessMind went from its first commit to this architecture in three weeks of Dece
 | When | Generation | The bet | What the measurements said |
 |---|---|---|---|
 | Dec 7 | **v3.0** | Teach a language model to see a chessboard | Board encoder + projector into Qwen3-8B |
-| Dec 8–11 | **v3.1 → v4.1** | Imagine the future in latent space | Boards predicted exactly six plies ahead 99.6% of the time; ≈2620 Elo ² |
-| Dec 11–13 | **v4.1 + real search** | Search the real board instead | +301 ± 75 Elo at equal time; 2965 → 3077 ² |
+| Dec 8–11 | **v3.1 → v4.1** | Imagine the future in latent space | Boards predicted exactly six plies ahead 99.6% of the time; ≈2620 Elo ³ |
+| Dec 11–13 | **v4.1 + real search** | Search the real board instead | +301 ± 75 Elo at equal time; 2965 → 3077 ³ |
 | Dec 13–15 | **The Leela lesson** | Plug someone else's network into our search | A network half our size won 7, drew 2, lost 0 |
 | Dec 15–17 | **v5** | Forty ideas on paper, twenty-four in one network | 60.0% top-1 after 4.7 hours on one H100 |
 | Dec 18–25 | **v5 at scale** | More positions, better search | 64.05% top-1, level with Leela T1-256x10 without search |
-| Dec 25–27 | **ChessMind** | Put the calculation inside the network | +2.0 points top-1 over typed FFNs alone at 10M positions |
+| Dec 25–28 | **ChessMind** | Put the calculation inside the network | 65.91% top-1 from 184M positions |
 
-² Stockfish 16 `UCI_Elo` scale at one second per move, ± 52 to 77. Useful for comparing our versions with each other, not a FIDE rating.
+³ Stockfish 16 `UCI_Elo` scale at one second per move, ± 52 to 77. Useful for comparing our versions with each other, not a FIDE rating.
 
 ### 1 · A language model that sees the board (v3.0)
 
@@ -158,7 +163,7 @@ The conclusion was to give the network both halves: a place to calculate (the la
 
 ### 8 · All in
 
-The four ideas were combined, the 106 rule concepts were checked one by one against `python-chess`, and the training step was rebuilt so that the GPU never waits for chess logic. The resulting network, the one in this repository, is training now.
+The four ideas were combined, the 106 rule concepts were checked one by one against `python-chess`, and the training step was rebuilt so that the GPU never waits for chess logic. The resulting network, the one in this repository, finished training on December 28 at 65.91%.
 
 The complete code and history of every earlier generation is preserved on the [`archive/v1-v5-research`](https://github.com/loc-ne/chess-mind/tree/archive/v1-v5-research) branch.
 
@@ -225,9 +230,10 @@ docs/             architecture · training · negative results
 
 ## Limitations
 
-- Large-scale results of the final architecture are pending, and all ablations use a single seed.
+- The final network is a single run, and all ablations use a single seed.
+- Its playing strength has not been measured.
 - Top-1 agreement with Leela is a proxy. It treats an equally good alternative as an error, and it is not playing strength.
-- The network trades speed for foresight. Versions close to the final one played at 0.5 to 0.7 times the speed of v5 in our tests, so it has to win back more with better judgement than it gives up in searched nodes. The final version has not been timed yet.
+- The network trades speed for foresight. Versions close to the final one played at 0.5 to 0.7 times the speed of v5 in our tests, so it has to win back more with better judgement than it gives up in searched nodes. The final version has not been timed against v5 yet.
 - The search included here is a readable reference. The faster Rust search used for the Elo matches of v5 lives on the archive branch.
 
 ## Acknowledgements

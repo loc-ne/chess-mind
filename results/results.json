@@ -5,6 +5,37 @@
     {"name": "v5, second run", "parameters_m": 31.6, "positions_m": 171, "top1": 61.34, "ce_policy": 1.7426, "ce_wdl": 0.5667, "elo_vs_t1": -23, "elo_error": 27},
     {"name": "v5, third run", "parameters_m": 31.6, "positions_m": 471, "top1": 64.05, "ce_policy": 1.6957, "ce_wdl": 0.5611, "elo_vs_t1": 4, "elo_error": 28, "note": "Elo measured at step 115,000 of 146,496"}
   ],
+  "final_run": {
+    "name": "ChessMind", "parameters_m": 184.8, "positions_m": 184.3, "top1": 65.91, "ce_policy": 1.6056, "ce_wdl": 0.5581,
+    "note": "One seed, trained from scratch on one AMD MI300X in 11.2 hours. The learning rate starts to fall at 147M positions. Playing strength not measured yet.",
+    "validation": [
+      {"positions_m": 10.2, "top1": 55.60, "ce_policy": 1.7858, "ce_wdl": 0.5931},
+      {"positions_m": 20.5, "top1": 58.96, "ce_policy": 1.7204, "ce_wdl": 0.5788},
+      {"positions_m": 30.7, "top1": 60.36, "ce_policy": 1.6951, "ce_wdl": 0.5738},
+      {"positions_m": 41.0, "top1": 61.06, "ce_policy": 1.6825, "ce_wdl": 0.5711},
+      {"positions_m": 51.2, "top1": 61.46, "ce_policy": 1.6738, "ce_wdl": 0.5697},
+      {"positions_m": 61.4, "top1": 61.95, "ce_policy": 1.6668, "ce_wdl": 0.5682},
+      {"positions_m": 71.7, "top1": 62.42, "ce_policy": 1.6616, "ce_wdl": 0.5671},
+      {"positions_m": 81.9, "top1": 62.61, "ce_policy": 1.6580, "ce_wdl": 0.5665},
+      {"positions_m": 92.2, "top1": 62.75, "ce_policy": 1.6541, "ce_wdl": 0.5660},
+      {"positions_m": 102.4, "top1": 63.05, "ce_policy": 1.6505, "ce_wdl": 0.5653},
+      {"positions_m": 112.6, "top1": 63.11, "ce_policy": 1.6481, "ce_wdl": 0.5649},
+      {"positions_m": 122.9, "top1": 63.31, "ce_policy": 1.6460, "ce_wdl": 0.5645},
+      {"positions_m": 133.1, "top1": 63.59, "ce_policy": 1.6439, "ce_wdl": 0.5641},
+      {"positions_m": 143.4, "top1": 63.58, "ce_policy": 1.6413, "ce_wdl": 0.5639},
+      {"positions_m": 153.6, "top1": 64.12, "ce_policy": 1.6337, "ce_wdl": 0.5623},
+      {"positions_m": 163.8, "top1": 64.86, "ce_policy": 1.6205, "ce_wdl": 0.5605},
+      {"positions_m": 174.1, "top1": 65.49, "ce_policy": 1.6115, "ce_wdl": 0.5590},
+      {"positions_m": 184.3, "top1": 65.91, "ce_policy": 1.6056, "ce_wdl": 0.5581}
+    ]
+  },
+  "sacrifices": {
+    "protocol": "2,400 Lichess puzzles tagged sacrifice and 2,400 without, rated 2000 or higher, one look, first move only; 4,096 validation positions for top-1",
+    "rows": [
+      {"name": "v5, third run", "sacrifice": 45.7, "other": 73.6},
+      {"name": "ChessMind", "sacrifice": 43.4, "other": 73.6}
+    ]
+  },
   "elo_vs_t1": "Raw networks, no search on either side, 400 games over 200 openings against Leela T1-256x10-distilled (20.2M parameters) in lc0 0.32.1",
   "ablation": {
     "protocol": "Base trunk, first 5,000 steps (10.2M positions) of the same data in the same order with the same learning rate; 20,000 validation positions; one seed each",
