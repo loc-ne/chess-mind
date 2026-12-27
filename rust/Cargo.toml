@@ -1,0 +1,26 @@
+[package]
+name = "chessmind-rules"
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Batched chess rules for ChessMind (attack graph, legal moves, static exchange evaluation)"
+
+[lib]
+name = "_chess"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# On for the Python module; `cargo test --no-default-features` links against libpython instead
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+numpy = "0.22"
+pyo3 = "0.22"
+rayon = "1.10"
+shakmaty = "0.27"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
