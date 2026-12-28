@@ -165,7 +165,7 @@ The conclusion was to give the network both halves: a place to calculate (the la
 
 The four ideas were combined, the 106 rule concepts were checked one by one against `python-chess`, and the training step was rebuilt so that the GPU never waits for chess logic. The resulting network, the one in this repository, finished training on December 28 at 65.91%.
 
-The complete code and history of every earlier generation is preserved on the [`archive/v1-v5-research`](https://github.com/loc-ne/chess-mind/tree/archive/v1-v5-research) branch.
+The code and history of every earlier generation are kept in a separate private research archive.
 
 ## Quick start
 
